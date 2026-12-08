@@ -1,0 +1,1977 @@
+
+# ======================================================================
+# CELL 31 - ZENODO DATA REPOSITORY PREPARATION
+# Version: 31.1.0
+#
+# Standalone execution after Google Colab runtime disconnection.
+# No previous notebook cells are required.
+# No model retraining or statistical recalculation.
+# ======================================================================
+
+# ======================================================================
+# SECTION 1 - RESTORE GOOGLE DRIVE CONNECTION
+# ======================================================================
+
+from google.colab import drive
+
+drive.mount("/content/drive", force_remount=False)
+
+import os
+import json
+import hashlib
+import shutil
+import zipfile
+import warnings
+import tempfile
+
+from pathlib import Path
+from datetime import datetime, timezone
+
+import pandas as pd
+import numpy as np
+
+CELL_VERSION = "31.1.0"
+REPOSITORY_VERSION = "1.0.0"
+
+BASE = Path("/content/drive/MyDrive/NHANES_Research")
+
+assert BASE.is_dir(), f"Research directory not found: {BASE}"
+
+OUTPUT_DIR = BASE / "11_Publication_Repository" / "Zenodo_Data"
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+CHECKPOINT_DIR = BASE / "09_Checkpoints"
+CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+
+ZIP_NAME = f"NHANES_Data_Repository_v{REPOSITORY_VERSION}.zip"
+ZIP_PATH = OUTPUT_DIR / ZIP_NAME
+
+WORK_DIR = Path(tempfile.mkdtemp(prefix="NHANES_Zenodo_"))
+PACKAGE_DIR = WORK_DIR / "NHANES_Data_Repository"
+PACKAGE_DIR.mkdir(parents=True, exist_ok=True)
+
+VALIDATION = []
+MANIFEST = []
+MISSING_OPTIONAL = []
+
+print("=" * 75)
+print("CELL 31 - ZENODO DATA REPOSITORY PREPARATION")
+print("=" * 75)
+print("Google Drive connected.")
+print("Research directory:", BASE)
+print("Output directory:", OUTPUT_DIR)
+print("Temporary working directory:", WORK_DIR)
+
+
+# ======================================================================
+# SECTION 2 - HELPER FUNCTIONS
+# ======================================================================
+
+def sha256_file(path):
+    h = hashlib.sha256()
+
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+
+    return h.hexdigest()
+
+
+def check(name, condition, details="", critical=True):
+
+    passed = bool(condition)
+
+    VALIDATION.append({
+        "Check": name,
+        "Passed": passed,
+        "Details": str(details),
+        "Critical": critical
+    })
+
+    print(f"[{'PASS' if passed else 'FAIL'}] {name}")
+
+    if not passed and details:
+        print("       ", details)
+
+    if not passed and critical:
+        raise RuntimeError(f"{name}: {details}")
+
+    return passed
+
+
+def copy_verified(source, destination, category,
+                  required=True):
+
+    source = Path(source)
+    destination = Path(destination)
+
+    if not source.is_file():
+
+        if required:
+            raise FileNotFoundError(
+                f"Required source file not found: {source}"
+            )
+
+        MISSING_OPTIONAL.append(str(source))
+        print(f"[OPTIONAL FILE NOT FOUND] {source.name}")
+        return None
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+
+    source_hash = sha256_file(source)
+
+    shutil.copy2(source, destination)
+
+    destination_hash = sha256_file(destination)
+
+    check(
+        f"File integrity: {destination.name}",
+        source_hash == destination_hash
+    )
+
+    MANIFEST.append({
+        "Category": category,
+        "Repository_Path": str(
+            destination.relative_to(PACKAGE_DIR)
+        ),
+        "Original_Relative_Path": str(
+            source.relative_to(BASE)
+        ),
+        "Size_Bytes": destination.stat().st_size,
+        "SHA256": destination_hash
+    })
+
+    return destination
+
+
+def write_text(relative_path, content):
+
+    path = PACKAGE_DIR / relative_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content.strip() + "\n", encoding="utf-8")
+
+    return path
+
+
+def write_json(relative_path, content):
+
+    path = PACKAGE_DIR / relative_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(
+            content,
+            f,
+            indent=2,
+            ensure_ascii=False,
+            default=str
+        )
+
+    return path
+
+
+def relative_source(path):
+    return str(Path(path).relative_to(BASE))
+
+
+# ======================================================================
+# SECTION 3 - CREATE REPOSITORY STRUCTURE
+# ======================================================================
+
+FOLDERS = [
+    "01_Harmonized_Data",
+    "02_Analytical_Cohorts",
+    "03_Modeling_Partitions",
+    "04_Data_Dictionary",
+    "05_Research_Protocol",
+    "06_Research_Results",
+    "07_Documentation"
+]
+
+for folder in FOLDERS:
+    (PACKAGE_DIR / folder).mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+print("\nRepository structure created.")
+
+
+# ======================================================================
+# SECTION 4 - HARMONIZED DATA
+# ======================================================================
+
+print("\n" + "=" * 75)
+print("STEP 1 - HARMONIZED DATA")
+print("=" * 75)
+
+HARMONIZED_SOURCE = (
+    BASE
+    / "02_Processed_Data"
+    / "Harmonized_Data"
+    / "NHANES_2015_2023_Harmonized_Adults.parquet"
+)
+
+harmonized_path = copy_verified(
+    HARMONIZED_SOURCE,
+    PACKAGE_DIR
+    / "01_Harmonized_Data"
+    / "NHANES_2015_2023_Harmonized_Adults.parquet",
+    "Harmonized data"
+)
+
+harmonized_df = pd.read_parquet(harmonized_path)
+
+check(
+    "Harmonized adult population = 22,760",
+    len(harmonized_df) == 22760,
+    len(harmonized_df)
+)
+
+check(
+    "Participant_ID available",
+    "Participant_ID" in harmonized_df.columns
+)
+
+check(
+    "No missing harmonized participant identifiers",
+    harmonized_df["Participant_ID"].notna().all()
+)
+
+check(
+    "No duplicated harmonized participant identifiers",
+    not harmonized_df["Participant_ID"].duplicated().any()
+)
+
+check(
+    "Age variable available",
+    "Age" in harmonized_df.columns
+)
+
+check(
+    "All harmonized participants aged 20 or older",
+    harmonized_df["Age"].notna().all()
+    and harmonized_df["Age"].ge(20).all()
+)
+
+print("Harmonized dataset shape:", harmonized_df.shape)
+
+
+# ======================================================================
+# SECTION 5 - ANALYTICAL COHORTS
+# ======================================================================
+
+print("\n" + "=" * 75)
+print("STEP 2 - ANALYTICAL COHORTS")
+print("=" * 75)
+
+COHORT_SOURCE = (
+    BASE
+    / "02_Processed_Data"
+    / "Analytical_Cohorts"
+)
+
+COHORT_FILES = {
+    "All_Adults_With_Outcome_Status.parquet": 22760,
+    "Full_Analytical_Cohort.parquet": 19576,
+    "Excluded_Missing_UACR.parquet": 3184,
+    "Development.parquet": 5347,
+    "Validation_Calibration.parquet": 8319,
+    "Temporal_Test.parquet": 5910
+}
+
+cohort_data = {}
+cohort_summary = []
+
+for filename, expected_n in COHORT_FILES.items():
+
+    destination = copy_verified(
+        COHORT_SOURCE / filename,
+        PACKAGE_DIR / "02_Analytical_Cohorts" / filename,
+        "Analytical cohorts"
+    )
+
+    df = pd.read_parquet(destination)
+
+    check(
+        f"{filename}: expected sample size",
+        len(df) == expected_n,
+        f"Expected={expected_n}; Observed={len(df)}"
+    )
+
+    check(
+        f"{filename}: unique nonmissing participant IDs",
+        df["Participant_ID"].notna().all()
+        and not df["Participant_ID"].duplicated().any()
+    )
+
+    cohort_data[filename] = df
+
+    row = {
+        "Dataset": filename,
+        "Participants": len(df),
+        "Variables": df.shape[1]
+    }
+
+    if "Albuminuria" in df.columns:
+
+        valid = df["Albuminuria"].notna()
+
+        row["Valid_Outcome"] = int(valid.sum())
+
+        row["Positive_Cases"] = int(
+            df["Albuminuria"].eq(1).sum()
+        )
+
+        row["Negative_Cases"] = int(
+            df["Albuminuria"].eq(0).sum()
+        )
+
+        row["Missing_Outcome"] = int(
+            df["Albuminuria"].isna().sum()
+        )
+
+        row["Unweighted_Prevalence"] = (
+            row["Positive_Cases"] / row["Valid_Outcome"]
+            if row["Valid_Outcome"] > 0
+            else np.nan
+        )
+
+    cohort_summary.append(row)
+
+
+full_df = cohort_data["Full_Analytical_Cohort.parquet"]
+excluded_df = cohort_data["Excluded_Missing_UACR.parquet"]
+all_adults_df = cohort_data[
+    "All_Adults_With_Outcome_Status.parquet"
+]
+
+full_ids = set(full_df["Participant_ID"])
+excluded_ids = set(excluded_df["Participant_ID"])
+all_adult_ids = set(all_adults_df["Participant_ID"])
+
+check(
+    "Analytical and excluded cohorts do not overlap",
+    full_ids.isdisjoint(excluded_ids)
+)
+
+check(
+    "Analytical and excluded cohorts reconstruct adult population",
+    full_ids | excluded_ids == all_adult_ids
+)
+
+check(
+    "Harmonized and all-adult participant IDs agree",
+    set(harmonized_df["Participant_ID"]) == all_adult_ids
+)
+
+check(
+    "Analytical cohort has complete binary outcomes",
+    full_df["Albuminuria"].notna().all()
+    and full_df["Albuminuria"].isin([0, 1]).all()
+)
+
+check(
+    "Analytical cohort contains valid UACR values",
+    full_df["UACR"].notna().all()
+    and np.isfinite(full_df["UACR"]).all()
+    and full_df["UACR"].ge(0).all()
+)
+
+check(
+    "Albuminuria definition agrees with UACR >= 30 mg/g",
+    np.array_equal(
+        full_df["Albuminuria"].astype(int).to_numpy(),
+        full_df["UACR"].ge(30).astype(int).to_numpy()
+    )
+)
+
+development_ids = set(
+    cohort_data["Development.parquet"]["Participant_ID"]
+)
+
+validation_ids = set(
+    cohort_data["Validation_Calibration.parquet"]["Participant_ID"]
+)
+
+temporal_ids = set(
+    cohort_data["Temporal_Test.parquet"]["Participant_ID"]
+)
+
+check(
+    "Development and historical validation are disjoint",
+    development_ids.isdisjoint(validation_ids)
+)
+
+check(
+    "Development and temporal test are disjoint",
+    development_ids.isdisjoint(temporal_ids)
+)
+
+check(
+    "Historical validation and temporal test are disjoint",
+    validation_ids.isdisjoint(temporal_ids)
+)
+
+check(
+    "Three temporal cohorts reconstruct analytical cohort",
+    development_ids | validation_ids | temporal_ids == full_ids
+)
+
+cohort_summary_df = pd.DataFrame(cohort_summary)
+
+cohort_summary_df.to_csv(
+    PACKAGE_DIR / "07_Documentation" / "Cohort_Summary.csv",
+    index=False
+)
+
+display(cohort_summary_df)
+
+
+# ======================================================================
+# SECTION 6 - MODELING PARTITIONS
+# ======================================================================
+
+print("\n" + "=" * 75)
+print("STEP 3 - MODELING PARTITIONS")
+print("=" * 75)
+
+PARTITION_SOURCE = (
+    BASE
+    / "02_Processed_Data"
+    / "Modeling_Partitions"
+)
+
+PARTITION_FILES = {
+    "Development.parquet": (5347, 681),
+    "Model_Validation.parquet": (3327, 467),
+    "Probability_Calibration.parquet": (2496, 351),
+    "Conformal_Calibration.parquet": (2496, 350)
+}
+
+partition_ids = {}
+partition_summary = []
+
+for filename, expected in PARTITION_FILES.items():
+
+    expected_n, expected_positive = expected
+
+    destination = copy_verified(
+        PARTITION_SOURCE / filename,
+        PACKAGE_DIR / "03_Modeling_Partitions" / filename,
+        "Modeling partitions"
+    )
+
+    df = pd.read_parquet(destination)
+
+    check(
+        f"{filename}: expected partition size",
+        len(df) == expected_n,
+        len(df)
+    )
+
+    check(
+        f"{filename}: complete unique participant IDs",
+        df["Participant_ID"].notna().all()
+        and not df["Participant_ID"].duplicated().any()
+    )
+
+    check(
+        f"{filename}: complete binary outcomes",
+        df["Albuminuria"].notna().all()
+        and df["Albuminuria"].isin([0, 1]).all()
+    )
+
+    n_positive = int(df["Albuminuria"].eq(1).sum())
+
+    check(
+        f"{filename}: expected positive cases",
+        n_positive == expected_positive,
+        n_positive
+    )
+
+    partition_ids[filename] = set(df["Participant_ID"])
+
+    partition_summary.append({
+        "Partition": filename,
+        "Participants": len(df),
+        "Positive_Cases": n_positive,
+        "Negative_Cases": len(df) - n_positive,
+        "Unweighted_Prevalence": n_positive / len(df)
+    })
+
+
+from itertools import combinations
+
+for a, b in combinations(partition_ids.keys(), 2):
+
+    check(
+        f"Partitions disjoint: {a} vs {b}",
+        partition_ids[a].isdisjoint(partition_ids[b])
+    )
+
+check(
+    "Development partition matches original development cohort",
+    partition_ids["Development.parquet"] == development_ids
+)
+
+historical_partition_union = (
+    partition_ids["Model_Validation.parquet"]
+    | partition_ids["Probability_Calibration.parquet"]
+    | partition_ids["Conformal_Calibration.parquet"]
+)
+
+check(
+    "Historical partitions reconstruct validation/calibration cohort",
+    historical_partition_union == validation_ids
+)
+
+for filename, ids in partition_ids.items():
+
+    check(
+        f"No temporal-test overlap: {filename}",
+        ids.isdisjoint(temporal_ids)
+    )
+
+partition_summary_df = pd.DataFrame(partition_summary)
+
+partition_summary_df.to_csv(
+    PACKAGE_DIR
+    / "07_Documentation"
+    / "Modeling_Partition_Summary.csv",
+    index=False
+)
+
+display(partition_summary_df)
+
+
+# ======================================================================
+# SECTION 7 - FINAL TEMPORAL EVALUATION DATA
+# ======================================================================
+
+print("\n" + "=" * 75)
+print("STEP 4 - FINAL TEMPORAL EVALUATION DATA")
+print("=" * 75)
+
+checkpoint_27c = (
+    CHECKPOINT_DIR / "Cell_27C_Checkpoint.json"
+)
+
+check(
+    "Cell 27C checkpoint exists",
+    checkpoint_27c.is_file()
+)
+
+with open(checkpoint_27c, "r", encoding="utf-8") as f:
+    cp27c = json.load(f)
+
+temporal_eval_value = cp27c.get(
+    "Temporal_Evaluation_Data_Path"
+)
+
+if temporal_eval_value:
+
+    temporal_eval_source = Path(temporal_eval_value)
+
+    if not temporal_eval_source.is_absolute():
+        temporal_eval_source = BASE / temporal_eval_source
+
+else:
+
+    temporal_eval_source = (
+        BASE
+        / "07_Results"
+        / "Temporal_Validation"
+        / "27C_Performance_and_Calibration"
+        / "Performance_Artifacts"
+        / "Cell27C_Temporal_Evaluation_Data.parquet"
+    )
+
+check(
+    "Final temporal evaluation dataset exists",
+    temporal_eval_source.is_file()
+)
+
+expected_hash = cp27c.get(
+    "Temporal_Evaluation_Data_SHA256"
+)
+
+check(
+    "Temporal evaluation checkpoint hash available",
+    bool(expected_hash)
+)
+
+check(
+    "Temporal evaluation dataset matches checkpoint hash",
+    sha256_file(temporal_eval_source) == expected_hash
+)
+
+temporal_eval_path = copy_verified(
+    temporal_eval_source,
+    PACKAGE_DIR
+    / "03_Modeling_Partitions"
+    / "Final_Temporal_Evaluation.parquet",
+    "Final temporal evaluation"
+)
+
+temporal_eval_df = pd.read_parquet(temporal_eval_path)
+
+check(
+    "Temporal evaluation sample size = 5,910",
+    len(temporal_eval_df) == 5910
+)
+
+check(
+    "Temporal evaluation IDs are unique and complete",
+    temporal_eval_df["Participant_ID"].notna().all()
+    and not temporal_eval_df["Participant_ID"].duplicated().any()
+)
+
+check(
+    "Final temporal evaluation IDs match temporal cohort",
+    set(temporal_eval_df["Participant_ID"]) == temporal_ids
+)
+
+check(
+    "Temporal evaluation positive cases = 721",
+    temporal_eval_df["Albuminuria"].eq(1).sum() == 721
+)
+
+check(
+    "Temporal common weighted eligibility variable exists",
+    "Eligible_Common_Weighted" in temporal_eval_df.columns
+)
+
+eligible_values = temporal_eval_df["Eligible_Common_Weighted"]
+
+check(
+    "Common weighted eligibility is complete and binary",
+    eligible_values.notna().all()
+    and eligible_values.isin([True, False, 0, 1]).all()
+)
+
+common_mask = eligible_values.astype(bool)
+
+check(
+    "Common weighted temporal population = 5,680",
+    common_mask.sum() == 5680,
+    common_mask.sum()
+)
+
+check(
+    "Common weighted temporal positive cases = 679",
+    temporal_eval_df.loc[
+        common_mask, "Albuminuria"
+    ].eq(1).sum() == 679
+)
+
+check(
+    "Phlebotomy weights available",
+    "Phlebotomy_Weight" in temporal_eval_df.columns
+)
+
+common_weights = temporal_eval_df.loc[
+    common_mask, "Phlebotomy_Weight"
+].astype(float)
+
+check(
+    "Common weighted sample has finite positive weights",
+    np.isfinite(common_weights).all()
+    and common_weights.gt(0).all()
+)
+
+weighted_prevalence = np.average(
+    temporal_eval_df.loc[
+        common_mask, "Albuminuria"
+    ].astype(float),
+    weights=common_weights
+)
+
+print(
+    "Temporal weighted albuminuria prevalence:",
+    f"{weighted_prevalence:.4%}"
+)
+
+check(
+    "Temporal weighted prevalence agrees with reported 10.24%",
+    abs(weighted_prevalence - 0.1024) < 0.0002,
+    weighted_prevalence
+)
+
+temporal_summary = {
+    "Temporal_N": 5910,
+    "Temporal_Positive": 721,
+    "Common_Weighted_N": int(common_mask.sum()),
+    "Common_Weighted_Positive": int(
+        temporal_eval_df.loc[
+            common_mask, "Albuminuria"
+        ].eq(1).sum()
+    ),
+    "Common_Weighted_Prevalence": float(
+        weighted_prevalence
+    )
+}
+
+write_json(
+    "07_Documentation/Temporal_Evaluation_Summary.json",
+    temporal_summary
+)
+
+
+# ======================================================================
+# SECTION 8 - VARIABLE DICTIONARY AND FEATURE DEFINITIONS
+# ======================================================================
+
+print("\n" + "=" * 75)
+print("STEP 5 - VARIABLE DICTIONARY")
+print("=" * 75)
+
+DICTIONARY_SOURCE = (
+    BASE
+    / "07_Results"
+    / "Data_Harmonization"
+)
+
+copy_verified(
+    DICTIONARY_SOURCE / "07_Master_Variable_Dictionary.xlsx",
+    PACKAGE_DIR
+    / "04_Data_Dictionary"
+    / "Master_Variable_Dictionary.xlsx",
+    "Variable dictionary"
+)
+
+copy_verified(
+    DICTIONARY_SOURCE / "Feature_Sets.json",
+    PACKAGE_DIR
+    / "04_Data_Dictionary"
+    / "Feature_Sets.json",
+    "Feature definitions"
+)
+
+copy_verified(
+    BASE
+    / "07_Results"
+    / "Modeling_Protocol"
+    / "Candidate_Modeling_Feature_Sets.json",
+    PACKAGE_DIR
+    / "04_Data_Dictionary"
+    / "Candidate_Modeling_Feature_Sets.json",
+    "Feature definitions"
+)
+
+
+# ======================================================================
+# SECTION 9 - FROZEN RESEARCH PROTOCOL
+# ======================================================================
+
+print("\n" + "=" * 75)
+print("STEP 6 - FROZEN RESEARCH PROTOCOL")
+print("=" * 75)
+
+PROTOCOL_SOURCE = (
+    BASE
+    / "06_Uncertainty"
+    / "Final_Research_Protocol"
+)
+
+PROTOCOL_FILES = [
+    "Final_Research_Protocol.json",
+    "Frozen_Artifact_Manifest.json",
+    "Temporal_Test_Authorization.json"
+]
+
+for filename in PROTOCOL_FILES:
+
+    copy_verified(
+        PROTOCOL_SOURCE / filename,
+        PACKAGE_DIR / "05_Research_Protocol" / filename,
+        "Frozen research protocol"
+    )
+
+with open(
+    PROTOCOL_SOURCE / "Final_Research_Protocol.json",
+    "r",
+    encoding="utf-8"
+) as f:
+
+    protocol = json.load(f)
+
+check(
+    "Primary outcome is albuminuria",
+    str(protocol.get("Primary_Outcome", "")).lower()
+    == "albuminuria"
+)
+
+check(
+    "Frozen outcome threshold = 30 mg/g",
+    float(protocol.get("Outcome_Threshold_mg_g", -1))
+    == 30
+)
+
+check(
+    "Primary models are M2 and M4",
+    set(protocol.get("Primary_Models", []))
+    == {"M2", "M4"}
+)
+
+with open(
+    PROTOCOL_SOURCE / "Frozen_Artifact_Manifest.json",
+    "r",
+    encoding="utf-8"
+) as f:
+
+    frozen_manifest = json.load(f)
+
+frozen_artifacts = frozen_manifest.get("Artifacts", [])
+
+check(
+    "Frozen artifact manifest is populated",
+    len(frozen_artifacts) > 0
+)
+
+for artifact in frozen_artifacts:
+
+    source = Path(artifact["Path"])
+
+    if not source.is_absolute():
+        source = BASE / source
+
+    check(
+        f"Frozen artifact exists: {source.name}",
+        source.is_file()
+    )
+
+    check(
+        f"Frozen artifact unchanged: {source.name}",
+        sha256_file(source) == artifact["SHA256"]
+    )
+
+print(
+    "Frozen artifacts verified:",
+    len(frozen_artifacts)
+)
+
+
+# ======================================================================
+# SECTION 10 - ANALYTICAL PROTOCOLS AND REGISTRIES
+# ======================================================================
+
+print("\n" + "=" * 75)
+print("STEP 7 - ADDITIONAL PROTOCOLS AND REGISTRIES")
+print("=" * 75)
+
+ADDITIONAL_PROTOCOLS = [
+    (
+        "07_Results/Model_Selection/"
+        "Selected_Model_Registry.json"
+    ),
+    (
+        "07_Results/Model_Selection/"
+        "Research_Protocol_v17.json"
+    ),
+    (
+        "07_Results/Probability_Calibration/"
+        "Calibration_Registry.json"
+    ),
+    (
+        "06_Uncertainty/Conformal_Prediction/"
+        "Conformal_Registry.json"
+    ),
+    (
+        "06_Uncertainty/Selective_Prediction/"
+        "Selective_Prediction_Protocol.json"
+    ),
+    (
+        "06_Uncertainty/Survey_Adjusted_Inference/"
+        "Temporal_Statistical_Inference_Registry.json"
+    ),
+    (
+        "07_Results/Laboratory_Corrections/"
+        "CDC_Correction_Specification.json"
+    )
+]
+
+for relative_path in ADDITIONAL_PROTOCOLS:
+
+    source = BASE / relative_path
+
+    copy_verified(
+        source,
+        PACKAGE_DIR
+        / "05_Research_Protocol"
+        / source.name,
+        "Additional protocol",
+        required=False
+    )
+
+
+# ======================================================================
+# SECTION 11 - RESEARCH RESULTS
+# ======================================================================
+
+print("\n" + "=" * 75)
+print("STEP 8 - RESEARCH RESULTS")
+print("=" * 75)
+
+RESULTS_ROOT = BASE / "07_Results"
+
+# Explicitly selected reports.
+# No unrestricted recursive copying of the research directory.
+
+REPORT_NAMES = [
+    "27C_Temporal_Performance_and_Calibration.xlsx",
+    "27D_Temporal_Conformal_Prediction.xlsx",
+    "27E_Temporal_Selective_Prediction_and_DCA.xlsx",
+    "27F_Temporal_Subgroup_Fairness_and_Equity.xlsx",
+    "27G_Temporal_Shift_and_SHAP.xlsx",
+    "27H_Survey_Adjusted_Statistical_Inference.xlsx",
+    "27I_Master_Research_Results.xlsx",
+    "27J_Final_Survey_Design_Verification.xlsx"
+]
+
+copied_report_sources = set()
+
+for filename in REPORT_NAMES:
+
+    matches = sorted(
+        RESULTS_ROOT.rglob(filename)
+    )
+
+    if len(matches) == 0:
+
+        MISSING_OPTIONAL.append(filename)
+        print("[REPORT NOT FOUND]", filename)
+        continue
+
+    if len(matches) > 1:
+
+        hashes = {
+            sha256_file(path)
+            for path in matches
+        }
+
+        if len(hashes) > 1:
+
+            raise RuntimeError(
+                "Multiple nonidentical versions of report "
+                f"{filename}: {matches}"
+            )
+
+    source = matches[0]
+
+    copy_verified(
+        source,
+        PACKAGE_DIR / "06_Research_Results" / filename,
+        "Research results"
+    )
+
+    copied_report_sources.add(source.resolve())
+
+
+# ======================================================================
+# SECTION 12 - POST-HOC ANALYSES: CELLS 27K, 28, 29, 29A, 30
+# ======================================================================
+
+print("\n" + "=" * 75)
+print("STEP 9 - RECENT ANALYTICAL RESULTS")
+print("=" * 75)
+
+# Discover final Excel reports without assuming their exact filenames.
+# All candidates will be listed for manual verification.
+
+RECENT_PREFIXES = (
+    "27K",
+    "28_",
+    "29_",
+    "29A",
+    "30_",
+    "Cell27K",
+    "Cell28",
+    "Cell29",
+    "Cell30"
+)
+
+recent_reports = []
+
+for source in sorted(RESULTS_ROOT.rglob("*.xlsx")):
+
+    if source.name.startswith("~$"):
+        continue
+
+    if source.resolve() in copied_report_sources:
+        continue
+
+    if source.name.startswith(RECENT_PREFIXES):
+        recent_reports.append(source)
+
+for source in recent_reports:
+
+    # Preserve source subfolders to avoid filename collisions.
+    relative_report_path = source.relative_to(RESULTS_ROOT)
+
+    destination = (
+        PACKAGE_DIR
+        / "06_Research_Results"
+        / "Additional_Analyses"
+        / relative_report_path
+    )
+
+    copy_verified(
+        source,
+        destination,
+        "Additional analytical results"
+    )
+
+    copied_report_sources.add(source.resolve())
+
+    print("Included:", relative_report_path)
+
+check(
+    "Cell 28 report discovered",
+    any(
+        p.name.startswith(("28_", "Cell28"))
+        for p in recent_reports
+    ),
+    "Review actual Cell 28 report filename if not found.",
+    critical=False
+)
+
+check(
+    "Cell 29 report discovered",
+    any(
+        p.name.startswith(("29_", "Cell29"))
+        for p in recent_reports
+    ),
+    "Review actual Cell 29 report filename if not found.",
+    critical=False
+)
+
+print("Additional reports included:", len(recent_reports))
+
+
+# ======================================================================
+# SECTION 13 - PARTICIPANT DATA SCHEMA
+# ======================================================================
+
+print("\n" + "=" * 75)
+print("STEP 10 - DATA SCHEMA DOCUMENTATION")
+print("=" * 75)
+
+schema_records = []
+
+for parquet_path in sorted(PACKAGE_DIR.rglob("*.parquet")):
+
+    df = pd.read_parquet(parquet_path)
+
+    for column in df.columns:
+
+        schema_records.append({
+            "Dataset": str(
+                parquet_path.relative_to(PACKAGE_DIR)
+            ),
+            "Variable": column,
+            "Data_Type": str(df[column].dtype),
+            "Participants": len(df),
+            "Nonmissing_N": int(df[column].notna().sum()),
+            "Missing_N": int(df[column].isna().sum()),
+            "Missing_Percentage": float(
+                df[column].isna().mean() * 100
+            )
+        })
+
+schema_df = pd.DataFrame(schema_records)
+
+schema_df.to_csv(
+    PACKAGE_DIR
+    / "07_Documentation"
+    / "Dataset_Schema_and_Missingness.csv",
+    index=False
+)
+
+print("Schema records:", len(schema_df))
+
+
+# ======================================================================
+# SECTION 14 - PRELIMINARY PRIVACY AND CONTENT SCREENING
+# ======================================================================
+
+print("\n" + "=" * 75)
+print("STEP 11 - PRIVACY AND CONTENT SCREENING")
+print("=" * 75)
+
+# This is a preliminary screening, not a legal/privacy certification.
+
+SENSITIVE_COLUMN_NAMES = {
+    "name",
+    "first_name",
+    "last_name",
+    "full_name",
+    "email",
+    "email_address",
+    "phone",
+    "phone_number",
+    "address",
+    "street_address",
+    "social_security_number",
+    "ssn",
+    "medical_record_number",
+    "mrn",
+    "date_of_birth",
+    "dob",
+    "password",
+    "api_key",
+    "access_token",
+    "latitude",
+    "longitude"
+}
+
+flagged_columns = schema_df[
+    schema_df["Variable"]
+    .astype(str)
+    .str.lower()
+    .str.strip()
+    .isin(SENSITIVE_COLUMN_NAMES)
+]
+
+check(
+    "No obvious direct identifier columns detected",
+    flagged_columns.empty,
+    flagged_columns.to_dict("records")
+)
+
+FORBIDDEN_EXTENSIONS = {
+    ".ipynb",
+    ".py",
+    ".pkl",
+    ".pickle",
+    ".joblib",
+    ".npy",
+    ".env",
+    ".pem",
+    ".key"
+}
+
+forbidden_files = [
+    str(p.relative_to(PACKAGE_DIR))
+    for p in PACKAGE_DIR.rglob("*")
+    if p.is_file()
+    and p.suffix.lower() in FORBIDDEN_EXTENSIONS
+]
+
+check(
+    "No code, serialized models, or credential files included",
+    len(forbidden_files) == 0,
+    forbidden_files
+)
+
+# Detect local paths and possible credential-related text
+# in JSON metadata. Do not modify frozen artifacts.
+
+metadata_review = []
+
+REVIEW_TERMS = [
+    "/content/drive/",
+    "/MyDrive/",
+    "access_token",
+    "api_key",
+    "client_secret",
+    "password",
+    "private_key"
+]
+
+for path in PACKAGE_DIR.rglob("*.json"):
+
+    content = path.read_text(
+        encoding="utf-8",
+        errors="replace"
+    ).lower()
+
+    for term in REVIEW_TERMS:
+
+        if term.lower() in content:
+
+            metadata_review.append({
+                "File": str(
+                    path.relative_to(PACKAGE_DIR)
+                ),
+                "Review_Term": term,
+                "Action": "Manual review required"
+            })
+
+metadata_review_df = pd.DataFrame(
+    metadata_review,
+    columns=["File", "Review_Term", "Action"]
+)
+
+metadata_review_df.to_csv(
+    OUTPUT_DIR / "Metadata_Manual_Review.csv",
+    index=False
+)
+
+print(
+    "Metadata review flags:",
+    len(metadata_review_df)
+)
+
+print(
+    "NOTE: Participant_ID is the public NHANES survey "
+    "identifier, not a newly collected personal identifier."
+)
+
+print(
+    "Manual review of data-use conditions, metadata, "
+    "and workbook contents remains required."
+)
+
+
+# ======================================================================
+# SECTION 15 - README
+# ======================================================================
+
+print("\n" + "=" * 75)
+print("STEP 12 - REPOSITORY DOCUMENTATION")
+print("=" * 75)
+
+README = """
+# Harmonized NHANES Analytical Datasets for
+# Uncertainty-Aware Albuminuria Screening
+
+Repository version: 1.0.0
+
+## Associated study
+
+Coverage targets implicitly set clinical referral thresholds
+in uncertainty-aware albuminuria screening.
+
+## Data source
+
+The analytical datasets were derived from publicly available
+National Health and Nutrition Examination Survey (NHANES)
+data administered by the National Center for Health Statistics
+(NCHS), Centers for Disease Control and Prevention (CDC).
+
+Survey periods:
+
+- 2015-2016
+- 2017-March 2020 pre-pandemic
+- 2021-2023
+
+Official data source:
+
+https://wwwn.cdc.gov/nchs/nhanes/
+
+## Study population
+
+The harmonized adult population contains 22,760 participants
+aged 20 years or older.
+
+The analytical cohort contains 19,576 participants with valid
+urinary albumin-to-creatinine ratio (UACR) measurements.
+
+Albuminuria was defined as UACR >= 30 mg/g.
+
+This outcome represents albuminuria measured at the survey
+examination and should not be interpreted as confirmed chronic
+kidney disease.
+
+## Analytical partitions
+
+| Partition | Participants | Positive cases |
+|---|---:|---:|
+| Development | 5,347 | 681 |
+| Model validation | 3,327 | 467 |
+| Probability calibration | 2,496 | 351 |
+| Conformal calibration | 2,496 | 350 |
+| Temporal testing | 5,910 | 721 |
+| Common weighted temporal sample | 5,680 | 679 |
+
+The common weighted temporal sample is a subset of the
+temporal testing cohort and must not be counted separately
+when calculating the total analytical sample size.
+
+## Repository structure
+
+### 01_Harmonized_Data
+
+Harmonized participant-level data across survey periods,
+including adults without valid outcome measurements.
+
+### 02_Analytical_Cohorts
+
+Analytical population, excluded participants, and
+survey-period-specific cohorts.
+
+### 03_Modeling_Partitions
+
+Development, validation, probability calibration,
+conformal calibration, and final temporal evaluation data.
+
+### 04_Data_Dictionary
+
+Harmonized variable definitions, original NHANES variable
+mappings, and modeling feature sets.
+
+### 05_Research_Protocol
+
+Frozen research protocol, analytical configurations,
+artifact manifests, and available supporting registries.
+
+Historical paths recorded in these documents refer to the
+original research environment. Not all referenced artifacts
+are distributed in this data repository.
+
+### 06_Research_Results
+
+Available numerical reports supporting the study, including
+temporal validation, calibration, conformal prediction,
+selective prediction, decision utility, demographic equity,
+and statistical inference.
+
+The later supplementary analyses are exploratory where
+specified in the corresponding reports.
+
+### 07_Documentation
+
+Cohort summaries, dataset schemas, missingness information,
+and repository preparation validation records.
+
+## File formats
+
+Participant-level datasets are provided in Apache Parquet
+format to preserve data types and missing-value information.
+
+Parquet files can be loaded in Python using:
+
+    import pandas as pd
+    df = pd.read_parquet("path_to_dataset.parquet")
+
+Excel and JSON files provide analytical documentation and
+numerical results.
+
+## Survey design
+
+NHANES uses a complex multistage probability sampling design.
+
+Survey weights, strata, and primary sampling units should
+be considered when conducting population-level inference.
+
+Researchers should consult the official NCHS analytical
+guidelines before undertaking additional analyses.
+
+## Reproducibility
+
+This repository contains analytical data and supporting
+documentation. It does not contain the complete executable
+analysis pipeline or fitted model binaries.
+
+The analysis code is intended to be distributed separately
+through an associated code repository.
+
+## Intended use
+
+These materials are intended for research and methodological
+evaluation. They are not intended for direct clinical
+diagnosis or clinical decision-making.
+
+## Data-use conditions
+
+Users must comply with the applicable NHANES data-use
+conditions, including restrictions against attempting
+to identify survey participants.
+
+See DATA_LICENSE.txt for additional information.
+
+## Integrity verification
+
+FILE_MANIFEST.csv documents repository files and checksums.
+
+SHA256_CHECKSUMS.txt provides SHA-256 hashes for verifying
+file integrity.
+
+## Publication status
+
+This archive was prepared for research dissemination.
+The associated manuscript publication status and repository
+citation information should be updated before public release.
+"""
+
+write_text("README.md", README)
+
+
+# ======================================================================
+# SECTION 16 - DATA RIGHTS AND LICENSE DOCUMENTATION
+# ======================================================================
+
+LICENSE_TEXT = """
+DATA SOURCE, RIGHTS, AND CONDITIONS OF USE
+
+Original data source:
+
+National Health and Nutrition Examination Survey (NHANES),
+National Center for Health Statistics (NCHS),
+Centers for Disease Control and Prevention (CDC).
+
+https://wwwn.cdc.gov/nchs/nhanes/
+
+The original NHANES data are publicly available and remain
+subject to applicable NCHS data-use conditions.
+
+Users must not attempt to identify survey participants or
+otherwise use the data in a manner inconsistent with those
+conditions.
+
+Proposed license for original author-contributed materials:
+
+Creative Commons Attribution 4.0 International (CC BY 4.0)
+
+https://creativecommons.org/licenses/by/4.0/
+
+Copyright (c) 2026 The Authors, where applicable.
+
+The proposed license applies only to original materials
+that the authors have the right to license.
+
+It does not supersede the terms applicable to the original
+NHANES data or any third-party materials.
+
+The authors must confirm applicable rights, permissions,
+and licensing conditions before public release.
+
+This repository is intended for research use and is not
+intended for direct clinical diagnosis or decision-making.
+"""
+
+write_text("DATA_LICENSE.txt", LICENSE_TEXT)
+
+
+# ======================================================================
+# SECTION 17 - REPOSITORY METADATA
+# ======================================================================
+
+repository_metadata = {
+    "Repository_Title": (
+        "Harmonized NHANES Analytical Datasets for "
+        "Uncertainty-Aware Albuminuria Screening"
+    ),
+    "Associated_Manuscript": (
+        "Coverage targets implicitly set clinical referral "
+        "thresholds in uncertainty-aware albuminuria screening"
+    ),
+    "Repository_Version": REPOSITORY_VERSION,
+    "Preparation_Cell_Version": CELL_VERSION,
+    "Prepared_UTC": datetime.now(timezone.utc).isoformat(),
+    "Resource_Type": "Dataset",
+    "Language": "English",
+    "Source": "NHANES, NCHS, CDC",
+    "Source_URL": "https://wwwn.cdc.gov/nchs/nhanes/",
+    "Survey_Periods": [
+        "2015-2016",
+        "2017-March 2020",
+        "2021-2023"
+    ],
+    "Harmonized_Adult_N": 22760,
+    "Analytical_Cohort_N": 19576,
+    "Temporal_Test_N": 5910,
+    "Common_Weighted_Temporal_N": 5680,
+    "Primary_Outcome": "Albuminuria",
+    "Outcome_Definition": "UACR >= 30 mg/g",
+    "Primary_Models": ["M2", "M4"],
+    "Proposed_License": "CC-BY-4.0",
+    "License_Approval_Pending": True,
+    "Public_Release_Approved": False,
+    "Code_Included": False,
+    "Model_Binaries_Included": False,
+    "Manual_Content_Review_Required": True
+}
+
+write_json(
+    "07_Documentation/Repository_Metadata.json",
+    repository_metadata
+)
+
+
+# ======================================================================
+# SECTION 18 - FINAL VALIDATION REPORT
+# ======================================================================
+
+print("\n" + "=" * 75)
+print("STEP 13 - FINAL VALIDATION")
+print("=" * 75)
+
+check(
+    "All critical validation checks passed",
+    all(
+        row["Passed"]
+        for row in VALIDATION
+        if row["Critical"]
+    )
+)
+
+validation_df = pd.DataFrame(VALIDATION)
+
+validation_df.to_csv(
+    PACKAGE_DIR
+    / "07_Documentation"
+    / "Repository_Validation.csv",
+    index=False
+)
+
+pd.DataFrame(
+    {"Missing_Optional_File": MISSING_OPTIONAL}
+).to_csv(
+    OUTPUT_DIR / "Missing_Optional_Files.csv",
+    index=False
+)
+
+validation_df.to_csv(
+    OUTPUT_DIR / "Cell31_Validation_Report.csv",
+    index=False
+)
+
+source_manifest_df = pd.DataFrame(MANIFEST)
+
+source_manifest_df.to_csv(
+    PACKAGE_DIR
+    / "07_Documentation"
+    / "Source_File_Provenance.csv",
+    index=False
+)
+
+print("Total checks:", len(validation_df))
+print("Passed checks:", validation_df["Passed"].sum())
+print("Failed checks:", (~validation_df["Passed"]).sum())
+print("Missing optional files:", len(MISSING_OPTIONAL))
+
+
+# ======================================================================
+# SECTION 19 - COMPLETE FILE MANIFEST
+# ======================================================================
+
+print("\n" + "=" * 75)
+print("STEP 14 - FILE MANIFEST AND CHECKSUMS")
+print("=" * 75)
+
+manifest_records = []
+
+for path in sorted(PACKAGE_DIR.rglob("*")):
+
+    if not path.is_file():
+        continue
+
+    relative_path = path.relative_to(
+        PACKAGE_DIR
+    ).as_posix()
+
+    manifest_records.append({
+        "File": relative_path,
+        "Size_Bytes": path.stat().st_size,
+        "Size_MB": round(
+            path.stat().st_size / (1024 ** 2), 6
+        ),
+        "SHA256": sha256_file(path)
+    })
+
+manifest_df = pd.DataFrame(manifest_records)
+
+manifest_df.to_csv(
+    PACKAGE_DIR / "FILE_MANIFEST.csv",
+    index=False
+)
+
+# The checksum file includes the manifest but not itself,
+# avoiding a circular self-referencing checksum.
+
+checksum_lines = []
+
+for path in sorted(PACKAGE_DIR.rglob("*")):
+
+    if not path.is_file():
+        continue
+
+    relative_path = path.relative_to(
+        PACKAGE_DIR
+    ).as_posix()
+
+    checksum_lines.append(
+        f"{sha256_file(path)}  {relative_path}"
+    )
+
+write_text(
+    "SHA256_CHECKSUMS.txt",
+    "\n".join(checksum_lines)
+)
+
+print("Manifest entries:", len(manifest_df))
+
+
+# ======================================================================
+# SECTION 20 - CREATE ZIP ARCHIVE
+# ======================================================================
+
+print("\n" + "=" * 75)
+print("STEP 15 - CREATE ZENODO ZIP ARCHIVE")
+print("=" * 75)
+
+LOCAL_ZIP = WORK_DIR / ZIP_NAME
+
+with zipfile.ZipFile(
+    LOCAL_ZIP,
+    mode="w",
+    compression=zipfile.ZIP_DEFLATED,
+    compresslevel=6,
+    allowZip64=True
+) as zf:
+
+    for path in sorted(PACKAGE_DIR.rglob("*")):
+
+        if path.is_file():
+
+            zf.write(
+                path,
+                arcname=path.relative_to(
+                    PACKAGE_DIR
+                ).as_posix()
+            )
+
+print(
+    "Local archive size:",
+    f"{LOCAL_ZIP.stat().st_size / (1024 ** 2):.2f} MB"
+)
+
+
+# ======================================================================
+# SECTION 21 - VERIFY ARCHIVE CONTENTS
+# ======================================================================
+
+print("\n" + "=" * 75)
+print("STEP 16 - VERIFY ZIP ARCHIVE")
+print("=" * 75)
+
+with zipfile.ZipFile(LOCAL_ZIP, "r") as zf:
+
+    check(
+        "ZIP archive passes CRC integrity test",
+        zf.testzip() is None
+    )
+
+    archive_names = zf.namelist()
+
+    check(
+        "No duplicated archive paths",
+        len(archive_names) == len(set(archive_names))
+    )
+
+    expected_names = {
+        p.relative_to(PACKAGE_DIR).as_posix()
+        for p in PACKAGE_DIR.rglob("*")
+        if p.is_file()
+    }
+
+    check(
+        "ZIP contains all staged repository files",
+        set(archive_names) == expected_names
+    )
+
+    for record in manifest_records:
+
+        h = hashlib.sha256()
+
+        with zf.open(record["File"]) as f:
+
+            for chunk in iter(
+                lambda: f.read(1024 * 1024),
+                b""
+            ):
+
+                h.update(chunk)
+
+        check(
+            f"ZIP SHA256: {record['File']}",
+            h.hexdigest() == record["SHA256"]
+        )
+
+    # Independently verify every listed checksum,
+    # including FILE_MANIFEST.csv.
+
+    checksum_text = zf.read(
+        "SHA256_CHECKSUMS.txt"
+    ).decode("utf-8")
+
+    for line in checksum_text.splitlines():
+
+        expected, filename = line.split("  ", 1)
+
+        h = hashlib.sha256()
+
+        with zf.open(filename) as f:
+
+            for chunk in iter(
+                lambda: f.read(1024 * 1024),
+                b""
+            ):
+
+                h.update(chunk)
+
+        check(
+            f"Checksum verified: {filename}",
+            h.hexdigest() == expected
+        )
+
+
+# ======================================================================
+# SECTION 22 - SAVE VERIFIED ARCHIVE TO GOOGLE DRIVE
+# ======================================================================
+
+print("\n" + "=" * 75)
+print("STEP 17 - SAVE TO GOOGLE DRIVE")
+print("=" * 75)
+
+local_zip_hash = sha256_file(LOCAL_ZIP)
+
+TEMP_DRIVE_ZIP = OUTPUT_DIR / (ZIP_NAME + ".partial")
+
+shutil.copy2(
+    LOCAL_ZIP,
+    TEMP_DRIVE_ZIP
+)
+
+check(
+    "Google Drive archive matches local archive",
+    sha256_file(TEMP_DRIVE_ZIP) == local_zip_hash
+)
+
+# Preserve an existing archive rather than overwrite it.
+
+if ZIP_PATH.exists():
+
+    existing_hash = sha256_file(ZIP_PATH)
+
+    if existing_hash != local_zip_hash:
+
+        timestamp = datetime.now(
+            timezone.utc
+        ).strftime("%Y%m%d_%H%M%S_%f")
+
+        backup_path = OUTPUT_DIR / (
+            f"Previous_{timestamp}_{ZIP_NAME}"
+        )
+
+        ZIP_PATH.rename(backup_path)
+
+        print(
+            "Previous archive preserved:",
+            backup_path.name
+        )
+
+os.replace(TEMP_DRIVE_ZIP, ZIP_PATH)
+
+check(
+    "Final Google Drive archive hash verified",
+    sha256_file(ZIP_PATH) == local_zip_hash
+)
+
+manifest_df.to_csv(
+    OUTPUT_DIR / "FILE_MANIFEST.csv",
+    index=False
+)
+
+(OUTPUT_DIR / f"{ZIP_NAME}.sha256").write_text(
+    f"{local_zip_hash}  {ZIP_NAME}\n",
+    encoding="utf-8"
+)
+
+# External validation report includes archive checks
+# performed after the internal manifest was finalized.
+
+final_validation_df = pd.DataFrame(VALIDATION)
+
+final_validation_df.to_csv(
+    OUTPUT_DIR / "Cell31_Validation_Report.csv",
+    index=False
+)
+
+
+# ======================================================================
+# SECTION 23 - SAVE CHECKPOINT
+# ======================================================================
+
+print("\n" + "=" * 75)
+print("STEP 18 - SAVE CELL 31 CHECKPOINT")
+print("=" * 75)
+
+critical_passed = all(
+    row["Passed"]
+    for row in VALIDATION
+    if row["Critical"]
+)
+
+optional_failures = [
+    row["Check"]
+    for row in VALIDATION
+    if not row["Passed"]
+    and not row["Critical"]
+]
+
+checkpoint = {
+    "Cell": "31",
+    "Cell_Version": CELL_VERSION,
+    "Repository_Version": REPOSITORY_VERSION,
+    "Completed_UTC": datetime.now(timezone.utc).isoformat(),
+    "Status": "COMPLETED_PENDING_MANUAL_REVIEW",
+    "All_Critical_Checks_Passed": critical_passed,
+    "Total_Validation_Checks": len(VALIDATION),
+    "Passed_Validation_Checks": int(
+        final_validation_df["Passed"].sum()
+    ),
+    "Failed_Validation_Checks": int(
+        (~final_validation_df["Passed"]).sum()
+    ),
+    "Optional_Validation_Failures": optional_failures,
+    "Missing_Optional_Files": MISSING_OPTIONAL,
+    "Harmonized_Adult_N": 22760,
+    "Analytical_Cohort_N": 19576,
+    "Temporal_Test_N": 5910,
+    "Common_Weighted_Temporal_N": 5680,
+    "Frozen_Artifacts_Verified": len(frozen_artifacts),
+    "Archive_Path": str(ZIP_PATH),
+    "Archive_SHA256": local_zip_hash,
+    "Archive_Size_Bytes": ZIP_PATH.stat().st_size,
+    "Archive_Size_MB": round(
+        ZIP_PATH.stat().st_size / (1024 ** 2), 4
+    ),
+    "Archive_File_Count": len(archive_names),
+    "Metadata_Review_Flags": len(metadata_review),
+    "Model_Retraining_Performed": False,
+    "Bootstrap_Recalculation_Performed": False,
+    "Original_Research_Data_Modified": False,
+    "Archive_Integrity_Verified": True,
+    "Ready_For_Private_Zenodo_Draft": critical_passed,
+    "Manual_Content_Review_Required": True,
+    "License_Review_Required": True,
+    "Public_Release_Approved": False,
+    "Zenodo_Upload_Performed": False,
+    "Zenodo_Publication_Performed": False
+}
+
+CHECKPOINT_PATH = (
+    CHECKPOINT_DIR / "Cell_31_Checkpoint.json"
+)
+
+TEMP_CHECKPOINT = CHECKPOINT_PATH.with_suffix(
+    ".json.partial"
+)
+
+with open(
+    TEMP_CHECKPOINT,
+    "w",
+    encoding="utf-8"
+) as f:
+
+    json.dump(
+        checkpoint,
+        f,
+        indent=2,
+        ensure_ascii=False,
+        default=str
+    )
+
+os.replace(
+    TEMP_CHECKPOINT,
+    CHECKPOINT_PATH
+)
+
+with open(
+    OUTPUT_DIR / "Cell31_Repository_Summary.json",
+    "w",
+    encoding="utf-8"
+) as f:
+
+    json.dump(
+        checkpoint,
+        f,
+        indent=2,
+        ensure_ascii=False,
+        default=str
+    )
+
+
+# ======================================================================
+# SECTION 24 - FINAL EXECUTION SUMMARY
+# ======================================================================
+
+print("\n" + "=" * 75)
+print("CELL 31 COMPLETED")
+print("=" * 75)
+
+print("Repository version:", REPOSITORY_VERSION)
+print("Harmonized adults:", 22760)
+print("Analytical cohort:", 19576)
+print("Temporal test:", 5910)
+print("Common weighted temporal sample:", 5680)
+
+print("\nVALIDATION")
+print("-" * 75)
+
+print("Total checks:", len(VALIDATION))
+
+print(
+    "Passed:",
+    int(final_validation_df["Passed"].sum())
+)
+
+print(
+    "Failed:",
+    int((~final_validation_df["Passed"]).sum())
+)
+
+print("All critical checks passed:", critical_passed)
+print("Missing optional files:", len(MISSING_OPTIONAL))
+print("Metadata review flags:", len(metadata_review))
+
+print("\nARCHIVE")
+print("-" * 75)
+
+print("Filename:", ZIP_NAME)
+print("Files:", len(archive_names))
+
+print(
+    "Size:",
+    f"{ZIP_PATH.stat().st_size / (1024 ** 2):.2f} MB"
+)
+
+print("SHA256:", local_zip_hash)
+
+print("\nGOOGLE DRIVE LOCATION")
+print("-" * 75)
+print(ZIP_PATH)
+
+print("\nCHECKPOINT")
+print(CHECKPOINT_PATH)
+
+print("\nIMPORTANT")
+print("-" * 75)
+
+print("No model retraining performed.")
+print("No bootstrap recalculation performed.")
+print("No original research data modified.")
+print("No automatic Zenodo upload performed.")
+print("No public release performed.")
+
+if optional_failures:
+    print("\nOPTIONAL CHECKS REQUIRING REVIEW:")
+    for item in optional_failures:
+        print("-", item)
+
+if MISSING_OPTIONAL:
+    print("\nMISSING OPTIONAL FILES:")
+    for item in MISSING_OPTIONAL:
+        print("-", item)
+
+print("\nReview archive contents and licensing before release.")
+print("Save as a private Zenodo draft. Do not publish yet.")
+
+print("=" * 75)
+
+# ======================================================================
+# END OF CELL 31
+# ======================================================================

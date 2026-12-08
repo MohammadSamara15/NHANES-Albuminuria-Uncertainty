@@ -1,0 +1,3362 @@
+
+# ============================================================
+# CELL 27B — FROZEN TEMPORAL MODEL PREDICTIONS
+# AND PROBABILITY CALIBRATION
+# Version 27B.1.0
+#
+# Independent temporal cohort: NHANES 2021-2023
+#
+# No model training
+# No preprocessing refitting
+# No calibration refitting
+# No threshold optimization
+# No predictive performance evaluation
+# ============================================================
+
+import json
+import hashlib
+import time
+import os
+import joblib
+import platform
+import importlib.metadata
+import warnings
+
+import numpy as np
+import pandas as pd
+
+from pathlib import Path
+from datetime import datetime, timezone
+from IPython.display import display
+from sklearn.exceptions import InconsistentVersionWarning
+
+START_TIME = time.time()
+VERSION = '27B.1.0'
+
+EXPECTED_N = 5910
+EXPECTED_WEIGHTED_N = 5680
+
+MODEL_IDS = ['M1', 'M2', 'M3', 'M4', 'M6']
+PRIMARY_MODELS = ['M2', 'M4']
+
+EXPECTED_FEATURE_COUNTS = {
+    'M1': 16,
+    'M2': 26,
+    'M3': 40,
+    'M4': 33,
+    'M6': 26
+}
+
+FITTING_STRATEGIES = [
+    'Unweighted',
+    'Survey_Weighted'
+]
+
+# Set True after accepting the documented CDC weight rules.
+# This records researcher approval, not CDC endorsement
+# of the complete research methodology.
+
+RESEARCHER_APPROVAL = True
+
+RESUME = True
+
+# Stop on incompatible scikit-learn serialization versions.
+warnings.filterwarnings(
+    'error',
+    category=InconsistentVersionWarning
+)
+
+# ============================================================
+# 1. DIRECTORIES
+# ============================================================
+
+BASE_DIR = Path(
+    '/content/drive/MyDrive/NHANES_Research'
+)
+
+assert BASE_DIR.exists(), (
+    'Google Drive is not mounted.'
+)
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+PROTOCOL_DIR = (
+    BASE_DIR
+    / '06_Uncertainty'
+    / 'Final_Research_Protocol'
+)
+
+REPORT_DIR = (
+    BASE_DIR
+    / '07_Results'
+    / 'Temporal_Validation'
+    / '27B_Frozen_Predictions'
+)
+
+PREDICTION_DIR = (
+    REPORT_DIR
+    / 'Model_Predictions'
+)
+
+MODEL_REGISTRY_PATH = (
+    BASE_DIR
+    / '07_Results'
+    / 'Model_Selection'
+    / 'Selected_Model_Registry.json'
+)
+
+CALIBRATION_REGISTRY_PATH = (
+    BASE_DIR
+    / '07_Results'
+    / 'Probability_Calibration'
+    / 'Calibration_Registry.json'
+)
+
+ASSESSMENT_PATH = (
+    BASE_DIR
+    / '02_Processed_Data'
+    / 'Modeling_Partitions'
+    / 'Conformal_Calibration.parquet'
+)
+
+ASSESSMENT_PREDICTIONS_PATH = (
+    BASE_DIR
+    / '07_Results'
+    / 'Calibration_Assessment'
+    / 'Assessment_Predictions'
+    / 'Cell19_Assessment_Predictions.parquet'
+)
+
+for directory in [
+    REPORT_DIR,
+    PREDICTION_DIR
+]:
+    directory.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+# ============================================================
+# 2. UTILITY FUNCTIONS
+# ============================================================
+
+def load_json(path):
+
+    with open(path, encoding='utf-8') as f:
+        return json.load(f)
+
+
+def file_hash(path):
+
+    digest = hashlib.sha256()
+
+    with open(path, 'rb') as f:
+
+        for block in iter(
+            lambda: f.read(1024 * 1024),
+            b''
+        ):
+            digest.update(block)
+
+    return digest.hexdigest()
+
+
+def assert_hash(path, expected):
+
+    assert path.exists(), (
+        f'Missing artifact: {path}'
+    )
+
+    actual = file_hash(path)
+
+    assert actual == expected, (
+        f'Hash mismatch: {path}'
+    )
+
+    return actual
+
+
+def resolve_path(path):
+
+    path = Path(path)
+
+    if not path.is_absolute():
+        path = BASE_DIR / path
+
+    return path
+
+
+def save_json(data, path):
+
+    temporary = path.with_suffix('.tmp')
+
+    with open(
+        temporary,
+        'w',
+        encoding='utf-8'
+    ) as f:
+
+        json.dump(
+            data,
+            f,
+            indent=4,
+            default=str,
+            allow_nan=False
+        )
+
+    os.replace(temporary, path)
+
+
+def save_parquet(df, path):
+
+    temporary = path.with_suffix(
+        '.tmp.parquet'
+    )
+
+    df.to_parquet(
+        temporary,
+        index=False
+    )
+
+    os.replace(temporary, path)
+
+
+def utc_now():
+
+    return datetime.now(
+        timezone.utc
+    ).isoformat()
+
+
+def validate_probabilities(p, expected_n):
+
+    p = np.asarray(
+        p,
+        dtype=np.float64
+    ).reshape(-1)
+
+    assert len(p) == expected_n
+    assert np.isfinite(p).all()
+    assert (p >= 0).all()
+    assert (p <= 1).all()
+
+    return p
+
+
+def kish_ess(weights):
+
+    w = np.asarray(
+        weights,
+        dtype=float
+    )
+
+    w = w[
+        np.isfinite(w)
+        & (w > 0)
+    ]
+
+    if len(w) == 0:
+        return np.nan
+
+    return float(
+        w.sum() ** 2
+        / np.sum(w ** 2)
+    )
+
+
+def package_version(package):
+
+    try:
+        return importlib.metadata.version(
+            package
+        )
+
+    except importlib.metadata.PackageNotFoundError:
+        return 'Not installed'
+
+
+def signature_hash(data):
+
+    encoded = json.dumps(
+        data,
+        sort_keys=True,
+        default=str
+    ).encode('utf-8')
+
+    return hashlib.sha256(
+        encoded
+    ).hexdigest()
+
+
+# ============================================================
+# 3. VERIFY PREVIOUS CHECKPOINTS
+# ============================================================
+
+checkpoint26_path = (
+    CHECKPOINT_DIR
+    / 'Cell_26_Checkpoint.json'
+)
+
+checkpoint27a2_path = (
+    CHECKPOINT_DIR
+    / 'Cell_27A2_Checkpoint.json'
+)
+
+checkpoint26 = load_json(
+    checkpoint26_path
+)
+
+checkpoint27a2 = load_json(
+    checkpoint27a2_path
+)
+
+checkpoint17 = load_json(
+    CHECKPOINT_DIR
+    / 'Cell_17_Checkpoint.json'
+)
+
+checkpoint18 = load_json(
+    CHECKPOINT_DIR
+    / 'Cell_18_Checkpoint.json'
+)
+
+checkpoint19 = load_json(
+    CHECKPOINT_DIR
+    / 'Cell_19_Checkpoint.json'
+)
+
+assert checkpoint26[
+    'Final_Protocol_Locked'
+] is True
+
+assert checkpoint27a2[
+    'All_Integrity_Checks_Passed'
+] is True
+
+assert checkpoint27a2[
+    'All_Automated_Validation_Checks_Passed'
+] is True
+
+assert checkpoint27a2[
+    'Weight_Correction_Applied'
+] is True
+
+assert checkpoint27a2[
+    'Confirmed_Weight_Corrections_N'
+] == 230
+
+assert checkpoint27a2[
+    'Temporal_Cohort_N'
+] == EXPECTED_N
+
+assert checkpoint27a2[
+    'Phlebotomy_Weighted_Evaluation_N'
+] == EXPECTED_WEIGHTED_N
+
+assert checkpoint27a2[
+    'Predictive_Performance_Evaluated'
+] is False
+
+assert checkpoint27a2[
+    'Base_Models_Retrained'
+] is False
+
+assert checkpoint27a2[
+    'Calibrators_Refitted'
+] is False
+
+assert checkpoint27a2[
+    'Conformal_Thresholds_Refitted'
+] is False
+
+allowed_checkpoints = {
+    'Cell_27A_Checkpoint.json',
+    'Cell_27A1_Checkpoint.json',
+    'Cell_27A2_Checkpoint.json',
+    'Cell_27B_Checkpoint.json'
+}
+
+later_checkpoints = [
+
+    p.name
+
+    for p in CHECKPOINT_DIR.glob(
+        'Cell_27*_Checkpoint.json'
+    )
+
+    if p.name not in allowed_checkpoints
+]
+
+assert not later_checkpoints, (
+    f'Later stages already exist: '
+    f'{later_checkpoints}'
+)
+
+print('[OK] Previous checkpoints verified.')
+
+# ============================================================
+# 4. VERIFY LOCKED PROTOCOL AND FROZEN ARTIFACTS
+# ============================================================
+
+protocol_path = (
+    PROTOCOL_DIR
+    / 'Final_Research_Protocol.json'
+)
+
+manifest_path = (
+    PROTOCOL_DIR
+    / 'Frozen_Artifact_Manifest.json'
+)
+
+assert_hash(
+    protocol_path,
+    checkpoint26['Protocol_SHA256']
+)
+
+assert_hash(
+    manifest_path,
+    checkpoint26['Manifest_SHA256']
+)
+
+manifest = load_json(
+    manifest_path
+)
+
+integrity_records = []
+
+frozen_paths = {}
+
+for record in manifest['Artifacts']:
+
+    path = resolve_path(
+        record['Path']
+    )
+
+    actual = assert_hash(
+        path,
+        record['SHA256']
+    )
+
+    assert path.stat().st_size == (
+        record['Size_Bytes']
+    )
+
+    frozen_paths[
+        str(path.resolve())
+    ] = actual
+
+    integrity_records.append({
+        'Artifact': record['Path'],
+        'SHA256': actual,
+        'Passed': True
+    })
+
+integrity_df = pd.DataFrame(
+    integrity_records
+)
+
+print(
+    '[OK] Frozen artifacts verified:',
+    len(integrity_df)
+)
+
+# ============================================================
+# 5. VERIFY CORRECTED TEMPORAL ARTIFACTS
+# ============================================================
+
+temporal_path = resolve_path(
+    checkpoint27a2[
+        'Corrected_Cohort_Path'
+    ]
+)
+
+survey_frame_path = resolve_path(
+    checkpoint27a2[
+        'Survey_Design_Frame_Path'
+    ]
+)
+
+eligibility_registry_path = resolve_path(
+    checkpoint27a2[
+        'Eligibility_Registry_Path'
+    ]
+)
+
+previous_report_path = resolve_path(
+    checkpoint27a2[
+        'Report_Path'
+    ]
+)
+
+assert_hash(
+    temporal_path,
+    checkpoint27a2[
+        'Corrected_Cohort_SHA256'
+    ]
+)
+
+assert_hash(
+    survey_frame_path,
+    checkpoint27a2[
+        'Survey_Design_Frame_SHA256'
+    ]
+)
+
+assert_hash(
+    eligibility_registry_path,
+    checkpoint27a2[
+        'Eligibility_Registry_SHA256'
+    ]
+)
+
+assert_hash(
+    previous_report_path,
+    checkpoint27a2[
+        'Report_SHA256'
+    ]
+)
+
+eligibility_registry = load_json(
+    eligibility_registry_path
+)
+
+assert set(
+    eligibility_registry[
+        'Authorized_Model_Candidates'
+    ]
+) == set(MODEL_IDS)
+
+assert eligibility_registry[
+    'M5_Temporal_Evaluation_Authorized'
+] is False
+
+print('[OK] Corrected temporal artifacts verified.')
+
+# ============================================================
+# 6. DOCUMENTED SURVEY WEIGHT APPROVAL
+# ============================================================
+
+CDC_SOURCES = [
+
+    {
+        'Document':
+            'NHANES 2021-2023 Standard Biochemistry '
+            'Profile: Analytic Notes',
+
+        'URL':
+            'https://wwwn.cdc.gov/Nchs/Data/Nhanes/'
+            'Public/2021/DataFiles/BIOPRO_L.htm',
+
+        'Finding':
+            'Phlebotomy weights are required for '
+            'analyses using blood-derived variables. '
+            'Eligible participants without blood '
+            'specimens receive zero phlebotomy weights.'
+    },
+
+    {
+        'Document':
+            'NHANES 2021-2023 Sample Design and '
+            'Analytic Guidelines',
+
+        'URL':
+            'https://wwwn.cdc.gov/nchs/nhanes/'
+            'continuousnhanes/overviewbrief.aspx'
+            '?cycle=2021-2023',
+
+        'Finding':
+            'The new phlebotomy weight addresses '
+            'potential blood collection nonresponse bias.'
+    },
+
+    {
+        'Document':
+            'NHANES Weighting Tutorial',
+
+        'URL':
+            'https://wwwn.cdc.gov/nchs/nhanes/'
+            'tutorials/weighting.aspx',
+
+        'Finding':
+            'Select weights according to the '
+            'components used in the analysis.'
+    }
+]
+
+expected_weights = {
+    'M1': 'MEC_Weight',
+    'M2': 'Phlebotomy_Weight',
+    'M3': 'Phlebotomy_Weight',
+    'M4': 'Phlebotomy_Weight',
+    'M6': 'Phlebotomy_Weight'
+}
+
+for model_id, weight in expected_weights.items():
+
+    assert eligibility_registry[
+        'Model_Weight_Mapping'
+    ][model_id]['Weight'] == weight
+
+assert RESEARCHER_APPROVAL is True, (
+    'Review and approve the documented '
+    'weight rules before proceeding.'
+)
+
+approval_record = {
+
+    'Version': VERSION,
+
+    'Approval_Date_UTC': utc_now(),
+
+    'Researcher_Approval':
+        RESEARCHER_APPROVAL,
+
+    'CDC_Sources': CDC_SOURCES,
+
+    'Approved_Weight_Mapping':
+        expected_weights,
+
+    'Confirmed_Zero_Corrections': 230,
+
+    'Unweighted_N': EXPECTED_N,
+
+    'Phlebotomy_Weighted_N':
+        EXPECTED_WEIGHTED_N,
+
+    'Common_Comparison_Weight':
+        'Phlebotomy_Weight',
+
+    'Common_Comparison_N':
+        EXPECTED_WEIGHTED_N,
+
+    'Original_Protocol_SHA256':
+        file_hash(protocol_path),
+
+    'Cell27A2_Checkpoint_SHA256':
+        file_hash(checkpoint27a2_path),
+
+    'Corrected_Cohort_SHA256':
+        file_hash(temporal_path),
+
+    'Outcome_Nonresponse_Bias_Resolved':
+        False,
+
+    'Full_All_Age_Design_Verified':
+        False,
+
+    'Original_Protocol_Modified':
+        False,
+
+    'Cell27B_Authorized':
+        True
+}
+
+approval_path = (
+    REPORT_DIR
+    / 'Temporal_Weight_Documentation_Approval.json'
+)
+
+save_json(
+    approval_record,
+    approval_path
+)
+
+print('[OK] Survey-weight approval documented.')
+
+# ============================================================
+# 7. LOAD FROZEN MODEL AND CALIBRATION REGISTRIES
+# ============================================================
+
+assert_hash(
+    MODEL_REGISTRY_PATH,
+    checkpoint17[
+        'Model_Registry_SHA256'
+    ]
+)
+
+assert_hash(
+    CALIBRATION_REGISTRY_PATH,
+    checkpoint18[
+        'Calibration_Registry_SHA256'
+    ]
+)
+
+model_registry = load_json(
+    MODEL_REGISTRY_PATH
+)
+
+calibration_registry = load_json(
+    CALIBRATION_REGISTRY_PATH
+)
+
+models = {
+
+    record['Model_ID']: record
+
+    for record in model_registry['Models']
+}
+
+calibrators = {
+
+    (
+        record['Model_ID'],
+        record['Fitting_Strategy']
+    ): record
+
+    for record in calibration_registry[
+        'Calibrators'
+    ]
+}
+
+assert set(PRIMARY_MODELS) == set(
+    model_registry['Primary_Models']
+)
+
+for model_id in MODEL_IDS:
+
+    assert model_id in models
+
+    record = models[model_id]
+
+    assert record[
+        'Measurement_Scenario'
+    ] == 'Original'
+
+    assert len(record['Features']) == (
+        EXPECTED_FEATURE_COUNTS[model_id]
+    )
+
+    assert len(set(record['Features'])) == (
+        len(record['Features'])
+    )
+
+    for strategy in FITTING_STRATEGIES:
+
+        assert (
+            model_id,
+            strategy
+        ) in calibrators
+
+print('[OK] Frozen registries verified.')
+
+# ============================================================
+# 8. VERIFY FEATURE WHITELISTS
+# ============================================================
+
+FORBIDDEN_FEATURES = {
+
+    'Participant_ID',
+    'SEQN',
+    'Albuminuria',
+    'Albuminuria_Category',
+    'UACR',
+    'UACR_Recalculated',
+    'Valid_UACR',
+    'URDACT',
+    'URXUMA',
+    'URXUCR',
+    'Urinary_Albumin',
+    'Urinary_Creatinine',
+    'MEC_Weight',
+    'Phlebotomy_Weight',
+    'Survey_Stratum',
+    'Survey_PSU',
+    'NHANES_Cycle',
+    'Study_Partition',
+    'Modeling_Partition'
+}
+
+all_features = sorted({
+
+    feature
+
+    for model_id in MODEL_IDS
+
+    for feature in models[
+        model_id
+    ]['Features']
+})
+
+assert not (
+    set(all_features)
+    & FORBIDDEN_FEATURES
+)
+
+assert not any(
+
+    feature.startswith(
+        (
+            'Original_',
+            'Pre_Correction_',
+            'Eligible_'
+        )
+    )
+
+    for feature in all_features
+)
+
+feature_audit_records = []
+
+for model_id in MODEL_IDS:
+
+    for order, feature in enumerate(
+
+        models[model_id]['Features'],
+
+        start=1
+    ):
+
+        feature_audit_records.append({
+
+            'Model_ID': model_id,
+
+            'Feature_Order': order,
+
+            'Feature': feature,
+
+            'Forbidden_Feature': False
+        })
+
+feature_audit_df = pd.DataFrame(
+    feature_audit_records
+)
+
+print('[OK] Frozen feature whitelists verified.')
+
+# ============================================================
+# 9. LOAD TEMPORAL PREDICTORS WITHOUT OUTCOMES
+# ============================================================
+
+ADMIN_COLUMNS = [
+
+    'Participant_ID',
+
+    'MEC_Weight',
+
+    'Phlebotomy_Weight',
+
+    'Survey_Stratum',
+
+    'Survey_PSU',
+
+    'Eligible_Unweighted',
+
+    'Eligible_MEC_Weighted',
+
+    'Eligible_Phlebotomy_Weighted',
+
+    'Eligible_Common_Weighted',
+
+    'Phlebotomy_Zero_Corrected'
+]
+
+required_columns = list(
+
+    dict.fromkeys(
+
+        ADMIN_COLUMNS + all_features
+    )
+)
+
+temporal = pd.read_parquet(
+
+    temporal_path,
+
+    columns=required_columns
+)
+
+assert len(temporal) == EXPECTED_N
+
+assert temporal[
+    'Participant_ID'
+].notna().all()
+
+assert not temporal[
+    'Participant_ID'
+].duplicated().any()
+
+assert temporal[
+    'Eligible_Unweighted'
+].sum() == EXPECTED_N
+
+assert temporal[
+    'Eligible_MEC_Weighted'
+].sum() == EXPECTED_N
+
+assert temporal[
+    'Eligible_Phlebotomy_Weighted'
+].sum() == EXPECTED_WEIGHTED_N
+
+assert temporal[
+    'Eligible_Common_Weighted'
+].sum() == EXPECTED_WEIGHTED_N
+
+assert temporal[
+    'Phlebotomy_Zero_Corrected'
+].sum() == 230
+
+assert 'Albuminuria' not in temporal.columns
+assert 'UACR' not in temporal.columns
+
+assert np.isfinite(
+    temporal['MEC_Weight']
+).all()
+
+assert np.isfinite(
+    temporal['Phlebotomy_Weight']
+).all()
+
+assert temporal[
+    'MEC_Weight'
+].gt(0).all()
+
+assert temporal[
+    'Phlebotomy_Weight'
+].ge(0).all()
+
+assert temporal[
+    'Phlebotomy_Weight'
+].gt(0).equals(
+
+    temporal[
+        'Eligible_Phlebotomy_Weighted'
+    ]
+)
+
+print(
+    '[OK] Temporal predictors loaded:',
+    temporal.shape
+)
+
+print('[OK] Temporal outcomes not loaded.')
+
+# ============================================================
+# 10. VERIFY PARTICIPANT SEPARATION
+# ============================================================
+
+PARTITION_DIR = (
+    BASE_DIR
+    / '02_Processed_Data'
+    / 'Modeling_Partitions'
+)
+
+partition_names = [
+
+    'Development',
+
+    'Model_Validation',
+
+    'Probability_Calibration',
+
+    'Conformal_Calibration'
+]
+
+temporal_ids = set(
+    temporal['Participant_ID']
+)
+
+partition_audit_records = []
+
+for partition_name in partition_names:
+
+    partition_path = (
+
+        PARTITION_DIR
+
+        / f'{partition_name}.parquet'
+    )
+
+    historical_ids = pd.read_parquet(
+
+        partition_path,
+
+        columns=['Participant_ID']
+    )
+
+    overlap = temporal_ids.intersection(
+
+        set(
+            historical_ids[
+                'Participant_ID'
+            ]
+        )
+    )
+
+    assert len(overlap) == 0
+
+    partition_audit_records.append({
+
+        'Historical_Partition':
+            partition_name,
+
+        'Historical_N':
+            len(historical_ids),
+
+        'Temporal_N':
+            len(temporal),
+
+        'Overlapping_Participants':
+            len(overlap),
+
+        'Passed': True
+    })
+
+partition_audit_df = pd.DataFrame(
+    partition_audit_records
+)
+
+print('[OK] No participant overlap.')
+
+# ============================================================
+# 11. SOFTWARE ENVIRONMENT
+# ============================================================
+
+environment = {
+
+    'Python': platform.python_version(),
+
+    'numpy': package_version('numpy'),
+
+    'pandas': package_version('pandas'),
+
+    'scikit-learn':
+        package_version('scikit-learn'),
+
+    'scipy': package_version('scipy'),
+
+    'xgboost': package_version('xgboost'),
+
+    'lightgbm': package_version('lightgbm'),
+
+    'joblib': package_version('joblib'),
+
+    'pyarrow': package_version('pyarrow')
+}
+
+environment_df = pd.DataFrame(
+
+    list(environment.items()),
+
+    columns=['Package', 'Version']
+)
+
+display(environment_df)
+
+# ============================================================
+# 12. FROZEN PROBABILITY CALIBRATION FUNCTION
+# ============================================================
+
+def apply_frozen_calibrator(
+    raw_probability,
+    artifact
+):
+
+    p = np.asarray(
+
+        raw_probability,
+
+        dtype=np.float64
+    ).reshape(-1)
+
+    method = artifact['Method']
+
+    calibrator = artifact['Calibrator']
+
+    if method == 'Uncalibrated':
+
+        result = p.copy()
+
+    elif method == 'Platt_Scaling':
+
+        assert calibrator is not None
+
+        epsilon = float(
+
+            artifact['Logit_Epsilon']
+        )
+
+        assert 0 < epsilon < 0.5
+
+        clipped = np.clip(
+
+            p,
+
+            epsilon,
+
+            1 - epsilon
+        )
+
+        logits = np.log(
+
+            clipped / (1 - clipped)
+        ).reshape(-1, 1)
+
+        positive_index = list(
+
+            calibrator.classes_
+
+        ).index(1)
+
+        result = calibrator.predict_proba(
+
+            logits
+
+        )[:, positive_index]
+
+    elif method == 'Isotonic_Regression':
+
+        assert calibrator is not None
+
+        result = calibrator.predict(p)
+
+    else:
+
+        raise ValueError(
+
+            f'Unknown calibration method: '
+            f'{method}'
+        )
+
+    return validate_probabilities(
+
+        result,
+
+        len(p)
+    )
+
+# ============================================================
+# 13. VERIFY CALIBRATION IMPLEMENTATION
+# ============================================================
+
+test_probability = np.array([
+
+    0.0,
+
+    0.1,
+
+    0.5,
+
+    0.9,
+
+    1.0
+])
+
+identity_result = apply_frozen_calibrator(
+
+    test_probability,
+
+    {
+
+        'Method': 'Uncalibrated',
+
+        'Calibrator': None
+    }
+)
+
+assert np.array_equal(
+
+    identity_result,
+
+    test_probability
+)
+
+print('[OK] Identity calibration unit test passed.')
+
+# ============================================================
+# 14. LOAD HISTORICAL REPRODUCTION DATA
+# ============================================================
+
+# Reproduce the already saved Cell 19 probabilities.
+# No historical or temporal outcome values are required.
+#
+# This verifies that the current software environment
+# and prediction implementation reproduce frozen outputs.
+
+assert_hash(
+
+    ASSESSMENT_PATH,
+
+    checkpoint19[
+        'Assessment_Data_SHA256'
+    ]
+)
+
+assert_hash(
+
+    ASSESSMENT_PREDICTIONS_PATH,
+
+    checkpoint19[
+        'Assessment_Predictions_SHA256'
+    ]
+)
+
+assessment = pd.read_parquet(
+
+    ASSESSMENT_PATH,
+
+    columns=[
+
+        'Participant_ID'
+
+    ] + all_features
+)
+
+historical_probability_columns = [
+
+    f'{model_id}__{scenario}'
+
+    for model_id in MODEL_IDS
+
+    for scenario in [
+
+        'Original',
+
+        'Unweighted_Calibration',
+
+        'Weighted_Calibration'
+    ]
+]
+
+assessment_saved = pd.read_parquet(
+
+    ASSESSMENT_PREDICTIONS_PATH,
+
+    columns=[
+
+        'Participant_ID'
+
+    ] + historical_probability_columns
+)
+
+assert not assessment[
+    'Participant_ID'
+].duplicated().any()
+
+assert not assessment_saved[
+    'Participant_ID'
+].duplicated().any()
+
+assert len(assessment) == 2496
+assert len(assessment_saved) == 2496
+
+assert set(
+    assessment['Participant_ID']
+) == set(
+    assessment_saved['Participant_ID']
+)
+
+assessment_saved = (
+
+    assessment_saved
+
+    .set_index('Participant_ID')
+
+    .loc[
+        assessment['Participant_ID']
+    ]
+
+    .reset_index()
+)
+
+print('[OK] Historical reproduction data loaded.')
+
+# ============================================================
+# 15. MODEL AND CALIBRATOR LOADING FUNCTIONS
+# ============================================================
+
+def load_frozen_model(model_id):
+
+    record = models[model_id]
+
+    path = resolve_path(
+
+        record['Model_Path']
+    )
+
+    actual_hash = assert_hash(
+
+        path,
+
+        record['Model_SHA256']
+    )
+
+    assert frozen_paths.get(
+
+        str(path.resolve())
+
+    ) == actual_hash, (
+        'Model is not in the frozen manifest.'
+    )
+
+    model = joblib.load(path)
+
+    features = list(
+        record['Features']
+    )
+
+    assert hasattr(
+        model,
+        'feature_names_in_'
+    )
+
+    assert list(
+
+        model.feature_names_in_
+
+    ) == features
+
+    assert set(
+
+        model.classes_
+
+    ) == {0, 1}
+
+    return model, path
+
+
+def load_frozen_calibrator(
+    model_id,
+    strategy
+):
+
+    record = calibrators[
+        (model_id, strategy)
+    ]
+
+    path = resolve_path(
+
+        record['Calibrator_Path']
+    )
+
+    actual_hash = assert_hash(
+
+        path,
+
+        record['Calibrator_SHA256']
+    )
+
+    assert frozen_paths.get(
+
+        str(path.resolve())
+
+    ) == actual_hash, (
+        'Calibrator is not in frozen manifest.'
+    )
+
+    artifact = joblib.load(path)
+
+    assert artifact[
+        'Model_ID'
+    ] == model_id
+
+    assert artifact[
+        'Fitting_Strategy'
+    ] == strategy
+
+    assert artifact[
+        'Method'
+    ] == record['Method']
+
+    assert artifact[
+        'Base_Model_SHA256'
+    ] == models[model_id][
+        'Model_SHA256'
+    ]
+
+    assert list(
+
+        record['Features']
+
+    ) == list(
+
+        models[model_id]['Features']
+    )
+
+    assert record[
+        'Measurement_Scenario'
+    ] == 'Original'
+
+    return artifact, path
+
+
+def frozen_predict(
+    model,
+    data,
+    features
+):
+
+    # Preserve native input precision.
+    # No float32 conversion is performed.
+
+    X = data.loc[
+        :,
+        features
+    ].copy()
+
+    assert list(X.columns) == features
+
+    positive_index = list(
+
+        model.classes_
+
+    ).index(1)
+
+    p = model.predict_proba(
+
+        X
+
+    )[:, positive_index]
+
+    return validate_probabilities(
+
+        p,
+
+        len(data)
+    )
+
+
+# ============================================================
+# 16. HISTORICAL PREDICTION REPRODUCTION
+# ============================================================
+
+REPRODUCTION_TOLERANCE = 1e-10
+
+reproduction_records = []
+
+loaded_models = {}
+
+loaded_calibrators = {}
+
+for model_id in MODEL_IDS:
+
+    print(
+        'Reproducing historical predictions:',
+        model_id
+    )
+
+    model, model_path = load_frozen_model(
+        model_id
+    )
+
+    loaded_models[model_id] = model
+
+    features = list(
+
+        models[model_id]['Features']
+    )
+
+    raw = frozen_predict(
+
+        model,
+
+        assessment,
+
+        features
+    )
+
+    reproduced = {
+
+        'Original': raw
+    }
+
+    for strategy in FITTING_STRATEGIES:
+
+        artifact, artifact_path = (
+            load_frozen_calibrator(
+                model_id,
+                strategy
+            )
+        )
+
+        loaded_calibrators[
+            (model_id, strategy)
+        ] = artifact
+
+        scenario = (
+
+            'Unweighted_Calibration'
+
+            if strategy == 'Unweighted'
+
+            else 'Weighted_Calibration'
+        )
+
+        reproduced[scenario] = (
+            apply_frozen_calibrator(
+                raw,
+                artifact
+            )
+        )
+
+    for scenario, predicted in (
+        reproduced.items()
+    ):
+
+        expected = assessment_saved[
+
+            f'{model_id}__{scenario}'
+
+        ].to_numpy(dtype=float)
+
+        difference = np.abs(
+
+            predicted - expected
+        )
+
+        max_error = float(
+
+            difference.max()
+        )
+
+        passed = bool(
+
+            np.allclose(
+
+                predicted,
+
+                expected,
+
+                rtol=0,
+
+                atol=REPRODUCTION_TOLERANCE
+            )
+        )
+
+        reproduction_records.append({
+
+            'Model_ID': model_id,
+
+            'Probability_Scenario':
+                scenario,
+
+            'Historical_N':
+                len(expected),
+
+            'Maximum_Absolute_Error':
+                max_error,
+
+            'Mean_Absolute_Error':
+
+                float(difference.mean()),
+
+            'Tolerance':
+                REPRODUCTION_TOLERANCE,
+
+            'Passed': passed
+        })
+
+        assert passed, (
+
+            f'Historical reproduction failed: '
+            f'{model_id}, {scenario}, '
+            f'maximum error={max_error}. '
+            'Check software versions and '
+            'native prediction precision.'
+        )
+
+reproduction_df = pd.DataFrame(
+    reproduction_records
+)
+
+assert len(reproduction_df) == 15
+
+assert reproduction_df[
+    'Passed'
+].all()
+
+print('[OK] All 15 historical reproduction checks passed.')
+
+display(reproduction_df)
+
+# ============================================================
+# 17. PREPARE RESUMABLE TEMPORAL EXECUTION
+# ============================================================
+
+execution_signature = {
+
+    'Version': VERSION,
+
+    'Temporal_Cohort_SHA256':
+        file_hash(temporal_path),
+
+    'Model_Registry_SHA256':
+        file_hash(MODEL_REGISTRY_PATH),
+
+    'Calibration_Registry_SHA256':
+        file_hash(CALIBRATION_REGISTRY_PATH),
+
+    'Final_Protocol_SHA256':
+        file_hash(protocol_path),
+
+    'Manifest_SHA256':
+        file_hash(manifest_path),
+
+    'Model_IDs': MODEL_IDS,
+
+    'Environment': environment,
+
+    'Reproduction_Tolerance':
+        REPRODUCTION_TOLERANCE
+}
+
+execution_signature_sha256 = (
+    signature_hash(
+        execution_signature
+    )
+)
+
+progress_records = []
+model_audit_records = []
+calibration_audit_records = []
+
+combined = temporal[
+    ADMIN_COLUMNS
+].copy()
+
+# ============================================================
+# 18. GENERATE FROZEN TEMPORAL PREDICTIONS
+# ============================================================
+
+for model_id in MODEL_IDS:
+
+    model_start = time.time()
+
+    print('\n' + '=' * 70)
+    print('TEMPORAL PREDICTION:', model_id)
+    print('=' * 70)
+
+    record = models[model_id]
+
+    features = list(
+        record['Features']
+    )
+
+    prediction_path = (
+
+        PREDICTION_DIR
+
+        / f'{model_id}_Temporal_Predictions.parquet'
+    )
+
+    metadata_path = (
+
+        PREDICTION_DIR
+
+        / f'{model_id}_Prediction_Metadata.json'
+    )
+
+    probability_columns = [
+
+        f'{model_id}__Original',
+
+        f'{model_id}__Unweighted_Calibration',
+
+        f'{model_id}__Weighted_Calibration'
+    ]
+
+    reused = False
+
+    if (
+
+        RESUME
+
+        and prediction_path.exists()
+
+        and metadata_path.exists()
+    ):
+
+        metadata = load_json(
+            metadata_path
+        )
+
+        if (
+
+            metadata.get(
+                'Execution_Signature_SHA256'
+            ) == execution_signature_sha256
+
+            and metadata.get(
+                'Prediction_SHA256'
+            ) == file_hash(prediction_path)
+        ):
+
+            prediction = pd.read_parquet(
+                prediction_path
+            )
+
+            reused = True
+
+            print('[RESUME] Verified saved predictions.')
+
+    if not reused:
+
+        model = loaded_models[model_id]
+
+        raw_probability = frozen_predict(
+
+            model,
+
+            temporal,
+
+            features
+        )
+
+        unweighted_artifact = (
+            loaded_calibrators[
+                (model_id, 'Unweighted')
+            ]
+        )
+
+        weighted_artifact = (
+            loaded_calibrators[
+                (model_id, 'Survey_Weighted')
+            ]
+        )
+
+        unweighted_probability = (
+            apply_frozen_calibrator(
+
+                raw_probability,
+
+                unweighted_artifact
+            )
+        )
+
+        weighted_probability = (
+            apply_frozen_calibrator(
+
+                raw_probability,
+
+                weighted_artifact
+            )
+        )
+
+        prediction = pd.DataFrame({
+
+            'Participant_ID':
+
+                temporal[
+                    'Participant_ID'
+                ].to_numpy(),
+
+            probability_columns[0]:
+
+                raw_probability,
+
+            probability_columns[1]:
+
+                unweighted_probability,
+
+            probability_columns[2]:
+
+                weighted_probability
+        })
+
+        save_parquet(
+
+            prediction,
+
+            prediction_path
+        )
+
+        metadata = {
+
+            'Version': VERSION,
+
+            'Model_ID': model_id,
+
+            'N': len(prediction),
+
+            'Features': features,
+
+            'Model_SHA256':
+                record['Model_SHA256'],
+
+            'Execution_Signature_SHA256':
+                execution_signature_sha256,
+
+            'Prediction_SHA256':
+                file_hash(prediction_path),
+
+            'Outcomes_Loaded': False,
+
+            'Model_Retrained': False,
+
+            'Calibrator_Refitted': False,
+
+            'Performance_Evaluated': False
+        }
+
+        save_json(
+
+            metadata,
+
+            metadata_path
+        )
+
+        print('[SAVED] Model predictions.')
+
+    # ----------------------------------------
+    # Validate saved or newly generated results
+    # ----------------------------------------
+
+    assert len(prediction) == EXPECTED_N
+
+    assert list(prediction.columns) == [
+
+        'Participant_ID'
+
+    ] + probability_columns
+
+    assert prediction[
+        'Participant_ID'
+    ].equals(
+
+        temporal['Participant_ID']
+    )
+
+    for column in probability_columns:
+
+        validate_probabilities(
+
+            prediction[column],
+
+            EXPECTED_N
+        )
+
+        combined[column] = (
+
+            prediction[column].to_numpy()
+        )
+
+    # ----------------------------------------
+    # Record model integrity
+    # ----------------------------------------
+
+    model_path = resolve_path(
+
+        record['Model_Path']
+    )
+
+    assert_hash(
+
+        model_path,
+
+        record['Model_SHA256']
+    )
+
+    model_audit_records.append({
+
+        'Model_ID': model_id,
+
+        'Feature_Set':
+            record['Feature_Set'],
+
+        'Algorithm':
+            record['Algorithm'],
+
+        'Predictor_N':
+            len(features),
+
+        'Primary_Model':
+            model_id in PRIMARY_MODELS,
+
+        'Prediction_N':
+            len(prediction),
+
+        'Model_SHA256':
+            record['Model_SHA256'],
+
+        'Prediction_SHA256':
+            file_hash(prediction_path),
+
+        'Model_Retrained': False,
+
+        'Preprocessing_Refitted': False,
+
+        'Passed': True
+    })
+
+    # ----------------------------------------
+    # Record calibrator integrity
+    # ----------------------------------------
+
+    for strategy in FITTING_STRATEGIES:
+
+        artifact = loaded_calibrators[
+            (model_id, strategy)
+        ]
+
+        calibration_record = calibrators[
+            (model_id, strategy)
+        ]
+
+        calibration_path = resolve_path(
+
+            calibration_record[
+                'Calibrator_Path'
+            ]
+        )
+
+        assert_hash(
+
+            calibration_path,
+
+            calibration_record[
+                'Calibrator_SHA256'
+            ]
+        )
+
+        scenario = (
+
+            'Unweighted_Calibration'
+
+            if strategy == 'Unweighted'
+
+            else 'Weighted_Calibration'
+        )
+
+        raw = prediction[
+
+            f'{model_id}__Original'
+
+        ].to_numpy()
+
+        calibrated = prediction[
+
+            f'{model_id}__{scenario}'
+
+        ].to_numpy()
+
+        # Verify exact identity when no calibration
+        # was selected during historical development.
+
+        if artifact['Method'] == 'Uncalibrated':
+
+            assert np.array_equal(
+
+                raw,
+
+                calibrated
+            )
+
+        calibration_audit_records.append({
+
+            'Model_ID': model_id,
+
+            'Fitting_Strategy': strategy,
+
+            'Probability_Scenario':
+                scenario,
+
+            'Method':
+                artifact['Method'],
+
+            'Calibrator_SHA256':
+
+                calibration_record[
+                    'Calibrator_SHA256'
+                ],
+
+            'Calibrator_Refitted': False,
+
+            'Prediction_N':
+                len(calibrated),
+
+            'Passed': True
+        })
+
+    progress_records.append({
+
+        'Model_ID': model_id,
+
+        'Status':
+
+            'Resumed'
+
+            if reused
+
+            else 'Completed',
+
+        'Participants':
+            len(prediction),
+
+        'Probability_Columns': 3,
+
+        'Prediction_Values':
+            len(prediction) * 3,
+
+        'Execution_Seconds':
+
+            round(
+                time.time() - model_start,
+                3
+            )
+    })
+
+    pd.DataFrame(
+
+        progress_records
+
+    ).to_csv(
+
+        REPORT_DIR
+        / 'Cell27B_Execution_Progress.csv',
+
+        index=False
+    )
+
+    print(
+        '[OK]',
+        model_id,
+        'completed.'
+    )
+
+model_audit_df = pd.DataFrame(
+    model_audit_records
+)
+
+calibration_audit_df = pd.DataFrame(
+    calibration_audit_records
+)
+
+progress_df = pd.DataFrame(
+    progress_records
+)
+
+# ============================================================
+# 19. COMBINED PREDICTION VALIDATION
+# ============================================================
+
+PROBABILITY_SCENARIOS = [
+
+    'Original',
+
+    'Unweighted_Calibration',
+
+    'Weighted_Calibration'
+]
+
+all_probability_columns = [
+
+    f'{model_id}__{scenario}'
+
+    for model_id in MODEL_IDS
+
+    for scenario in PROBABILITY_SCENARIOS
+]
+
+assert len(all_probability_columns) == 15
+
+assert len(combined) == EXPECTED_N
+
+assert not combined[
+    'Participant_ID'
+].duplicated().any()
+
+assert combined[
+
+    all_probability_columns
+
+].notna().all().all()
+
+assert np.isfinite(
+
+    combined[
+        all_probability_columns
+    ].to_numpy()
+
+).all()
+
+assert combined[
+
+    all_probability_columns
+
+].ge(0).all().all()
+
+assert combined[
+
+    all_probability_columns
+
+].le(1).all().all()
+
+assert 'Albuminuria' not in combined.columns
+assert 'UACR' not in combined.columns
+
+assert not any(
+
+    column.startswith('M5__')
+
+    for column in combined.columns
+)
+
+assert combined[
+    ADMIN_COLUMNS
+].equals(
+
+    temporal[ADMIN_COLUMNS]
+)
+
+print('[OK] Combined predictions validated.')
+
+# ============================================================
+# 20. PREDICTION COMPLETENESS AUDIT
+# ============================================================
+
+# This section reports completeness only.
+# Probability distributions and performance
+# are deliberately deferred to Cell 27C.
+
+completeness_records = []
+
+for model_id in MODEL_IDS:
+
+    mapping = eligibility_registry[
+        'Model_Weight_Mapping'
+    ][model_id]
+
+    eligibility = mapping[
+        'Eligibility'
+    ]
+
+    weight = mapping['Weight']
+
+    mask = combined[eligibility]
+
+    common_mask = combined[
+        'Eligible_Common_Weighted'
+    ]
+
+    for scenario in PROBABILITY_SCENARIOS:
+
+        column = (
+            f'{model_id}__{scenario}'
+        )
+
+        p = combined[column]
+
+        completeness_records.append({
+
+            'Model_ID': model_id,
+
+            'Probability_Scenario':
+                scenario,
+
+            'Prediction_Column':
+                column,
+
+            'Primary_Model':
+                model_id in PRIMARY_MODELS,
+
+            'Total_N':
+                len(p),
+
+            'Valid_Probability_N':
+                int(p.notna().sum()),
+
+            'Missing_Probability_N':
+                int(p.isna().sum()),
+
+            'Invalid_Probability_N':
+
+                int(
+                    (
+                        ~np.isfinite(p)
+
+                        | p.lt(0)
+
+                        | p.gt(1)
+                    ).sum()
+                ),
+
+            'Applicable_Weight':
+                weight,
+
+            'Weighted_Eligible_N':
+                int(mask.sum()),
+
+            'Weighted_Kish_ESS':
+
+                kish_ess(
+                    combined.loc[
+                        mask,
+                        weight
+                    ]
+                ),
+
+            'Common_Weighted_N':
+
+                int(common_mask.sum()),
+
+            'Common_Weighted_Kish_ESS':
+
+                kish_ess(
+
+                    combined.loc[
+
+                        common_mask,
+
+                        'Phlebotomy_Weight'
+                    ]
+                ),
+
+            'Performance_Evaluated':
+                False
+        })
+
+completeness_df = pd.DataFrame(
+    completeness_records
+)
+
+assert completeness_df[
+    'Missing_Probability_N'
+].eq(0).all()
+
+assert completeness_df[
+    'Invalid_Probability_N'
+].eq(0).all()
+
+assert completeness_df[
+    'Valid_Probability_N'
+].eq(EXPECTED_N).all()
+
+# ============================================================
+# 21. SAVE COMBINED TEMPORAL PREDICTIONS
+# ============================================================
+
+combined_path = (
+
+    PREDICTION_DIR
+
+    / 'Cell27B_Temporal_Predictions.parquet'
+)
+
+save_parquet(
+
+    combined,
+
+    combined_path
+)
+
+saved_combined = pd.read_parquet(
+    combined_path
+)
+
+pd.testing.assert_frame_equal(
+
+    combined,
+
+    saved_combined,
+
+    check_exact=True
+)
+
+combined_csv_path = (
+
+    PREDICTION_DIR
+
+    / 'Cell27B_Temporal_Predictions.csv'
+)
+
+combined.to_csv(
+
+    combined_csv_path,
+
+    index=False
+)
+
+print('[SAVED] Combined temporal predictions.')
+
+# ============================================================
+# 22. SAVE TEMPORAL PREDICTION REGISTRY
+# ============================================================
+
+prediction_registry = {
+
+    'Version': VERSION,
+
+    'Temporal_Cycle': '2021-2023',
+
+    'Target':
+
+        'Albuminuria defined as UACR >= 30 mg/g',
+
+    'N': EXPECTED_N,
+
+    'Primary_Models':
+        PRIMARY_MODELS,
+
+    'Models':
+        MODEL_IDS,
+
+    'Excluded_Models': {
+
+        'M5':
+
+            'Laboratory harmonization requirements '
+            'not approved for temporal evaluation.'
+    },
+
+    'Probability_Scenarios':
+        PROBABILITY_SCENARIOS,
+
+    'Primary_Probability_Scenario':
+        'Unweighted_Calibration',
+
+    'Sensitivity_Probability_Scenario':
+        'Weighted_Calibration',
+
+    'Prediction_Columns':
+        all_probability_columns,
+
+    'Probability_Values_N':
+
+        EXPECTED_N
+        * len(all_probability_columns),
+
+    'Model_Weight_Mapping':
+
+        eligibility_registry[
+            'Model_Weight_Mapping'
+        ],
+
+    'Common_Comparison':
+
+        eligibility_registry[
+            'Common_Comparison'
+        ],
+
+    'Predictions_Path':
+
+        str(
+            combined_path.relative_to(
+                BASE_DIR
+            )
+        ),
+
+    'Predictions_SHA256':
+        file_hash(combined_path),
+
+    'Corrected_Cohort_Path':
+
+        str(
+            temporal_path.relative_to(
+                BASE_DIR
+            )
+        ),
+
+    'Corrected_Cohort_SHA256':
+        file_hash(temporal_path),
+
+    'Survey_Design_Frame_Path':
+
+        str(
+            survey_frame_path.relative_to(
+                BASE_DIR
+            )
+        ),
+
+    'Survey_Design_Frame_SHA256':
+        file_hash(survey_frame_path),
+
+    'Final_Protocol_SHA256':
+        file_hash(protocol_path),
+
+    'Model_Registry_SHA256':
+        file_hash(MODEL_REGISTRY_PATH),
+
+    'Calibration_Registry_SHA256':
+        file_hash(CALIBRATION_REGISTRY_PATH),
+
+    'Weight_Approval_SHA256':
+        file_hash(approval_path),
+
+    'Execution_Signature_SHA256':
+        execution_signature_sha256,
+
+    'Temporal_Outcomes_Loaded':
+        False,
+
+    'Models_Retrained':
+        False,
+
+    'Preprocessing_Refitted':
+        False,
+
+    'Calibrators_Refitted':
+        False,
+
+    'Conformal_Thresholds_Refitted':
+        False,
+
+    'Predictive_Performance_Evaluated':
+        False
+}
+
+prediction_registry_path = (
+
+    REPORT_DIR
+
+    / 'Temporal_Prediction_Registry.json'
+)
+
+save_json(
+
+    prediction_registry,
+
+    prediction_registry_path
+)
+
+# ============================================================
+# 23. FINAL ARTIFACT INTEGRITY VERIFICATION
+# ============================================================
+
+for record in manifest['Artifacts']:
+
+    assert_hash(
+
+        resolve_path(
+            record['Path']
+        ),
+
+        record['SHA256']
+    )
+
+assert_hash(
+
+    temporal_path,
+
+    checkpoint27a2[
+        'Corrected_Cohort_SHA256'
+    ]
+)
+
+assert_hash(
+
+    survey_frame_path,
+
+    checkpoint27a2[
+        'Survey_Design_Frame_SHA256'
+    ]
+)
+
+assert_hash(
+
+    protocol_path,
+
+    checkpoint26[
+        'Protocol_SHA256'
+    ]
+)
+
+assert_hash(
+
+    manifest_path,
+
+    checkpoint26[
+        'Manifest_SHA256'
+    ]
+)
+
+assert_hash(
+
+    eligibility_registry_path,
+
+    checkpoint27a2[
+        'Eligibility_Registry_SHA256'
+    ]
+)
+
+print('[OK] Frozen and original artifacts preserved.')
+
+# ============================================================
+# 24. AUTOMATED VALIDATION CHECKS
+# ============================================================
+
+checks = {
+
+    'Final_Protocol_Locked':
+        True,
+
+    'Weight_Documentation_Approved':
+        RESEARCHER_APPROVAL,
+
+    'Frozen_Artifacts_Verified':
+
+        integrity_df['Passed'].all(),
+
+    'Historical_Reproduction_Passed':
+
+        reproduction_df['Passed'].all(),
+
+    'No_Participant_Overlap':
+
+        partition_audit_df[
+            'Overlapping_Participants'
+        ].eq(0).all(),
+
+    'Expected_Model_Count':
+
+        len(model_audit_df) == 5,
+
+    'Expected_Calibrator_Count':
+
+        len(calibration_audit_df) == 10,
+
+    'Expected_Temporal_N':
+
+        len(combined) == EXPECTED_N,
+
+    'Expected_Probability_Columns':
+
+        len(all_probability_columns) == 15,
+
+    'Expected_Probability_Values':
+
+        combined[
+            all_probability_columns
+        ].size == 88650,
+
+    'No_Missing_Probabilities':
+
+        completeness_df[
+            'Missing_Probability_N'
+        ].eq(0).all(),
+
+    'No_Invalid_Probabilities':
+
+        completeness_df[
+            'Invalid_Probability_N'
+        ].eq(0).all(),
+
+    'No_Duplicate_Participants':
+
+        not combined[
+            'Participant_ID'
+        ].duplicated().any(),
+
+    'Correct_MEC_Domain':
+
+        combined[
+            'Eligible_MEC_Weighted'
+        ].sum() == EXPECTED_N,
+
+    'Correct_Phlebotomy_Domain':
+
+        combined[
+            'Eligible_Phlebotomy_Weighted'
+        ].sum() == EXPECTED_WEIGHTED_N,
+
+    'Correct_Common_Domain':
+
+        combined[
+            'Eligible_Common_Weighted'
+        ].sum() == EXPECTED_WEIGHTED_N,
+
+    'M5_Excluded':
+
+        not any(
+
+            c.startswith('M5__')
+
+            for c in combined.columns
+        ),
+
+    'Temporal_Outcome_Not_Loaded':
+
+        'Albuminuria' not in temporal.columns,
+
+    'Forbidden_Features_Excluded':
+
+        not bool(
+
+            set(all_features)
+            & FORBIDDEN_FEATURES
+        ),
+
+    'Saved_Predictions_Verified':
+
+        combined.equals(saved_combined)
+}
+
+validation_df = pd.DataFrame([
+
+    {
+
+        'Check': name,
+
+        'Passed': bool(result)
+    }
+
+    for name, result in checks.items()
+])
+
+all_checks_passed = bool(
+
+    validation_df['Passed'].all()
+)
+
+assert all_checks_passed, (
+
+    validation_df.loc[
+
+        ~validation_df['Passed']
+
+    ].to_string(index=False)
+)
+
+print(
+
+    '[OK] Automated validation:',
+
+    f'{validation_df.Passed.sum()}/'
+    f'{len(validation_df)}'
+)
+
+# ============================================================
+# 25. SUMMARY
+# ============================================================
+
+summary_df = pd.DataFrame([
+
+    ('Version', VERSION),
+
+    ('Temporal_Cycle', '2021-2023'),
+
+    ('Temporal_Participants',
+     len(combined)),
+
+    ('Models_Evaluated_For_Prediction',
+     len(MODEL_IDS)),
+
+    ('Primary_Models',
+     ', '.join(PRIMARY_MODELS)),
+
+    ('Frozen_Calibration_Artifacts',
+     len(calibration_audit_df)),
+
+    ('Probability_Scenarios_Per_Model',
+     3),
+
+    ('Probability_Columns',
+     len(all_probability_columns)),
+
+    ('Total_Probability_Values',
+
+     combined[
+         all_probability_columns
+     ].size),
+
+    ('Missing_Probability_Values',
+
+     int(
+
+         combined[
+             all_probability_columns
+         ].isna().sum().sum()
+     )),
+
+    ('Unweighted_Evaluation_N',
+     EXPECTED_N),
+
+    ('MEC_Weighted_Evaluation_N',
+     EXPECTED_N),
+
+    ('Phlebotomy_Weighted_Evaluation_N',
+     EXPECTED_WEIGHTED_N),
+
+    ('Common_Weighted_Comparison_N',
+     EXPECTED_WEIGHTED_N),
+
+    ('Historical_Reproduction_Checks',
+     len(reproduction_df)),
+
+    ('Historical_Reproduction_Passed',
+
+     int(
+         reproduction_df[
+             'Passed'
+         ].sum()
+     )),
+
+    ('Maximum_Reproduction_Error',
+
+     float(
+
+         reproduction_df[
+             'Maximum_Absolute_Error'
+         ].max()
+     )),
+
+    ('Frozen_Artifacts_Verified',
+     len(integrity_df)),
+
+    ('Automated_Checks_Passed',
+
+     int(
+         validation_df[
+             'Passed'
+         ].sum()
+     )),
+
+    ('Automated_Checks_Total',
+     len(validation_df)),
+
+    ('Temporal_Outcomes_Loaded', False),
+
+    ('Base_Models_Retrained', False),
+
+    ('Preprocessing_Refitted', False),
+
+    ('Calibrators_Refitted', False),
+
+    ('Conformal_Thresholds_Refitted', False),
+
+    ('Predictive_Performance_Evaluated', False),
+
+    ('Cell27C_Authorized',
+     all_checks_passed)
+
+], columns=['Item', 'Result'])
+
+# ============================================================
+# 26. METHODOLOGICAL NOTES
+# ============================================================
+
+notes_df = pd.DataFrame([
+
+    (
+        'Temporal prediction',
+
+        'Predictions are generated on NHANES '
+        '2021-2023 using previously frozen models.'
+    ),
+
+    (
+        'Clinical outcome',
+
+        'The outcome represents albuminuria '
+        'screening, not confirmed chronic kidney '
+        'disease or future disease incidence.'
+    ),
+
+    (
+        'Frozen preprocessing',
+
+        'The original fitted pipelines perform '
+        'all preprocessing without refitting '
+        'imputation, scaling or encoding.'
+    ),
+
+    (
+        'Frozen calibration',
+
+        'Selected calibrators are applied without '
+        'parameter estimation on temporal data.'
+    ),
+
+    (
+        'Native numerical precision',
+
+        'Predictor precision is preserved to '
+        'avoid unintended tree split changes.'
+    ),
+
+    (
+        'Historical reproduction',
+
+        'Previously saved assessment probabilities '
+        'are reproduced before temporal prediction.'
+    ),
+
+    (
+        'Primary probability scenario',
+
+        'Unweighted historical calibration remains '
+        'the primary probability scenario.'
+    ),
+
+    (
+        'Weighted calibration',
+
+        'Survey-weighted historical calibration '
+        'is retained as a sensitivity analysis.'
+    ),
+
+    (
+        'Outcome isolation',
+
+        'Temporal outcome columns are not loaded '
+        'during prediction generation.'
+    ),
+
+    (
+        'Survey-weight correction',
+
+        'Confirmed zero phlebotomy weights are '
+        'preserved as exact zeros.'
+    ),
+
+    (
+        'Weighted evaluation',
+
+        'Model-specific survey-weight domains '
+        'are retained for subsequent evaluation.'
+    ),
+
+    (
+        'Paired comparisons',
+
+        'Head-to-head weighted comparisons use '
+        'the common phlebotomy-weighted domain.'
+    ),
+
+    (
+        'Missing blood predictors',
+
+        'Unweighted evaluation includes participants '
+        'with completely missing blood predictors. '
+        'Their predictions rely on frozen imputation.'
+    ),
+
+    (
+        'Outcome nonresponse',
+
+        'Survey weights do not automatically '
+        'eliminate outcome nonresponse bias.'
+    ),
+
+    (
+        'Laboratory adjustment',
+
+        'M5 remains excluded because the required '
+        'temporal laboratory harmonization was '
+        'not approved.'
+    ),
+
+    (
+        'Performance evaluation',
+
+        'Discrimination, calibration, uncertainty '
+        'and clinical utility metrics are deferred '
+        'to subsequent temporal evaluation cells.'
+    ),
+
+    (
+        'Survey variance estimation',
+
+        'Full survey design verification remains '
+        'necessary before final design-adjusted '
+        'confidence intervals.'
+    )
+
+], columns=[
+
+    'Topic',
+
+    'Methodological_Note'
+])
+
+# ============================================================
+# 27. SAVE EXCEL AND CSV REPORTS
+# ============================================================
+
+reports = {
+
+    'Summary':
+        summary_df,
+
+    'Model_Audit':
+        model_audit_df,
+
+    'Calibration_Audit':
+        calibration_audit_df,
+
+    'Historical_Reproduction':
+        reproduction_df,
+
+    'Prediction_Completeness':
+        completeness_df,
+
+    'Feature_Audit':
+        feature_audit_df,
+
+    'Partition_Separation':
+        partition_audit_df,
+
+    'Frozen_Artifact_Audit':
+        integrity_df,
+
+    'Automated_Validation':
+        validation_df,
+
+    'Execution_Progress':
+        progress_df,
+
+    'Software_Environment':
+        environment_df,
+
+    'CDC_Weight_Documentation':
+        pd.DataFrame(CDC_SOURCES),
+
+    'Methodological_Notes':
+        notes_df
+}
+
+report_path = (
+
+    REPORT_DIR
+
+    / '27B_Frozen_Temporal_Predictions.xlsx'
+)
+
+temporary_report = (
+
+    REPORT_DIR
+
+    / '27B_Frozen_Temporal_Predictions.tmp.xlsx'
+)
+
+with pd.ExcelWriter(
+
+    temporary_report,
+
+    engine='openpyxl'
+
+) as writer:
+
+    for sheet_name, frame in reports.items():
+
+        frame.to_excel(
+
+            writer,
+
+            sheet_name=sheet_name,
+
+            index=False
+        )
+
+        worksheet = writer.sheets[
+            sheet_name
+        ]
+
+        worksheet.freeze_panes = 'A2'
+
+        worksheet.auto_filter.ref = (
+
+            worksheet.dimensions
+        )
+
+        frame.to_csv(
+
+            REPORT_DIR
+
+            / f'Cell27B_{sheet_name}.csv',
+
+            index=False
+        )
+
+        print(
+
+            f'[SAVED] {sheet_name}: '
+
+            f'{len(frame):,} records'
+        )
+
+os.replace(
+
+    temporary_report,
+
+    report_path
+)
+
+# ============================================================
+# 28. SAVE EXECUTION SIGNATURE
+# ============================================================
+
+signature_path = (
+
+    REPORT_DIR
+
+    / 'Cell27B_Execution_Signature.json'
+)
+
+save_json(
+
+    execution_signature,
+
+    signature_path
+)
+
+# ============================================================
+# 29. SAVE CHECKPOINT
+# ============================================================
+
+checkpoint = {
+
+    'Stage':
+        'Cell_27B_Frozen_Temporal_Predictions',
+
+    'Version':
+        VERSION,
+
+    'Execution_Date_UTC':
+        utc_now(),
+
+    'Status':
+        'Completed',
+
+    'All_Integrity_Checks_Passed':
+        True,
+
+    'All_Unit_Tests_Passed':
+        all_checks_passed,
+
+    'All_Automated_Validation_Checks_Passed':
+        all_checks_passed,
+
+    'All_Historical_Reproduction_Checks_Passed':
+
+        bool(
+            reproduction_df['Passed'].all()
+        ),
+
+    'All_Prediction_Validity_Checks_Passed':
+        True,
+
+    'Temporal_Test_Loaded':
+        True,
+
+    'Temporal_Outcomes_Loaded':
+        False,
+
+    'Temporal_Cohort_N':
+        EXPECTED_N,
+
+    'Unweighted_Evaluation_N':
+        EXPECTED_N,
+
+    'MEC_Weighted_Evaluation_N':
+        EXPECTED_N,
+
+    'Phlebotomy_Weighted_Evaluation_N':
+        EXPECTED_WEIGHTED_N,
+
+    'Common_Weighted_Comparison_N':
+        EXPECTED_WEIGHTED_N,
+
+    'Models_Predicted':
+        MODEL_IDS,
+
+    'Primary_Models':
+        PRIMARY_MODELS,
+
+    'Model_Count':
+        len(MODEL_IDS),
+
+    'Probability_Columns':
+        len(all_probability_columns),
+
+    'Probability_Values':
+        88650,
+
+    'Model_Predictions_Generated':
+        True,
+
+    'Frozen_Calibration_Applied':
+        True,
+
+    'Base_Models_Retrained':
+        False,
+
+    'Preprocessing_Refitted':
+        False,
+
+    'Calibrators_Refitted':
+        False,
+
+    'Conformal_Thresholds_Refitted':
+        False,
+
+    'Model_Selection_Changed':
+        False,
+
+    'Calibration_Selection_Changed':
+        False,
+
+    'Original_Data_Modified':
+        False,
+
+    'Frozen_Protocol_Modified':
+        False,
+
+    'Final_Protocol_Locked':
+        True,
+
+    'Documentation_Approved':
+        RESEARCHER_APPROVAL,
+
+    'Predictive_Performance_Evaluated':
+        False,
+
+    'Independent_Performance_Evaluated':
+        False,
+
+    'Cell27B_Authorized':
+        True,
+
+    'Cell27C_Authorized':
+        all_checks_passed,
+
+    'Predictions_Path':
+
+        str(
+            combined_path.relative_to(
+                BASE_DIR
+            )
+        ),
+
+    'Predictions_SHA256':
+        file_hash(combined_path),
+
+    'Predictions_CSV_SHA256':
+        file_hash(combined_csv_path),
+
+    'Prediction_Registry_Path':
+
+        str(
+            prediction_registry_path.relative_to(
+                BASE_DIR
+            )
+        ),
+
+    'Prediction_Registry_SHA256':
+        file_hash(prediction_registry_path),
+
+    'Corrected_Cohort_Path':
+
+        str(
+            temporal_path.relative_to(
+                BASE_DIR
+            )
+        ),
+
+    'Corrected_Cohort_SHA256':
+        file_hash(temporal_path),
+
+    'Survey_Design_Frame_Path':
+
+        str(
+            survey_frame_path.relative_to(
+                BASE_DIR
+            )
+        ),
+
+    'Survey_Design_Frame_SHA256':
+        file_hash(survey_frame_path),
+
+    'Final_Protocol_SHA256':
+        file_hash(protocol_path),
+
+    'Manifest_SHA256':
+        file_hash(manifest_path),
+
+    'Weight_Approval_SHA256':
+        file_hash(approval_path),
+
+    'Execution_Signature_SHA256':
+        execution_signature_sha256,
+
+    'Report_Path':
+
+        str(
+            report_path.relative_to(
+                BASE_DIR
+            )
+        ),
+
+    'Report_SHA256':
+        file_hash(report_path),
+
+    'Excel_Worksheets':
+        len(reports),
+
+    'Execution_Minutes':
+
+        float(
+
+            (time.time() - START_TIME)
+            / 60
+        )
+}
+
+checkpoint_path = (
+
+    CHECKPOINT_DIR
+
+    / 'Cell_27B_Checkpoint.json'
+)
+
+save_json(
+
+    checkpoint,
+
+    checkpoint_path
+)
+
+# ============================================================
+# 30. FINAL CHECKPOINT VERIFICATION
+# ============================================================
+
+saved_checkpoint = load_json(
+    checkpoint_path
+)
+
+assert_hash(
+
+    combined_path,
+
+    saved_checkpoint[
+        'Predictions_SHA256'
+    ]
+)
+
+assert_hash(
+
+    prediction_registry_path,
+
+    saved_checkpoint[
+        'Prediction_Registry_SHA256'
+    ]
+)
+
+assert_hash(
+
+    report_path,
+
+    saved_checkpoint[
+        'Report_SHA256'
+    ]
+)
+
+assert_hash(
+
+    approval_path,
+
+    saved_checkpoint[
+        'Weight_Approval_SHA256'
+    ]
+)
+
+assert saved_checkpoint[
+    'Cell27C_Authorized'
+] is True
+
+assert saved_checkpoint[
+    'Predictive_Performance_Evaluated'
+] is False
+
+print('[OK] Saved checkpoint verified.')
+
+# ============================================================
+# 31. FINAL DISPLAY
+# ============================================================
+
+print('\n' + '=' * 75)
+
+print('CELL 27B — COMPLETED')
+
+print('VERSION:', VERSION)
+
+print('=' * 75)
+
+display(summary_df)
+
+print('\nMODEL AUDIT')
+
+display(model_audit_df)
+
+print('\nCALIBRATION AUDIT')
+
+display(
+
+    calibration_audit_df[[
+
+        'Model_ID',
+
+        'Fitting_Strategy',
+
+        'Method',
+
+        'Prediction_N',
+
+        'Passed'
+    ]]
+)
+
+print('\nHISTORICAL REPRODUCTION')
+
+display(reproduction_df)
+
+print('\nPREDICTION COMPLETENESS')
+
+display(completeness_df)
+
+print('\nAUTOMATED VALIDATION')
+
+display(validation_df)
+
+print('\nEXECUTION PROGRESS')
+
+display(progress_df)
+
+print('\nCOMBINED PREDICTIONS')
+
+print(combined_path)
+
+print('\nEXCEL REPORT')
+
+print(report_path)
+
+print('\nCHECKPOINT')
+
+print(checkpoint_path)
+
+print('\n' + '=' * 75)
+
+print('5 FROZEN MODELS APPLIED')
+
+print('5910 TEMPORAL PARTICIPANTS')
+
+print('15 PROBABILITY COLUMNS')
+
+print('88650 PROBABILITY VALUES')
+
+print('NO TEMPORAL OUTCOMES LOADED')
+
+print('NO MODEL RETRAINING')
+
+print('NO PREPROCESSING REFITTING')
+
+print('NO CALIBRATION REFITTING')
+
+print('NO CONFORMAL THRESHOLD REFITTING')
+
+print('NO PERFORMANCE METRICS CALCULATED')
+
+print('CELL 27C AUTHORIZED')
+
+print('=' * 75)
+
+print(
+
+    'Execution time (minutes):',
+
+    round(
+
+        (time.time() - START_TIME)
+        / 60,
+
+        3
+    )
+)

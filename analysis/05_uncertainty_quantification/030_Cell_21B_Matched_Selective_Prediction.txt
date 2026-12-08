@@ -1,0 +1,2854 @@
+
+# ============================================================
+# Cell 21B: Exact Coverage and Referral-Matched Analysis
+# ============================================================
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import json
+import hashlib
+
+from pathlib import Path
+from datetime import datetime
+from IPython.display import display
+
+# ------------------------------------------------------------
+# 1. Project directories
+# ------------------------------------------------------------
+
+BASE_DIR = Path('/content/drive/MyDrive/NHANES_Research')
+
+SOURCE_DIR = (
+    BASE_DIR / '07_Results' / 'Selective_Prediction'
+)
+
+REPORT_DIR = SOURCE_DIR / 'Matched_Analysis'
+
+FIGURE_DIR = (
+    BASE_DIR / '08_Figures'
+    / 'Selective_Prediction'
+    / 'Matched_Analysis'
+)
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+for directory in [REPORT_DIR, FIGURE_DIR, CHECKPOINT_DIR]:
+    directory.mkdir(parents=True, exist_ok=True)
+
+MODEL_IDS = ['M1', 'M2', 'M3', 'M4', 'M5', 'M6']
+
+PRIMARY_MODELS = ['M2', 'M4']
+
+SCENARIOS = [
+    'Original',
+    'Unweighted_Calibration',
+    'Weighted_Calibration'
+]
+
+PRIMARY_SCENARIO = 'Unweighted_Calibration'
+
+PRIMARY_ALPHA = 0.10
+
+TOLERANCE = 1e-10
+
+# ------------------------------------------------------------
+# 2. Utility functions
+# ------------------------------------------------------------
+
+def file_hash(path):
+
+    digest = hashlib.sha256()
+
+    with open(path, 'rb') as f:
+
+        for block in iter(
+            lambda: f.read(1024 * 1024), b''
+        ):
+            digest.update(block)
+
+    return digest.hexdigest()
+
+
+def safe_ratio(a, b):
+
+    return float(a / b) if b > 0 else np.nan
+
+
+def save_json(data, path):
+
+    temp = path.with_suffix('.tmp')
+
+    with open(temp, 'w') as f:
+        json.dump(
+            data,
+            f,
+            indent=4,
+            default=str,
+            allow_nan=False
+        )
+
+    temp.replace(path)
+
+
+def save_figure(fig, name):
+
+    fig.tight_layout()
+
+    for extension in ['png', 'pdf']:
+
+        fig.savefig(
+            FIGURE_DIR / f'{name}.{extension}',
+            dpi=300,
+            bbox_inches='tight'
+        )
+
+    plt.show()
+    plt.close(fig)
+
+
+# ------------------------------------------------------------
+# 3. Verify Cell 21 checkpoint
+# ------------------------------------------------------------
+
+with open(
+    CHECKPOINT_DIR / 'Cell_21_Checkpoint.json'
+) as f:
+
+    checkpoint21 = json.load(f)
+
+required_checks = [
+    'All_Unit_Tests_Passed',
+    'All_Integrity_Checks_Passed',
+    'All_Decision_Checks_Passed',
+    'All_Cell20_Comparisons_Passed',
+    'All_Monotonicity_Checks_Passed'
+]
+
+for check in required_checks:
+
+    assert checkpoint21[check], check
+
+for check in [
+    'Base_Models_Retrained',
+    'Calibrators_Refitted',
+    'Conformal_Thresholds_Refitted',
+    'Model_Selection_Changed',
+    'Calibration_Selection_Changed',
+    'Temporal_Test_Loaded',
+    'Temporal_Test_Access_Allowed'
+]:
+
+    assert not checkpoint21[check], check
+
+prediction_path = (
+    SOURCE_DIR
+    / 'Selective_Predictions'
+    / 'Cell21_Selective_Predictions.parquet'
+)
+
+report_path21 = (
+    SOURCE_DIR / '21_Selective_Prediction.xlsx'
+)
+
+assert file_hash(prediction_path) == (
+    checkpoint21['Selective_Predictions_SHA256']
+)
+
+assert file_hash(report_path21) == (
+    checkpoint21['Report_SHA256']
+)
+
+print('[OK] Cell 21 integrity verified.')
+
+# ------------------------------------------------------------
+# 4. Load saved predictions and conformal results
+# ------------------------------------------------------------
+
+data = pd.read_parquet(
+    prediction_path
+).reset_index(drop=True)
+
+conformal_results = pd.read_excel(
+    report_path21,
+    sheet_name='Conformal_Selective_Results'
+)
+
+assert len(data) == 2496
+
+assert data['Participant_ID'].is_unique
+
+assert data['Albuminuria'].notna().all()
+
+y = data['Albuminuria'].astype(int).to_numpy()
+
+assert set(np.unique(y)) == {0, 1}
+
+assert y.sum() == 350
+
+survey_weights = data[
+    'Partition_Adjusted_Weight'
+].to_numpy(dtype=float)
+
+assert np.isfinite(survey_weights).all()
+
+assert (survey_weights > 0).all()
+
+EVALUATIONS = {
+    'Unweighted': np.ones(len(y)),
+    'Survey_Weighted': survey_weights
+}
+
+assert len(conformal_results) == 360
+
+assert not conformal_results.duplicated([
+    'Configuration_ID', 'Evaluation'
+]).any()
+
+print('[OK] Participants:', len(data))
+print('[OK] Positive cases:', y.sum())
+print('[OK] Conformal records:', len(conformal_results))
+
+# ------------------------------------------------------------
+# 5. Generalized fractional decision metrics
+# ------------------------------------------------------------
+#
+# a0 = probability of issuing a negative decision
+# a1 = probability of issuing a positive decision
+# ad = probability of deferring
+#
+# For deterministic decisions these values are 0 or 1.
+#
+# For exact matching, fractional inclusion within
+# tied-score blocks represents an expected randomized
+# policy, not a deterministic clinical decision.
+
+def evaluate_policy(y, a0, a1, ad, weights):
+
+    a0 = np.asarray(a0, dtype=float)
+    a1 = np.asarray(a1, dtype=float)
+    ad = np.asarray(ad, dtype=float)
+    weights = np.asarray(weights, dtype=float)
+
+    assert len(y) == len(a0) == len(a1) == len(ad)
+
+    assert np.all(a0 >= -TOLERANCE)
+    assert np.all(a1 >= -TOLERANCE)
+    assert np.all(ad >= -TOLERANCE)
+
+    np.testing.assert_allclose(
+        a0 + a1 + ad,
+        1.0,
+        atol=TOLERANCE
+    )
+
+    positive = y == 1
+    negative = y == 0
+
+    W = weights.sum()
+
+    WP = weights[positive].sum()
+    WN = weights[negative].sum()
+
+    TP = np.sum(weights * positive * a1)
+    TN = np.sum(weights * negative * a0)
+
+    FP = np.sum(weights * negative * a1)
+    FN = np.sum(weights * positive * a0)
+
+    DP = np.sum(weights * positive * ad)
+    DN = np.sum(weights * negative * ad)
+
+    accepted = TP + TN + FP + FN
+
+    referred = TP + FP + DP + DN
+
+    risk = safe_ratio(FP + FN, accepted)
+
+    sensitivity = safe_ratio(TP + DP, WP)
+
+    specificity = safe_ratio(TN, WN)
+
+    return {
+
+        'Decision_Coverage':
+            safe_ratio(accepted, W),
+
+        'Deferral_Rate':
+            safe_ratio(DP + DN, W),
+
+        'Selective_Risk':
+            risk,
+
+        'Selective_Accuracy':
+            1 - risk if np.isfinite(risk) else np.nan,
+
+        'Positive_Class_Decision_Coverage':
+            safe_ratio(TP + FN, WP),
+
+        'Negative_Class_Decision_Coverage':
+            safe_ratio(TN + FP, WN),
+
+        'Positive_Class_Selective_Risk':
+            safe_ratio(FN, TP + FN),
+
+        'Negative_Class_Selective_Risk':
+            safe_ratio(FP, TN + FP),
+
+        'False_Negative_Rate':
+            safe_ratio(FN, WP),
+
+        'False_Positive_Rate':
+            safe_ratio(FP, WN),
+
+        'Screening_Sensitivity':
+            sensitivity,
+
+        'Screening_Specificity':
+            specificity,
+
+        'Referral_Rate':
+            safe_ratio(referred, W),
+
+        'Referral_PPV':
+            safe_ratio(TP + DP, referred),
+
+        'NPV':
+            safe_ratio(TN, TN + FN),
+
+        'Missed_Positive_Rate':
+            safe_ratio(FN, WP),
+
+        'True_Positive_Referral_Per_1000':
+            1000 * safe_ratio(TP + DP, W),
+
+        'False_Positive_Referral_Per_1000':
+            1000 * safe_ratio(FP + DN, W),
+
+        'Missed_Positive_Per_1000':
+            1000 * safe_ratio(FN, W),
+
+        'Total_Referrals_Per_1000':
+            1000 * safe_ratio(referred, W)
+
+    }
+
+
+# ------------------------------------------------------------
+# 6. Deterministic conformal policies
+# ------------------------------------------------------------
+
+def conformal_policy(decisions):
+
+    decisions = np.asarray(decisions)
+
+    assert set(np.unique(decisions)).issubset(
+        {-1, 0, 1}
+    )
+
+    a0 = (decisions == 0).astype(float)
+    a1 = (decisions == 1).astype(float)
+    ad = (decisions == -1).astype(float)
+
+    return a0, a1, ad
+
+
+# ------------------------------------------------------------
+# 7. Exact score-based allocation
+# ------------------------------------------------------------
+#
+# Participants are ranked by score.
+#
+# Identical scores are grouped together.
+#
+# A fractional allocation is used only within
+# the boundary block to match the target exactly.
+#
+# No outcome information is used for matching
+# coverage or referral burden.
+
+def exact_allocation(
+    scores,
+    mass,
+    target_mass,
+    descending=True
+):
+
+    scores = np.asarray(scores, dtype=float)
+    mass = np.asarray(mass, dtype=float)
+
+    assert len(scores) == len(mass)
+    assert np.isfinite(scores).all()
+    assert np.isfinite(mass).all()
+    assert (mass >= 0).all()
+
+    total_mass = mass.sum()
+
+    target_mass = float(np.clip(
+        target_mass, 0, total_mass
+    ))
+
+    if total_mass <= 0:
+
+        return np.zeros(len(scores)), {
+            'Boundary_Score': None,
+            'Boundary_Fraction': 0.0,
+            'Boundary_N': 0
+        }
+
+    levels = np.unique(scores)
+
+    if descending:
+        levels = levels[::-1]
+
+    allocation = np.zeros(len(scores))
+
+    remaining = target_mass
+
+    boundary_score = None
+    boundary_fraction = 0.0
+    boundary_n = 0
+
+    for level in levels:
+
+        mask = scores == level
+
+        block_mass = mass[mask].sum()
+
+        if remaining <= TOLERANCE:
+            break
+
+        if block_mass <= 0:
+
+            allocation[mask] = 1.0
+            continue
+
+        fraction = min(
+            1.0,
+            remaining / block_mass
+        )
+
+        allocation[mask] = fraction
+
+        remaining -= fraction * block_mass
+
+        boundary_score = float(level)
+        boundary_fraction = float(fraction)
+        boundary_n = int(mask.sum())
+
+        if fraction < 1:
+            break
+
+    achieved_mass = np.sum(
+        allocation * mass
+    )
+
+    np.testing.assert_allclose(
+        achieved_mass,
+        target_mass,
+        rtol=1e-10,
+        atol=1e-7
+    )
+
+    return allocation, {
+
+        'Boundary_Score':
+            boundary_score,
+
+        'Boundary_Fraction':
+            boundary_fraction,
+
+        'Boundary_N':
+            boundary_n
+
+    }
+
+
+# ------------------------------------------------------------
+# 8. Confidence-based coverage matching
+# ------------------------------------------------------------
+
+def match_confidence_coverage(
+    p, weights, target_coverage
+):
+
+    confidence = np.maximum(p, 1 - p)
+
+    predicted = (p >= 0.50).astype(int)
+
+    accepted, boundary = exact_allocation(
+
+        scores=confidence,
+
+        mass=weights,
+
+        target_mass=(
+            target_coverage * weights.sum()
+        ),
+
+        descending=True
+
+    )
+
+    a0 = accepted * (predicted == 0)
+    a1 = accepted * (predicted == 1)
+    ad = 1 - accepted
+
+    return (a0, a1, ad), boundary
+
+
+# ------------------------------------------------------------
+# 9. Confidence-based referral matching
+# ------------------------------------------------------------
+#
+# Positive predictions are always referred.
+# Deferred participants are also referred.
+#
+# Additional referrals therefore arise by
+# deferring low-confidence negative predictions.
+
+def match_confidence_referral(
+    p, weights, target_referral
+):
+
+    predicted = (p >= 0.50).astype(int)
+
+    positive = predicted == 1
+    negative = predicted == 0
+
+    W = weights.sum()
+
+    minimum_referral = (
+        weights[positive].sum() / W
+    )
+
+    if target_referral < minimum_referral - TOLERANCE:
+
+        return None, {
+            'Feasible': False,
+            'Minimum_Referral': minimum_referral,
+            'Reason': 'Target below baseline referral'
+        }
+
+    additional_mass = max(
+
+        0.0,
+
+        target_referral * W
+        - weights[positive].sum()
+
+    )
+
+    deferred_negative, boundary = exact_allocation(
+
+        scores=p[negative],
+
+        mass=weights[negative],
+
+        target_mass=additional_mass,
+
+        descending=True
+
+    )
+
+    a0 = np.zeros(len(p))
+    a1 = positive.astype(float)
+    ad = np.zeros(len(p))
+
+    ad[negative] = deferred_negative
+
+    a0[negative] = 1 - deferred_negative
+
+    boundary.update({
+
+        'Feasible': True,
+
+        'Minimum_Referral':
+            minimum_referral
+
+    })
+
+    return (a0, a1, ad), boundary
+
+
+# ------------------------------------------------------------
+# 10. Probability-based referral matching
+# ------------------------------------------------------------
+#
+# Refer participants with the highest predicted
+# probability of albuminuria.
+#
+# This comparator does not use abstention.
+#
+# Its referral threshold is allowed to be below
+# the conventional classification threshold 0.50.
+
+def match_probability_referral(
+    p, weights, target_referral
+):
+
+    referred, boundary = exact_allocation(
+
+        scores=p,
+
+        mass=weights,
+
+        target_mass=(
+            target_referral * weights.sum()
+        ),
+
+        descending=True
+
+    )
+
+    a0 = 1 - referred
+    a1 = referred
+    ad = np.zeros(len(p))
+
+    return (a0, a1, ad), boundary
+
+
+# ------------------------------------------------------------
+# 11. Match screening sensitivity
+# ------------------------------------------------------------
+#
+# IMPORTANT:
+# Matching sensitivity requires observed outcomes.
+#
+# This analysis is retrospective and descriptive.
+# The resulting thresholds must NOT be deployed
+# or selected using independent test outcomes.
+
+def match_probability_sensitivity(
+    y, p, weights, target_sensitivity
+):
+
+    positive_mass = weights * (y == 1)
+
+    referred, boundary = exact_allocation(
+
+        scores=p,
+
+        mass=positive_mass,
+
+        target_mass=(
+            target_sensitivity
+            * positive_mass.sum()
+        ),
+
+        descending=True
+
+    )
+
+    a0 = 1 - referred
+    a1 = referred
+    ad = np.zeros(len(p))
+
+    return (a0, a1, ad), boundary
+
+
+# ------------------------------------------------------------
+# 12. Deterministic boundary alternatives
+# ------------------------------------------------------------
+#
+# Exact matching may require fractional allocation.
+#
+# Also evaluate the two deterministic alternatives:
+#
+# Exclude the fractional boundary block.
+# Include the fractional boundary block.
+#
+# This shows whether the conclusion depends on
+# fractional matching.
+
+def boundary_alternatives(policy):
+
+    a0, a1, ad = [
+        np.asarray(a).copy()
+        for a in policy
+    ]
+
+    fractional = (
+
+        ((a0 > TOLERANCE) & (a0 < 1-TOLERANCE))
+
+        | ((a1 > TOLERANCE) & (a1 < 1-TOLERANCE))
+
+        | ((ad > TOLERANCE) & (ad < 1-TOLERANCE))
+
+    )
+
+    if not fractional.any():
+
+        return {
+            'Exact_Deterministic': (a0, a1, ad)
+        }
+
+    output = {}
+
+    for label in ['Lower_Allocation', 'Upper_Allocation']:
+
+        b0, b1, bd = [
+            a.copy() for a in (a0, a1, ad)
+        ]
+
+        # Fractional policies in this cell have
+        # either negative/positive, negative/deferred,
+        # or positive/deferred boundary decisions.
+
+        for i in np.flatnonzero(fractional):
+
+            if ad[i] > TOLERANCE:
+
+                if label == 'Lower_Allocation':
+
+                    bd[i] = 0
+
+                    if a0[i] > TOLERANCE:
+                        b0[i], b1[i] = 1, 0
+                    else:
+                        b0[i], b1[i] = 0, 1
+
+                else:
+
+                    b0[i], b1[i], bd[i] = 0, 0, 1
+
+            else:
+
+                if label == 'Lower_Allocation':
+
+                    b0[i], b1[i], bd[i] = 1, 0, 0
+
+                else:
+
+                    b0[i], b1[i], bd[i] = 0, 1, 0
+
+        output[label] = (b0, b1, bd)
+
+    return output
+
+
+# ------------------------------------------------------------
+# 13. Unit tests
+# ------------------------------------------------------------
+
+test_y = np.array([0, 1, 0, 1])
+
+test_p = np.array([0.1, 0.4, 0.4, 0.8])
+
+test_w = np.array([1., 2., 3., 4.])
+
+test_policy, _ = match_confidence_coverage(
+
+    test_p, test_w, 0.55
+
+)
+
+test_metrics = evaluate_policy(
+
+    test_y, *test_policy, test_w
+
+)
+
+assert np.isclose(
+
+    test_metrics['Decision_Coverage'],
+
+    0.55
+
+)
+
+test_policy, _ = match_probability_referral(
+
+    test_p, test_w, 0.65
+
+)
+
+test_metrics = evaluate_policy(
+
+    test_y, *test_policy, test_w
+
+)
+
+assert np.isclose(
+
+    test_metrics['Referral_Rate'],
+
+    0.65
+
+)
+
+test_policy, _ = match_probability_sensitivity(
+
+    test_y, test_p, test_w, 0.80
+
+)
+
+test_metrics = evaluate_policy(
+
+    test_y, *test_policy, test_w
+
+)
+
+assert np.isclose(
+
+    test_metrics['Screening_Sensitivity'],
+
+    0.80
+
+)
+
+test_policy, _ = match_confidence_referral(
+
+    test_p, test_w, 0.70
+
+)
+
+test_metrics = evaluate_policy(
+
+    test_y, *test_policy, test_w
+
+)
+
+assert np.isclose(
+
+    test_metrics['Referral_Rate'],
+
+    0.70
+
+)
+
+# Tied scores receive identical allocation.
+
+allocation, _ = exact_allocation(
+
+    np.array([0.9, 0.8, 0.8, 0.1]),
+
+    np.ones(4),
+
+    2.0
+
+)
+
+np.testing.assert_allclose(
+
+    allocation,
+
+    [1.0, 0.5, 0.5, 0.0]
+
+)
+
+# Infeasible referral target.
+
+test_policy, _ = match_confidence_referral(
+
+    test_p, test_w, 0.10
+
+)
+
+assert test_policy is None
+
+print('[OK] All unit tests passed.')
+
+# ------------------------------------------------------------
+# 14. Initialize result containers
+# ------------------------------------------------------------
+
+matched_records = []
+
+boundary_records = []
+
+audit_records = []
+
+# ------------------------------------------------------------
+# 15. Compare policies
+# ------------------------------------------------------------
+
+for index, row in conformal_results.iterrows():
+
+    config_id = row['Configuration_ID']
+
+    model_id = row['Model_ID']
+
+    scenario = row['Probability_Scenario']
+
+    evaluation = row['Evaluation']
+
+    method = row['Conformal_Method']
+
+    alpha = float(row['Alpha'])
+
+    weights = EVALUATIONS[evaluation]
+
+    probability_column = (
+        f'{model_id}__{scenario}'
+    )
+
+    decision_column = (
+        f'{config_id}__Decision'
+    )
+
+    assert probability_column in data.columns
+    assert decision_column in data.columns
+
+    p = data[
+        probability_column
+    ].to_numpy(dtype=float)
+
+    assert np.isfinite(p).all()
+    assert ((p >= 0) & (p <= 1)).all()
+
+    decisions = data[
+        decision_column
+    ].to_numpy()
+
+    conformal = conformal_policy(decisions)
+
+    reference = evaluate_policy(
+
+        y, *conformal, weights
+
+    )
+
+    # Verify against Cell 21.
+
+    checks = {
+
+        'Decision_Coverage':
+            'Decision_Coverage',
+
+        'Selective_Risk':
+            'Selective_Risk',
+
+        'Referral_Rate':
+            'Refer_Deferred_Referral_Rate',
+
+        'Screening_Sensitivity':
+            'Refer_Deferred_Screening_Sensitivity',
+
+        'False_Negative_Rate':
+            'False_Negative_Rate_All_Positive'
+
+    }
+
+    for current, previous in checks.items():
+
+        np.testing.assert_allclose(
+
+            reference[current],
+
+            row[previous],
+
+            atol=1e-10,
+
+            equal_nan=True
+
+        )
+
+    common = {
+
+        'Configuration_ID': config_id,
+
+        'Model_ID': model_id,
+
+        'Probability_Scenario': scenario,
+
+        'Evaluation': evaluation,
+
+        'Conformal_Method': method,
+
+        'Alpha': alpha,
+
+        'Target_Set_Coverage': 1 - alpha
+
+    }
+
+    # --------------------------------------------------------
+    # A. Exact decision coverage
+    # --------------------------------------------------------
+
+    coverage_policy, coverage_boundary = (
+
+        match_confidence_coverage(
+
+            p,
+
+            weights,
+
+            reference['Decision_Coverage']
+
+        )
+
+    )
+
+    # --------------------------------------------------------
+    # B. Exact referral rate: confidence comparator
+    # --------------------------------------------------------
+
+    confidence_referral, confidence_boundary = (
+
+        match_confidence_referral(
+
+            p,
+
+            weights,
+
+            reference['Referral_Rate']
+
+        )
+
+    )
+
+    # --------------------------------------------------------
+    # C. Exact referral rate: probability comparator
+    # --------------------------------------------------------
+
+    probability_referral, probability_boundary = (
+
+        match_probability_referral(
+
+            p,
+
+            weights,
+
+            reference['Referral_Rate']
+
+        )
+
+    )
+
+    # --------------------------------------------------------
+    # D. Exact screening sensitivity
+    # --------------------------------------------------------
+
+    sensitivity_policy, sensitivity_boundary = (
+
+        match_probability_sensitivity(
+
+            y,
+
+            p,
+
+            weights,
+
+            reference['Screening_Sensitivity']
+
+        )
+
+    )
+
+    comparisons = [
+
+        (
+
+            'Decision_Coverage',
+
+            'Confidence_Based',
+
+            coverage_policy,
+
+            coverage_boundary,
+
+            False
+
+        ),
+
+        (
+
+            'Referral_Rate',
+
+            'Confidence_Based',
+
+            confidence_referral,
+
+            confidence_boundary,
+
+            False
+
+        ),
+
+        (
+
+            'Referral_Rate',
+
+            'Probability_Based',
+
+            probability_referral,
+
+            probability_boundary,
+
+            False
+
+        ),
+
+        (
+
+            'Screening_Sensitivity',
+
+            'Probability_Based',
+
+            sensitivity_policy,
+
+            sensitivity_boundary,
+
+            True
+
+        )
+
+    ]
+
+    for (
+        match_type,
+        comparator,
+        policy,
+        boundary,
+        outcome_informed
+    ) in comparisons:
+
+        if policy is None:
+
+            audit_records.append({
+
+                **common,
+
+                'Match_Type': match_type,
+
+                'Comparator': comparator,
+
+                'Feasible': False,
+
+                'Reason': boundary.get('Reason'),
+
+                'Target': reference[match_type],
+
+                'Absolute_Match_Error': np.nan
+
+            })
+
+            continue
+
+        metrics = evaluate_policy(
+
+            y, *policy, weights
+
+        )
+
+        match_error = abs(
+
+            metrics[match_type]
+
+            - reference[match_type]
+
+        )
+
+        assert match_error < 1e-8
+
+        record = {
+
+            **common,
+
+            'Match_Type': match_type,
+
+            'Comparator': comparator,
+
+            'Outcome_Informed_Matching':
+                outcome_informed,
+
+            'Target': reference[match_type],
+
+            'Absolute_Match_Error': match_error,
+
+            'Boundary_Score':
+                boundary.get('Boundary_Score'),
+
+            'Boundary_Fraction':
+                boundary.get('Boundary_Fraction'),
+
+            'Boundary_N':
+                boundary.get('Boundary_N'),
+
+            'Fractional_Matching_Required':
+
+                bool(
+
+                    TOLERANCE
+
+                    < boundary.get(
+                        'Boundary_Fraction', 0
+                    )
+
+                    < 1 - TOLERANCE
+
+                )
+
+        }
+
+        for metric in reference:
+
+            record[f'Conformal_{metric}'] = (
+                reference[metric]
+            )
+
+            record[f'Comparator_{metric}'] = (
+                metrics[metric]
+            )
+
+            record[f'Delta_{metric}'] = (
+
+                reference[metric]
+
+                - metrics[metric]
+
+            )
+
+        matched_records.append(record)
+
+        audit_records.append({
+
+            **common,
+
+            'Match_Type': match_type,
+
+            'Comparator': comparator,
+
+            'Feasible': True,
+
+            'Reason': 'Matched',
+
+            'Target': reference[match_type],
+
+            'Absolute_Match_Error': match_error
+
+        })
+
+        # Deterministic alternatives.
+
+        for boundary_name, alternative in (
+
+            boundary_alternatives(policy).items()
+
+        ):
+
+            alternative_metrics = evaluate_policy(
+
+                y, *alternative, weights
+
+            )
+
+            boundary_records.append({
+
+                **common,
+
+                'Match_Type': match_type,
+
+                'Comparator': comparator,
+
+                'Boundary_Alternative':
+                    boundary_name,
+
+                'Outcome_Informed_Matching':
+                    outcome_informed,
+
+                'Target':
+                    reference[match_type],
+
+                'Achieved':
+                    alternative_metrics[match_type],
+
+                'Absolute_Match_Error':
+
+                    abs(
+
+                        alternative_metrics[match_type]
+
+                        - reference[match_type]
+
+                    ),
+
+                **alternative_metrics
+
+            })
+
+    if (index + 1) % 60 == 0:
+
+        print(
+
+            f'Processed {index+1}'
+
+            f'/{len(conformal_results)}'
+
+        )
+
+# ------------------------------------------------------------
+# 16. Assemble results
+# ------------------------------------------------------------
+
+matched_df = pd.DataFrame(matched_records)
+
+boundary_df = pd.DataFrame(boundary_records)
+
+audit_df = pd.DataFrame(audit_records)
+
+assert len(audit_df) == 360 * 4
+
+assert audit_df['Feasible'].sum() == len(matched_df)
+
+assert matched_df[
+    'Absolute_Match_Error'
+].max() < 1e-8
+
+assert not matched_df.duplicated([
+
+    'Configuration_ID',
+
+    'Evaluation',
+
+    'Match_Type',
+
+    'Comparator'
+
+]).any()
+
+print('[OK] Matched comparisons:', len(matched_df))
+
+print('[OK] Infeasible comparisons:',
+
+      (~audit_df['Feasible']).sum())
+
+# ------------------------------------------------------------
+# 17. Verify screening identities
+# ------------------------------------------------------------
+
+for prefix in ['Conformal', 'Comparator']:
+
+    np.testing.assert_allclose(
+
+        matched_df[f'{prefix}_Decision_Coverage']
+
+        + matched_df[f'{prefix}_Deferral_Rate'],
+
+        1.0,
+
+        atol=1e-10
+
+    )
+
+    np.testing.assert_allclose(
+
+        matched_df[f'{prefix}_Screening_Sensitivity']
+
+        + matched_df[f'{prefix}_False_Negative_Rate'],
+
+        1.0,
+
+        atol=1e-10
+
+    )
+
+print('[OK] Screening identities verified.')
+
+# ------------------------------------------------------------
+# 18. Primary comparisons
+# ------------------------------------------------------------
+
+primary_mask = (
+
+    matched_df['Model_ID'].isin(PRIMARY_MODELS)
+
+    & matched_df['Probability_Scenario'].eq(
+        PRIMARY_SCENARIO
+    )
+
+    & matched_df['Evaluation'].eq(
+        'Survey_Weighted'
+    )
+
+    & np.isclose(
+        matched_df['Alpha'],
+        PRIMARY_ALPHA
+    )
+
+)
+
+primary_df = matched_df.loc[
+    primary_mask
+].copy()
+
+coverage_df = matched_df.loc[
+
+    matched_df['Match_Type'].eq(
+        'Decision_Coverage'
+    )
+
+].copy()
+
+referral_df = matched_df.loc[
+
+    matched_df['Match_Type'].eq(
+        'Referral_Rate'
+    )
+
+].copy()
+
+sensitivity_df = matched_df.loc[
+
+    matched_df['Match_Type'].eq(
+        'Screening_Sensitivity'
+    )
+
+].copy()
+
+primary_coverage_df = primary_df.loc[
+
+    primary_df['Match_Type'].eq(
+        'Decision_Coverage'
+    )
+
+].copy()
+
+primary_referral_df = primary_df.loc[
+
+    primary_df['Match_Type'].eq(
+        'Referral_Rate'
+    )
+
+].copy()
+
+primary_sensitivity_df = primary_df.loc[
+
+    primary_df['Match_Type'].eq(
+        'Screening_Sensitivity'
+    )
+
+].copy()
+
+# ------------------------------------------------------------
+# 19. Clinical interpretation per 1,000 participants
+# ------------------------------------------------------------
+
+clinical_df = primary_referral_df[[
+
+    'Model_ID',
+
+    'Conformal_Method',
+
+    'Comparator',
+
+    'Conformal_Referral_Rate',
+
+    'Comparator_Referral_Rate',
+
+    'Conformal_Screening_Sensitivity',
+
+    'Comparator_Screening_Sensitivity',
+
+    'Conformal_True_Positive_Referral_Per_1000',
+
+    'Comparator_True_Positive_Referral_Per_1000',
+
+    'Conformal_Missed_Positive_Per_1000',
+
+    'Comparator_Missed_Positive_Per_1000',
+
+    'Conformal_False_Positive_Referral_Per_1000',
+
+    'Comparator_False_Positive_Referral_Per_1000'
+
+]].copy()
+
+clinical_df['Additional_Positive_Referrals_Per_1000'] = (
+
+    clinical_df[
+        'Conformal_True_Positive_Referral_Per_1000'
+    ]
+
+    - clinical_df[
+        'Comparator_True_Positive_Referral_Per_1000'
+    ]
+
+)
+
+clinical_df['Avoided_Missed_Cases_Per_1000'] = (
+
+    clinical_df[
+        'Comparator_Missed_Positive_Per_1000'
+    ]
+
+    - clinical_df[
+        'Conformal_Missed_Positive_Per_1000'
+    ]
+
+)
+
+clinical_df['Additional_Negative_Referrals_Per_1000'] = (
+
+    clinical_df[
+        'Conformal_False_Positive_Referral_Per_1000'
+    ]
+
+    - clinical_df[
+        'Comparator_False_Positive_Referral_Per_1000'
+    ]
+
+)
+
+# ------------------------------------------------------------
+# 20. Sensitivity-matched referral burden
+# ------------------------------------------------------------
+
+sensitivity_df['Additional_Conformal_Referrals_Per_1000'] = (
+
+    sensitivity_df['Delta_Referral_Rate']
+
+    * 1000
+
+)
+
+sensitivity_df['Conformal_Referral_Reduction_Per_1000'] = (
+
+    -sensitivity_df['Delta_Referral_Rate']
+
+    * 1000
+
+)
+
+# ------------------------------------------------------------
+# 21. Mathematical equivalence audit
+# ------------------------------------------------------------
+#
+# Under the refer-positive-and-deferred policy,
+# confidence-based referral and probability-based
+# referral can represent the same upper-tail
+# probability ranking.
+#
+# They must not be treated as independent evidence
+# of improved performance.
+
+equivalence_df = referral_df.pivot(
+
+    index=[
+        'Configuration_ID',
+        'Evaluation'
+    ],
+
+    columns='Comparator',
+
+    values=[
+        'Comparator_Screening_Sensitivity',
+        'Comparator_Referral_Rate'
+    ]
+
+)
+
+equivalence_df.columns = [
+
+    '__'.join(col)
+
+    for col in equivalence_df.columns
+
+]
+
+equivalence_df = equivalence_df.reset_index()
+
+equivalence_df['Sensitivity_Difference'] = (
+
+    equivalence_df[
+        'Comparator_Screening_Sensitivity__Confidence_Based'
+    ]
+
+    - equivalence_df[
+        'Comparator_Screening_Sensitivity__Probability_Based'
+    ]
+
+)
+
+equivalence_df['Equivalent_When_Feasible'] = (
+
+    equivalence_df[
+        'Sensitivity_Difference'
+    ].abs() < 1e-8
+
+)
+
+feasible_equivalence = equivalence_df[
+    'Sensitivity_Difference'
+].notna()
+
+assert equivalence_df.loc[
+
+    feasible_equivalence,
+
+    'Equivalent_When_Feasible'
+
+].all()
+
+# ------------------------------------------------------------
+# 22. Summary of all comparisons
+# ------------------------------------------------------------
+
+summary_records = []
+
+for keys, group in matched_df.groupby([
+
+    'Match_Type',
+
+    'Comparator',
+
+    'Conformal_Method',
+
+    'Evaluation',
+
+    'Probability_Scenario'
+
+]):
+
+    match_type, comparator, method, evaluation, scenario = keys
+
+    if match_type == 'Decision_Coverage':
+
+        metric = 'Selective_Risk'
+        improvement = -group[f'Delta_{metric}']
+
+    elif match_type == 'Referral_Rate':
+
+        metric = 'Screening_Sensitivity'
+        improvement = group[f'Delta_{metric}']
+
+    else:
+
+        metric = 'Referral_Rate'
+        improvement = -group[f'Delta_{metric}']
+
+    valid = improvement.dropna()
+
+    summary_records.append({
+
+        'Match_Type': match_type,
+
+        'Comparator': comparator,
+
+        'Conformal_Method': method,
+
+        'Evaluation': evaluation,
+
+        'Probability_Scenario': scenario,
+
+        'Metric': metric,
+
+        'Comparisons': len(group),
+
+        'Valid_Comparisons': len(valid),
+
+        'Conformal_Better':
+            int((valid > 1e-8).sum()),
+
+        'Comparator_Better':
+            int((valid < -1e-8).sum()),
+
+        'Equivalent':
+            int((valid.abs() <= 1e-8).sum()),
+
+        'Mean_Conformal_Improvement':
+            valid.mean(),
+
+        'Median_Conformal_Improvement':
+            valid.median(),
+
+        'Maximum_Matching_Error':
+            group['Absolute_Match_Error'].max()
+
+    })
+
+summary_df = pd.DataFrame(summary_records)
+
+# ------------------------------------------------------------
+# 23. Deterministic matching sensitivity analysis
+# ------------------------------------------------------------
+
+boundary_summary_df = (
+
+    boundary_df
+
+    .groupby([
+
+        'Configuration_ID',
+
+        'Evaluation',
+
+        'Match_Type',
+
+        'Comparator'
+
+    ], as_index=False)
+
+    .agg(
+
+        Minimum_Match_Error=(
+            'Absolute_Match_Error', 'min'
+        ),
+
+        Maximum_Match_Error=(
+            'Absolute_Match_Error', 'max'
+        ),
+
+        Minimum_Sensitivity=(
+            'Screening_Sensitivity', 'min'
+        ),
+
+        Maximum_Sensitivity=(
+            'Screening_Sensitivity', 'max'
+        ),
+
+        Minimum_Referral_Rate=(
+            'Referral_Rate', 'min'
+        ),
+
+        Maximum_Referral_Rate=(
+            'Referral_Rate', 'max'
+        ),
+
+        Minimum_Selective_Risk=(
+            'Selective_Risk', 'min'
+        ),
+
+        Maximum_Selective_Risk=(
+            'Selective_Risk', 'max'
+        )
+
+    )
+
+)
+
+# ------------------------------------------------------------
+# 24. Probability-based referral frontier
+# ------------------------------------------------------------
+#
+# Evaluate the complete probability ranking.
+# Tied probabilities are grouped.
+
+frontier_tables = []
+
+for model_id in MODEL_IDS:
+
+    for scenario in SCENARIOS:
+
+        p = data[
+            f'{model_id}__{scenario}'
+        ].to_numpy(dtype=float)
+
+        for evaluation, weights in EVALUATIONS.items():
+
+            table = pd.DataFrame({
+
+                'Probability': p,
+
+                'Weight': weights,
+
+                'Positive_Weight': weights * y,
+
+                'Negative_Weight': weights * (1-y)
+
+            })
+
+            grouped = (
+
+                table.groupby(
+                    'Probability',
+                    as_index=False
+                )
+
+                .sum()
+
+                .sort_values(
+                    'Probability',
+                    ascending=False
+                )
+
+            )
+
+            grouped['Referral_Rate'] = (
+
+                grouped['Weight'].cumsum()
+
+                / weights.sum()
+
+            )
+
+            grouped['Sensitivity'] = (
+
+                grouped['Positive_Weight'].cumsum()
+
+                / np.sum(weights * y)
+
+            )
+
+            grouped['False_Positive_Rate'] = (
+
+                grouped['Negative_Weight'].cumsum()
+
+                / np.sum(weights * (1-y))
+
+            )
+
+            grouped['Specificity'] = (
+
+                1 - grouped['False_Positive_Rate']
+
+            )
+
+            grouped['Model_ID'] = model_id
+
+            grouped['Probability_Scenario'] = scenario
+
+            grouped['Evaluation'] = evaluation
+
+            frontier_tables.append(grouped)
+
+frontier_df = pd.concat(
+
+    frontier_tables,
+
+    ignore_index=True
+
+)
+
+# ------------------------------------------------------------
+# 25. Figure: exact coverage comparison
+# ------------------------------------------------------------
+
+plot_df = primary_coverage_df.copy()
+
+plot_df['Configuration'] = (
+
+    plot_df['Model_ID']
+
+    + ' - '
+
+    + plot_df['Conformal_Method']
+
+)
+
+fig, ax = plt.subplots(figsize=(10, 6))
+
+(
+
+    plot_df.set_index('Configuration')[[
+
+        'Conformal_Selective_Risk',
+
+        'Comparator_Selective_Risk'
+
+    ]] * 100
+
+).plot(
+
+    kind='bar',
+
+    ax=ax,
+
+    color=['#0d9488', '#64748b'],
+
+    rot=15
+
+)
+
+ax.set_ylabel('Selective risk (%)')
+
+ax.set_title(
+
+    'Selective Risk at Exactly Matched Decision Coverage'
+
+)
+
+ax.legend([
+
+    'Conformal',
+
+    'Confidence-based'
+
+])
+
+ax.grid(axis='y', alpha=0.2)
+
+save_figure(
+
+    fig,
+
+    '21B_Exact_Coverage_Selective_Risk'
+
+)
+
+# ------------------------------------------------------------
+# 26. Figure: matched referral sensitivity
+# ------------------------------------------------------------
+
+plot_df = primary_referral_df.loc[
+
+    primary_referral_df['Comparator'].eq(
+        'Probability_Based'
+    )
+
+].copy()
+
+plot_df['Configuration'] = (
+
+    plot_df['Model_ID']
+
+    + ' - '
+
+    + plot_df['Conformal_Method']
+
+)
+
+fig, ax = plt.subplots(figsize=(10, 6))
+
+(
+
+    plot_df.set_index('Configuration')[[
+
+        'Conformal_Screening_Sensitivity',
+
+        'Comparator_Screening_Sensitivity'
+
+    ]] * 100
+
+).plot(
+
+    kind='bar',
+
+    ax=ax,
+
+    color=['#0d9488', '#2563eb'],
+
+    rot=15
+
+)
+
+ax.set_ylabel('Screening sensitivity (%)')
+
+ax.set_ylim(0, 105)
+
+ax.set_title(
+
+    'Screening Sensitivity at Identical Referral Burden'
+
+)
+
+ax.legend([
+
+    'Conformal',
+
+    'Probability-based referral'
+
+])
+
+ax.grid(axis='y', alpha=0.2)
+
+save_figure(
+
+    fig,
+
+    '21B_Matched_Referral_Sensitivity'
+
+)
+
+# ------------------------------------------------------------
+# 27. Figure: matched sensitivity referral burden
+# ------------------------------------------------------------
+
+plot_df = primary_sensitivity_df.copy()
+
+plot_df['Configuration'] = (
+
+    plot_df['Model_ID']
+
+    + ' - '
+
+    + plot_df['Conformal_Method']
+
+)
+
+fig, ax = plt.subplots(figsize=(10, 6))
+
+(
+
+    plot_df.set_index('Configuration')[[
+
+        'Conformal_Referral_Rate',
+
+        'Comparator_Referral_Rate'
+
+    ]] * 100
+
+).plot(
+
+    kind='bar',
+
+    ax=ax,
+
+    color=['#0d9488', '#2563eb'],
+
+    rot=15
+
+)
+
+ax.set_ylabel('Participants referred (%)')
+
+ax.set_ylim(0, 105)
+
+ax.set_title(
+
+    'Referral Burden at Matched Screening Sensitivity\n'
+
+    'Retrospective descriptive comparison'
+
+)
+
+ax.legend([
+
+    'Conformal',
+
+    'Probability-based referral'
+
+])
+
+ax.grid(axis='y', alpha=0.2)
+
+save_figure(
+
+    fig,
+
+    '21B_Matched_Sensitivity_Referral_Burden'
+
+)
+
+# ------------------------------------------------------------
+# 28. Figure: clinical screening frontier
+# ------------------------------------------------------------
+
+for model_id in PRIMARY_MODELS:
+
+    fig, ax = plt.subplots(figsize=(9, 7))
+
+    frontier = frontier_df.loc[
+
+        frontier_df['Model_ID'].eq(model_id)
+
+        & frontier_df['Probability_Scenario'].eq(
+            PRIMARY_SCENARIO
+        )
+
+        & frontier_df['Evaluation'].eq(
+            'Survey_Weighted'
+        )
+
+    ].sort_values('Referral_Rate')
+
+    ax.plot(
+
+        np.r_[0, frontier['Referral_Rate']] * 100,
+
+        np.r_[0, frontier['Sensitivity']] * 100,
+
+        color='#2563eb',
+
+        linewidth=2.5,
+
+        label='Probability-based referral'
+
+    )
+
+    points = conformal_results.loc[
+
+        conformal_results['Model_ID'].eq(model_id)
+
+        & conformal_results[
+            'Probability_Scenario'
+        ].eq(PRIMARY_SCENARIO)
+
+        & conformal_results['Evaluation'].eq(
+            'Survey_Weighted'
+        )
+
+    ]
+
+    for method, color, marker in [
+
+        ('Marginal', '#9333ea', 'o'),
+
+        ('Mondrian', '#0d9488', 's')
+
+    ]:
+
+        subset = points.loc[
+
+            points['Conformal_Method'].eq(method)
+
+        ]
+
+        ax.scatter(
+
+            subset[
+                'Refer_Deferred_Referral_Rate'
+            ] * 100,
+
+            subset[
+                'Refer_Deferred_Screening_Sensitivity'
+            ] * 100,
+
+            color=color,
+
+            marker=marker,
+
+            s=80,
+
+            label=method,
+
+            zorder=3
+
+        )
+
+        for _, row in subset.iterrows():
+
+            ax.annotate(
+
+                f"{100*(1-row['Alpha']):.0f}%",
+
+                (
+
+                    row[
+                        'Refer_Deferred_Referral_Rate'
+                    ] * 100,
+
+                    row[
+                        'Refer_Deferred_Screening_Sensitivity'
+                    ] * 100
+
+                ),
+
+                xytext=(5, -10),
+
+                textcoords='offset points',
+
+                fontsize=8
+
+            )
+
+    ax.plot(
+
+        [0, 100],
+
+        [0, 100],
+
+        linestyle='--',
+
+        color='#94a3b8',
+
+        label='Random referral expectation'
+
+    )
+
+    ax.set_xlabel('Participants referred (%)')
+
+    ax.set_ylabel('Screening sensitivity (%)')
+
+    ax.set_xlim(0, 105)
+
+    ax.set_ylim(0, 105)
+
+    ax.set_title(
+
+        f'{model_id}: Screening Efficiency Frontier\n'
+
+        'Calibration-set diagnostics'
+
+    )
+
+    ax.legend(loc='lower right')
+
+    ax.grid(alpha=0.2)
+
+    save_figure(
+
+        fig,
+
+        f'21B_{model_id}_Screening_Frontier'
+
+    )
+
+# ------------------------------------------------------------
+# 29. Figure: additional detected cases per 1,000
+# ------------------------------------------------------------
+
+plot_df = clinical_df.loc[
+
+    clinical_df['Comparator'].eq(
+        'Probability_Based'
+    )
+
+].copy()
+
+plot_df['Configuration'] = (
+
+    plot_df['Model_ID']
+
+    + ' - '
+
+    + plot_df['Conformal_Method']
+
+)
+
+values = plot_df[
+    'Additional_Positive_Referrals_Per_1000'
+]
+
+fig, ax = plt.subplots(figsize=(9, 6))
+
+ax.barh(
+
+    plot_df['Configuration'],
+
+    values,
+
+    color=np.where(
+
+        values >= 0,
+
+        '#0d9488',
+
+        '#dc2626'
+
+    )
+
+)
+
+ax.axvline(0, color='black', linewidth=1)
+
+ax.set_xlabel(
+
+    'Additional true-positive referrals per 1,000'
+
+)
+
+ax.set_title(
+
+    'Conformal versus Probability-Based Referral\n'
+
+    'Identical referral burden'
+
+)
+
+ax.grid(axis='x', alpha=0.2)
+
+save_figure(
+
+    fig,
+
+    '21B_Additional_Positive_Referrals'
+
+)
+
+# ------------------------------------------------------------
+# 30. Methodological notes
+# ------------------------------------------------------------
+
+notes = [
+
+    (
+
+        'Assessment partition',
+
+        'Conformal calibration partition only. '
+        'Not independent temporal validation.'
+
+    ),
+
+    (
+
+        'Exact matching',
+
+        'Uses all unique probability or confidence '
+        'scores rather than a fixed threshold grid.'
+
+    ),
+
+    (
+
+        'Fractional matching',
+
+        'Expected randomized allocation within a '
+        'boundary score block. Not an individual '
+        'deterministic clinical policy.'
+
+    ),
+
+    (
+
+        'Deterministic alternatives',
+
+        'Boundary block included or excluded to '
+        'assess sensitivity to fractional matching.'
+
+    ),
+
+    (
+
+        'Coverage matching',
+
+        'Matches the proportion of participants '
+        'receiving binary decisions.'
+
+    ),
+
+    (
+
+        'Referral matching',
+
+        'Matches the proportion referred for '
+        'additional assessment.'
+
+    ),
+
+    (
+
+        'Sensitivity matching',
+
+        'Retrospective outcome-informed analysis. '
+        'Not used to select deployment thresholds.'
+
+    ),
+
+    (
+
+        'Probability comparator',
+
+        'Participants ranked by calibrated '
+        'probability of albuminuria.'
+
+    ),
+
+    (
+
+        'Referral policy',
+
+        'Refer positive and deferred participants.'
+
+    ),
+
+    (
+
+        'Referral equivalence',
+
+        'Confidence-based referral and probability '
+        'ranking can be mathematically equivalent '
+        'when matched referral targets are feasible.'
+
+    ),
+
+    (
+
+        'Conformal screening utility',
+
+        'No assumption that conformal prediction '
+        'outperforms simpler probability thresholds.'
+
+    ),
+
+    (
+
+        'Per-1000 estimates',
+
+        'Standardized expected referrals and missed '
+        'cases per 1,000 represented participants.'
+
+    ),
+
+    (
+
+        'Clinical limitation',
+
+        'Referral does not imply completed testing '
+        'or confirmed clinical diagnosis.'
+
+    ),
+
+    (
+
+        'Survey weighting',
+
+        'Partition-adjusted weights retained from '
+        'Cell 21.'
+
+    ),
+
+    (
+
+        'Statistical inference',
+
+        'Comparisons are descriptive. Design-aware '
+        'confidence intervals remain pending.'
+
+    ),
+
+    (
+
+        'Repeated comparisons',
+
+        'Configurations are correlated and must '
+        'not be interpreted as independent studies.'
+
+    ),
+
+    (
+
+        'Model selection',
+
+        'M2 and M4 remain primary models.'
+
+    ),
+
+    (
+
+        'Laboratory sensitivity',
+
+        'M5 remains exploratory pending laboratory '
+        'harmonization approval.'
+
+    ),
+
+    (
+
+        'Temporal test',
+
+        '2021-2023 data not accessed.'
+
+    )
+
+]
+
+notes_df = pd.DataFrame(
+
+    notes,
+
+    columns=['Item', 'Specification']
+
+)
+
+# ------------------------------------------------------------
+# 31. Save analysis protocol
+# ------------------------------------------------------------
+
+protocol = {
+
+    'Protocol_Version': '21B.0',
+
+    'Created': datetime.now().isoformat(),
+
+    'Primary_Models': PRIMARY_MODELS,
+
+    'Primary_Probability_Scenario':
+        PRIMARY_SCENARIO,
+
+    'Primary_Alpha': PRIMARY_ALPHA,
+
+    'Primary_Evaluation': 'Survey_Weighted',
+
+    'Matching_Analyses': [
+
+        'Exact_Decision_Coverage',
+
+        'Exact_Referral_Rate',
+
+        'Retrospective_Matched_Sensitivity'
+
+    ],
+
+    'Comparators': [
+
+        'Confidence_Based',
+
+        'Probability_Based'
+
+    ],
+
+    'Boundary_Handling':
+
+        'Fractional_Allocation_Within_Tied_Score_Block',
+
+    'Deterministic_Sensitivity_Analysis': True,
+
+    'Primary_Referral_Policy':
+
+        'Refer_Positive_And_Deferred',
+
+    'Outcome_Informed_Sensitivity_Matching': True,
+
+    'Matched_Thresholds_Approved_For_Deployment': False,
+
+    'Model_Selection_Changed': False,
+
+    'Independent_Performance_Evaluated': False,
+
+    'Temporal_Test_Access_Allowed': False,
+
+    'Source_Predictions_SHA256':
+        file_hash(prediction_path),
+
+    'Source_Report_SHA256':
+        file_hash(report_path21)
+
+}
+
+protocol_path = (
+
+    REPORT_DIR
+
+    / 'Matched_Analysis_Protocol.json'
+
+)
+
+save_json(protocol, protocol_path)
+
+# ------------------------------------------------------------
+# 32. Save Excel and CSV reports
+# ------------------------------------------------------------
+
+reports = {
+
+    'All_Matched_Comparisons':
+        matched_df,
+
+    'Exact_Coverage_Matching':
+        coverage_df,
+
+    'Exact_Referral_Matching':
+        referral_df,
+
+    'Sensitivity_Matching':
+        sensitivity_df,
+
+    'Primary_Coverage':
+        primary_coverage_df,
+
+    'Primary_Referral':
+        primary_referral_df,
+
+    'Primary_Sensitivity':
+        primary_sensitivity_df,
+
+    'Clinical_Per_1000':
+        clinical_df,
+
+    'Comparison_Summary':
+        summary_df,
+
+    'Referral_Equivalence':
+        equivalence_df,
+
+    'Deterministic_Alternatives':
+        boundary_df,
+
+    'Boundary_Summary':
+        boundary_summary_df,
+
+    'Matching_Audit':
+        audit_df,
+
+    'Methodological_Notes':
+        notes_df
+
+}
+
+report_path = (
+
+    REPORT_DIR
+
+    / '21B_Matched_Selective_Prediction.xlsx'
+
+)
+
+with pd.ExcelWriter(
+
+    report_path,
+
+    engine='openpyxl'
+
+) as writer:
+
+    for sheet_name, table in reports.items():
+
+        table.to_excel(
+
+            writer,
+
+            sheet_name=sheet_name,
+
+            index=False
+
+        )
+
+        table.to_csv(
+
+            REPORT_DIR / f'Cell21B_{sheet_name}.csv',
+
+            index=False
+
+        )
+
+# Save full referral frontier separately.
+
+frontier_path = (
+
+    REPORT_DIR
+
+    / 'Cell21B_Referral_Frontiers.parquet'
+
+)
+
+frontier_df.to_parquet(
+
+    frontier_path,
+
+    index=False
+
+)
+
+frontier_df.to_csv(
+
+    REPORT_DIR / 'Cell21B_Referral_Frontiers.csv',
+
+    index=False
+
+)
+
+# ------------------------------------------------------------
+# 33. Save checkpoint
+# ------------------------------------------------------------
+
+checkpoint = {
+
+    'Stage': 'Cell_21B_Matched_Analysis',
+
+    'Status': 'Completed_Pending_Review',
+
+    'Execution_Date': datetime.now().isoformat(),
+
+    'Participants': len(y),
+
+    'Positive_Cases': int(y.sum()),
+
+    'Conformal_Configurations_Evaluated':
+        len(conformal_results),
+
+    'Requested_Comparisons': len(audit_df),
+
+    'Successful_Comparisons': len(matched_df),
+
+    'Infeasible_Comparisons':
+
+        int((~audit_df['Feasible']).sum()),
+
+    'Fractional_Matches':
+
+        int(
+
+            matched_df[
+                'Fractional_Matching_Required'
+            ].sum()
+
+        ),
+
+    'Maximum_Matching_Error':
+
+        float(
+
+            matched_df[
+                'Absolute_Match_Error'
+            ].max()
+
+        ),
+
+    'Deterministic_Alternative_Records':
+        len(boundary_df),
+
+    'Referral_Frontier_Records':
+        len(frontier_df),
+
+    'All_Unit_Tests_Passed': True,
+
+    'All_Integrity_Checks_Passed': True,
+
+    'All_Cell21_Comparisons_Passed': True,
+
+    'All_Feasible_Matching_Checks_Passed': True,
+
+    'All_Screening_Identity_Checks_Passed': True,
+
+    'Referral_Equivalence_Audit_Passed': True,
+
+    'Base_Models_Retrained': False,
+
+    'Calibrators_Refitted': False,
+
+    'Conformal_Thresholds_Refitted': False,
+
+    'Model_Selection_Changed': False,
+
+    'Calibration_Selection_Changed': False,
+
+    'Independent_Performance_Evaluated': False,
+
+    'Temporal_Test_Loaded': False,
+
+    'Temporal_Test_Access_Allowed': False,
+
+    'Final_Protocol_Locked': False,
+
+    'Report_SHA256': file_hash(report_path),
+
+    'Protocol_SHA256': file_hash(protocol_path),
+
+    'Referral_Frontier_SHA256':
+        file_hash(frontier_path)
+
+}
+
+save_json(
+
+    checkpoint,
+
+    CHECKPOINT_DIR / 'Cell_21B_Checkpoint.json'
+
+)
+
+# ------------------------------------------------------------
+# 34. Display results
+# ------------------------------------------------------------
+
+print('\n' + '=' * 70)
+
+print('CELL 21B: MATCHED ANALYSIS SUMMARY')
+
+print('=' * 70)
+
+for key, value in checkpoint.items():
+
+    print(f'{key}: {value}')
+
+print('\nPRIMARY EXACT COVERAGE COMPARISON')
+
+display(
+
+    primary_coverage_df[[
+
+        'Model_ID',
+
+        'Conformal_Method',
+
+        'Conformal_Decision_Coverage',
+
+        'Comparator_Decision_Coverage',
+
+        'Conformal_Selective_Risk',
+
+        'Comparator_Selective_Risk',
+
+        'Conformal_False_Negative_Rate',
+
+        'Comparator_False_Negative_Rate',
+
+        'Absolute_Match_Error'
+
+    ]].round(6)
+
+)
+
+print('\nPRIMARY EXACT REFERRAL COMPARISON')
+
+display(
+
+    primary_referral_df[[
+
+        'Model_ID',
+
+        'Conformal_Method',
+
+        'Comparator',
+
+        'Conformal_Referral_Rate',
+
+        'Comparator_Referral_Rate',
+
+        'Conformal_Screening_Sensitivity',
+
+        'Comparator_Screening_Sensitivity',
+
+        'Delta_Screening_Sensitivity'
+
+    ]].round(6)
+
+)
+
+print('\nPRIMARY MATCHED SENSITIVITY COMPARISON')
+
+display(
+
+    primary_sensitivity_df[[
+
+        'Model_ID',
+
+        'Conformal_Method',
+
+        'Conformal_Screening_Sensitivity',
+
+        'Comparator_Screening_Sensitivity',
+
+        'Conformal_Referral_Rate',
+
+        'Comparator_Referral_Rate',
+
+        'Delta_Referral_Rate'
+
+    ]].round(6)
+
+)
+
+print('\nCLINICAL INTERPRETATION PER 1,000')
+
+display(
+
+    clinical_df[[
+
+        'Model_ID',
+
+        'Conformal_Method',
+
+        'Comparator',
+
+        'Additional_Positive_Referrals_Per_1000',
+
+        'Avoided_Missed_Cases_Per_1000',
+
+        'Additional_Negative_Referrals_Per_1000'
+
+    ]].round(4)
+
+)
+
+print(f'\n[OK] Excel report:\n{report_path}')
+
+print(f'\n[OK] Analysis protocol:\n{protocol_path}')
+
+print(f'\n[OK] Referral frontiers:\n{frontier_path}')
+
+print('\nCell 21B completed successfully.')
+
+print('\nTemporal test remains reserved.')
+
+print(
+
+    '\nIMPORTANT: All comparisons remain '
+
+    'calibration-set diagnostics.'
+
+)

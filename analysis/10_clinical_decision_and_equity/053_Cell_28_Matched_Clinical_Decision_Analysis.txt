@@ -1,0 +1,3275 @@
+
+# ============================================================
+# CELL 28
+# MATCHED CLINICAL DECISION ANALYSIS
+# Version: 28.1.0
+#
+# Post-hoc analysis of frozen predictions
+# No model retraining or recalibration
+# ============================================================
+
+from google.colab import drive
+drive.mount('/content/drive')
+
+import json
+import hashlib
+import warnings
+from pathlib import Path
+from datetime import datetime, timezone
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from tqdm.auto import tqdm
+from openpyxl.styles import Font, PatternFill, Alignment
+
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
+
+BASE = Path("/content/drive/MyDrive/NHANES_Research")
+
+CHECKPOINT_DIR = BASE / "09_Checkpoints"
+
+OUTPUT_DIR = (
+    BASE / "07_Results" / "Temporal_Validation"
+    / "28_Matched_Clinical_Decision_Analysis"
+)
+
+FIGURE_DIR = (
+    BASE / "08_Figures" / "Temporal_Validation"
+    / "28_Matched_Clinical_Decision_Analysis"
+)
+
+ARTIFACT_DIR = OUTPUT_DIR / "Analytical_Artifacts"
+
+INFERENCE_DIR = (
+    BASE / "07_Results" / "Temporal_Validation"
+    / "27H_Statistical_Inference"
+)
+
+for directory in [
+    OUTPUT_DIR,
+    FIGURE_DIR,
+    ARTIFACT_DIR
+]:
+    directory.mkdir(parents=True, exist_ok=True)
+
+VERSION = "28.1.0"
+
+PRIMARY_MODELS = ["M2", "M4"]
+
+SCENARIOS = [
+    "Unweighted_Calibration",
+    "Weighted_Calibration"
+]
+
+METHODS = [
+    "Marginal",
+    "Mondrian"
+]
+
+ALPHAS = [0.05, 0.10, 0.20]
+
+PRIMARY_ALPHA = 0.10
+
+PRIMARY_SCENARIO = "Unweighted_Calibration"
+
+DECISION_THRESHOLDS = np.round(
+    np.arange(0.05, 0.301, 0.01),
+    2
+)
+
+PRIMARY_DECISION_THRESHOLD = 0.10
+
+N_BOOTSTRAP = 2000
+
+MIN_VALID_FRACTION = 0.95
+
+TOL = 1e-10
+
+plt.rcParams.update({
+    "font.family": "DejaVu Sans",
+    "font.size": 11,
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "figure.dpi": 120,
+    "savefig.dpi": 600
+})
+
+checks = []
+
+equivalence_records = []
+threshold_records = []
+policy_records = []
+comparison_records = []
+bootstrap_records = []
+dca_records = []
+curve_records = []
+calibration_records = []
+participant_records = []
+
+policy_store = {}
+comparison_store = {}
+
+print("=" * 80)
+print("CELL 28 — MATCHED CLINICAL DECISION ANALYSIS")
+print("=" * 80)
+
+# ============================================================
+# 2. HELPER FUNCTIONS
+# ============================================================
+
+def sha256_file(path):
+
+    h = hashlib.sha256()
+
+    with open(path, "rb") as f:
+
+        for chunk in iter(
+            lambda: f.read(1024 * 1024), b""
+        ):
+
+            h.update(chunk)
+
+    return h.hexdigest()
+
+
+def load_json(path):
+
+    with open(path, "r", encoding="utf-8") as f:
+
+        return json.load(f)
+
+
+def resolve_path(path):
+
+    path = Path(str(path))
+
+    return path if path.is_absolute() else BASE / path
+
+
+def load_checkpoint(cell):
+
+    return load_json(
+        CHECKPOINT_DIR /
+        f"Cell_{cell}_Checkpoint.json"
+    )
+
+
+def check(name, condition, details="",
+          critical=True):
+
+    status = "PASS" if bool(condition) else "FAIL"
+
+    checks.append({
+        "Check": name,
+        "Status": status,
+        "Critical": critical,
+        "Details": str(details)
+    })
+
+    print(f"[{status}] {name}")
+
+    if critical and not condition:
+
+        raise RuntimeError(
+            f"{name}: {details}"
+        )
+
+
+def verified_file(path, expected_hash=None):
+
+    path = resolve_path(path)
+
+    check(
+        f"Input exists: {path.name}",
+        path.exists(),
+        str(path)
+    )
+
+    if expected_hash:
+
+        check(
+            f"SHA256: {path.name}",
+            sha256_file(path) == expected_hash
+        )
+
+    return path
+
+
+def weighted_mean(x, w):
+
+    x = np.asarray(x, dtype=float)
+    w = np.asarray(w, dtype=float)
+
+    denominator = w.sum()
+
+    if denominator <= 0:
+
+        return np.nan
+
+    return float(
+        np.sum(w * x) / denominator
+    )
+
+
+def safe_divide(a, b):
+
+    return float(a / b) if b > 0 else np.nan
+
+
+def percentile_ci(values):
+
+    values = np.asarray(values, dtype=float)
+
+    valid = values[np.isfinite(values)]
+
+    fraction = len(valid) / len(values)
+
+    if fraction < MIN_VALID_FRACTION:
+
+        return np.nan, np.nan, fraction
+
+    lower, upper = np.quantile(
+        valid,
+        [0.025, 0.975]
+    )
+
+    return float(lower), float(upper), fraction
+
+
+def normalize(value):
+
+    return "".join(
+        c for c in str(value).lower()
+        if c.isalnum()
+    )
+
+
+def find_column(df, candidates):
+
+    lookup = {
+        normalize(c): c
+        for c in df.columns
+    }
+
+    for candidate in candidates:
+
+        if normalize(candidate) in lookup:
+
+            return lookup[normalize(candidate)]
+
+    raise KeyError(
+        f"Required column not found: {candidates}"
+    )
+
+
+def config_id(model, scenario, method, alpha):
+
+    return (
+        f"{model}__{scenario}__{method}"
+        f"__A{int(round(alpha * 100)):02d}"
+    )
+
+
+# ============================================================
+# 3. CHECKPOINTS AND FROZEN PROTOCOL
+# ============================================================
+
+print("\nSTEP 1 — Loading frozen research artifacts")
+
+c19 = load_checkpoint("19")
+c20 = load_checkpoint("20")
+c26 = load_checkpoint("26")
+c27e = load_checkpoint("27E")
+c27h = load_checkpoint("27H")
+c27k = load_checkpoint("27K")
+c27l = load_checkpoint("27L")
+
+check(
+    "Final protocol locked",
+    c26.get("Final_Protocol_Locked") is True
+)
+
+check(
+    "Temporal test access authorized",
+    c26.get("Temporal_Test_Access_Allowed") is True
+)
+
+check(
+    "Rao-Wu factor structure verified",
+    c27k.get(
+        "Rao_Wu_Factor_Structure_Verified"
+    ) is True
+)
+
+check(
+    "Primary bootstrap replicates reproduced",
+    c27l.get(
+        "All_Primary_Replicates_Reproduced"
+    ) is True
+)
+
+manifest_path = verified_file(
+    BASE / "06_Uncertainty"
+    / "Final_Research_Protocol"
+    / "Frozen_Artifact_Manifest.json",
+    c26.get("Manifest_SHA256")
+)
+
+manifest = load_json(manifest_path)
+
+for artifact in manifest.get("Artifacts", []):
+
+    verified_file(
+        artifact["Path"],
+        artifact["SHA256"]
+    )
+
+conformal_registry_path = verified_file(
+    BASE / "06_Uncertainty"
+    / "Conformal_Prediction"
+    / "Conformal_Registry.json",
+    c20.get("Conformal_Registry_SHA256")
+)
+
+conformal_registry = load_json(
+    conformal_registry_path
+)
+
+configurations = conformal_registry[
+    "Configurations"
+]
+
+if isinstance(configurations, dict):
+
+    configurations = list(
+        configurations.values()
+    )
+
+config_lookup = {
+    c["Configuration_ID"]: c
+    for c in configurations
+}
+
+# ============================================================
+# 4. LOAD HISTORICAL AND TEMPORAL PREDICTIONS
+# ============================================================
+
+print("\nSTEP 2 — Loading frozen predictions")
+
+historical_default = (
+    BASE / "07_Results"
+    / "Calibration_Assessment"
+    / "Assessment_Predictions"
+    / "Cell19_Assessment_Predictions.parquet"
+)
+
+historical_path = verified_file(
+    c19.get(
+        "Assessment_Predictions_Path",
+        historical_default
+    ),
+    c19.get("Assessment_Predictions_SHA256")
+)
+
+temporal_path = verified_file(
+    c27e.get(
+        "Temporal_Decisions_Path",
+        c27e.get("Selective_Predictions_Path")
+    ),
+    c27e.get(
+        "Temporal_Decisions_SHA256",
+        c27e.get("Selective_Predictions_SHA256")
+    )
+)
+
+historical = pd.read_parquet(
+    historical_path
+)
+
+temporal = pd.read_parquet(
+    temporal_path
+)
+
+check(
+    "Historical participant IDs unique",
+    historical["Participant_ID"].is_unique
+)
+
+check(
+    "Temporal participant IDs unique",
+    temporal["Participant_ID"].is_unique
+)
+
+check(
+    "Historical and temporal IDs disjoint",
+    len(
+        set(historical["Participant_ID"])
+        & set(temporal["Participant_ID"])
+    ) == 0
+)
+
+historical = historical.loc[
+    historical["Partition_Adjusted_Weight"] > 0
+].copy()
+
+eligibility = temporal[
+    "Eligible_Common_Weighted"
+]
+
+check(
+    "Common weighted eligibility valid",
+    eligibility.isin(
+        [True, False, 0, 1]
+    ).all()
+)
+
+temporal = temporal.loc[
+    eligibility.astype(bool)
+].copy()
+
+historical = historical.reset_index(drop=True)
+temporal = temporal.reset_index(drop=True)
+
+yh = historical[
+    "Albuminuria"
+].to_numpy(dtype=int)
+
+yt = temporal[
+    "Albuminuria"
+].to_numpy(dtype=int)
+
+wh = historical[
+    "Partition_Adjusted_Weight"
+].to_numpy(dtype=float)
+
+wt = temporal[
+    "Phlebotomy_Weight"
+].to_numpy(dtype=float)
+
+for label, y, w in [
+    ("Historical", yh, wh),
+    ("Temporal", yt, wt)
+]:
+
+    check(
+        f"{label}: binary outcome",
+        np.isin(y, [0, 1]).all()
+        and len(np.unique(y)) == 2
+    )
+
+    check(
+        f"{label}: valid survey weights",
+        np.isfinite(w).all()
+        and (w > 0).all()
+    )
+
+print("\nHistorical analytical N:", len(yh))
+print("Temporal analytical N:", len(yt))
+
+print(
+    "Temporal weighted prevalence:",
+    round(weighted_mean(yt, wt), 6)
+)
+
+# ============================================================
+# 5. CLINICAL POLICY METRICS
+# ============================================================
+
+# A referral value of 1 means referral for confirmatory UACR.
+# A referral value of 0 means no referral.
+#
+# Fractional values are allowed ONLY for explicitly labeled
+# randomized tie-boundary policies.
+
+def clinical_metrics(y, referral, w,
+                     pt=PRIMARY_DECISION_THRESHOLD):
+
+    y = np.asarray(y, dtype=float)
+
+    r = np.asarray(referral, dtype=float)
+
+    w = np.asarray(w, dtype=float)
+
+    tp = np.sum(w * y * r)
+
+    fp = np.sum(w * (1 - y) * r)
+
+    fn = np.sum(w * y * (1 - r))
+
+    tn = np.sum(w * (1 - y) * (1 - r))
+
+    total = w.sum()
+
+    return {
+        "Sensitivity": safe_divide(tp, tp + fn),
+        "Specificity": safe_divide(tn, tn + fp),
+        "Referral_Rate": safe_divide(tp + fp, total),
+        "PPV": safe_divide(tp, tp + fp),
+        "NPV": safe_divide(tn, tn + fn),
+        "Net_Benefit": safe_divide(
+            tp - fp * pt / (1 - pt),
+            total
+        ),
+        "True_Positive_per_1000": (
+            1000 * safe_divide(tp, total)
+        ),
+        "False_Positive_per_1000": (
+            1000 * safe_divide(fp, total)
+        ),
+        "Missed_Positive_per_1000": (
+            1000 * safe_divide(fn, total)
+        ),
+        "Referrals_per_1000": (
+            1000 * safe_divide(tp + fp, total)
+        )
+    }
+
+
+def net_benefit(y, referral, w, pt):
+
+    return weighted_mean(
+        referral * (
+            y - (1 - y) * pt / (1 - pt)
+        ),
+        w
+    )
+
+
+# ============================================================
+# 6. CONFORMAL SET RECONSTRUCTION
+# ============================================================
+
+# Set encoding:
+#
+# 0 = Empty set
+# 1 = Negative singleton
+# 2 = Positive singleton
+# 3 = Both classes
+#
+# Positive + deferred referral:
+# Refer codes 0, 2 and 3.
+#
+# Empty sets are treated as deferred.
+
+def reconstruct_sets(p, q0, q1):
+
+    p = np.asarray(p, dtype=float)
+
+    include_negative = p <= q0
+
+    include_positive = (1 - p) <= q1
+
+    return (
+        include_negative.astype(np.int8)
+        + 2 * include_positive.astype(np.int8)
+    )
+
+
+def conformal_referral(set_codes):
+
+    return (
+        np.asarray(set_codes) != 1
+    ).astype(float)
+
+
+def positive_membership_referral(p, q1):
+
+    # Use the original nonconformity expression to
+    # avoid floating-point boundary discrepancies.
+
+    return (
+        (1 - np.asarray(p)) <= q1
+    ).astype(float)
+
+
+# ============================================================
+# 7. WEIGHTED OPERATING POINT CURVES
+# ============================================================
+
+def operating_curve(y, p, w):
+
+    y = np.asarray(y, dtype=int)
+    p = np.asarray(p, dtype=float)
+    w = np.asarray(w, dtype=float)
+
+    order = np.argsort(
+        -p,
+        kind="mergesort"
+    )
+
+    ps = p[order]
+    ys = y[order]
+    ws = w[order]
+
+    # Group tied probabilities to avoid arbitrary
+    # participant ordering within ties.
+
+    starts = np.r_[
+        0,
+        np.flatnonzero(
+            ps[1:] != ps[:-1]
+        ) + 1
+    ]
+
+    score = ps[starts]
+
+    positive_weight = np.add.reduceat(
+        ws * ys,
+        starts
+    )
+
+    negative_weight = np.add.reduceat(
+        ws * (1 - ys),
+        starts
+    )
+
+    total_weight = (
+        positive_weight + negative_weight
+    )
+
+    tp = np.r_[
+        0,
+        np.cumsum(positive_weight)
+    ]
+
+    fp = np.r_[
+        0,
+        np.cumsum(negative_weight)
+    ]
+
+    positive_total = np.sum(w * y)
+
+    negative_total = np.sum(w * (1 - y))
+
+    total = w.sum()
+
+    return pd.DataFrame({
+        "Threshold": np.r_[np.inf, score],
+        "Sensitivity": np.clip(
+            tp / positive_total, 0, 1
+        ),
+        "Specificity": np.clip(
+            1 - fp / negative_total, 0, 1
+        ),
+        "Referral_Rate": np.clip(
+            (tp + fp) / total, 0, 1
+        ),
+        "Cumulative_TP_Weight": tp,
+        "Cumulative_FP_Weight": fp
+    })
+
+
+# ============================================================
+# 8. MATCHED OPERATING POINTS
+# ============================================================
+
+# Two matching approaches:
+#
+# 1. Deterministic:
+#    Sensitivity: minimum referrals achieving at least
+#    the target sensitivity.
+#
+#    Referral burden: maximum sensitivity without
+#    exceeding the target referral rate.
+#
+# 2. Fractional tie-boundary:
+#    Exact target matching in expectation using a
+#    randomized decision at the probability boundary.
+#
+# Fractional policies are descriptive expected-value
+# comparisons, not actual deployed individual decisions.
+
+def match_operating_point(
+    y, p, w, target,
+    match_type="Sensitivity",
+    mode="Deterministic"
+):
+
+    curve = operating_curve(y, p, w)
+
+    values = curve[
+        match_type
+    ].to_numpy()
+
+    thresholds = curve[
+        "Threshold"
+    ].to_numpy()
+
+    target = float(
+        np.clip(target, 0, 1)
+    )
+
+    if mode == "Deterministic":
+
+        if match_type == "Sensitivity":
+
+            candidates = np.flatnonzero(
+                values >= target - TOL
+            )
+
+            idx = (
+                candidates[0]
+                if len(candidates)
+                else len(values) - 1
+            )
+
+        else:
+
+            candidates = np.flatnonzero(
+                values <= target + TOL
+            )
+
+            idx = (
+                candidates[-1]
+                if len(candidates)
+                else 0
+            )
+
+        threshold = thresholds[idx]
+
+        referral = (
+            p >= threshold
+        ).astype(float)
+
+        return referral, {
+            "Threshold": float(threshold),
+            "Boundary_Referral_Probability": 1.0,
+            "Target": target,
+            "Mode": mode,
+            "Match_Type": match_type
+        }
+
+    # Exact matching in expectation.
+
+    if target <= TOL:
+
+        return np.zeros(len(p)), {
+            "Threshold": np.inf,
+            "Boundary_Referral_Probability": 0.0,
+            "Target": target,
+            "Mode": mode,
+            "Match_Type": match_type
+        }
+
+    idx = np.searchsorted(
+        values,
+        target,
+        side="left"
+    )
+
+    idx = min(
+        max(int(idx), 1),
+        len(values) - 1
+    )
+
+    low = values[idx - 1]
+
+    high = values[idx]
+
+    fraction = (
+        (target - low) / (high - low)
+        if high > low
+        else 1.0
+    )
+
+    fraction = float(
+        np.clip(fraction, 0, 1)
+    )
+
+    threshold = thresholds[idx]
+
+    referral = (
+        (p > threshold).astype(float)
+        + fraction * (p == threshold)
+    )
+
+    return referral, {
+        "Threshold": float(threshold),
+        "Boundary_Referral_Probability": fraction,
+        "Target": target,
+        "Mode": mode,
+        "Match_Type": match_type
+    }
+
+
+# ============================================================
+# 9. UNIT TESTS
+# ============================================================
+
+print("\nSTEP 3 — Unit tests")
+
+test_y = np.array([1, 0, 1, 0])
+
+test_p = np.array([0.8, 0.8, 0.4, 0.1])
+
+test_w = np.array([1., 2., 1., 1.])
+
+test_r = np.array([1., 1., 0., 0.])
+
+test_metrics = clinical_metrics(
+    test_y, test_r, test_w
+)
+
+check(
+    "Unit test: weighted sensitivity",
+    np.isclose(
+        test_metrics["Sensitivity"],
+        0.5
+    )
+)
+
+check(
+    "Unit test: weighted referral rate",
+    np.isclose(
+        test_metrics["Referral_Rate"],
+        0.6
+    )
+)
+
+check(
+    "Unit test: weighted specificity",
+    np.isclose(
+        test_metrics["Specificity"],
+        1 / 3
+    )
+)
+
+r, _ = match_operating_point(
+    test_y,
+    test_p,
+    test_w,
+    target=0.25,
+    match_type="Sensitivity",
+    mode="Fractional"
+)
+
+check(
+    "Unit test: exact fractional sensitivity",
+    np.isclose(
+        clinical_metrics(
+            test_y, r, test_w
+        )["Sensitivity"],
+        0.25
+    )
+)
+
+r, _ = match_operating_point(
+    test_y,
+    test_p,
+    test_w,
+    target=0.30,
+    match_type="Referral_Rate",
+    mode="Fractional"
+)
+
+check(
+    "Unit test: exact fractional referral burden",
+    np.isclose(
+        clinical_metrics(
+            test_y, r, test_w
+        )["Referral_Rate"],
+        0.30
+    )
+)
+
+# ============================================================
+# 10. LOAD SAVED TEMPORAL BOOTSTRAP FACTORS
+# ============================================================
+
+print("\nSTEP 4 — Loading saved survey bootstrap factors")
+
+factor_candidates = [
+    p for p in INFERENCE_DIR.rglob("*.npy")
+    if "temporal" in p.name.lower()
+    and "psu" in p.name.lower()
+    and "factor" in p.name.lower()
+]
+
+frame_candidates = [
+    p for p in INFERENCE_DIR.rglob("*")
+    if p.suffix.lower() in [".csv", ".parquet"]
+    and "temporal" in p.name.lower()
+    and "psu" in p.name.lower()
+    and "frame" in p.name.lower()
+]
+
+check(
+    "Unique temporal PSU factor file",
+    len(factor_candidates) == 1,
+    factor_candidates
+)
+
+check(
+    "Unique temporal PSU frame",
+    len(frame_candidates) == 1,
+    frame_candidates
+)
+
+factor_path = factor_candidates[0]
+
+frame_path = frame_candidates[0]
+
+# Verify registered hashes when available.
+
+inference_registry = load_json(
+    BASE / "06_Uncertainty"
+    / "Survey_Adjusted_Inference"
+    / "Temporal_Statistical_Inference_Registry.json"
+)
+
+registered_hashes = {
+    str(resolve_path(a["Path"])): a.get("SHA256")
+    for a in inference_registry.get(
+        "Output_Artifacts", []
+    )
+    if a.get("Path")
+}
+
+for path in [factor_path, frame_path]:
+
+    expected_hash = registered_hashes.get(
+        str(path)
+    )
+
+    if expected_hash:
+
+        verified_file(
+            path, expected_hash
+        )
+
+    else:
+
+        checks.append({
+            "Check": f"Registered hash: {path.name}",
+            "Status": "UNVERIFIED",
+            "Critical": False,
+            "Details": "No registered hash located."
+        })
+
+frame = (
+    pd.read_csv(frame_path)
+    if frame_path.suffix == ".csv"
+    else pd.read_parquet(frame_path)
+)
+
+factors = np.load(
+    factor_path,
+    allow_pickle=False
+)
+
+if factors.shape == (
+    len(frame), N_BOOTSTRAP
+):
+
+    factors = factors.T
+
+check(
+    "Bootstrap factor dimensions",
+    factors.shape == (
+        N_BOOTSTRAP, len(frame)
+    ),
+    factors.shape
+)
+
+check(
+    "Bootstrap factors finite and nonnegative",
+    np.isfinite(factors).all()
+    and (factors >= 0).all()
+)
+
+stratum_col = find_column(
+    frame,
+    [
+        "Survey_Stratum",
+        "SDMVSTRA",
+        "Stratum",
+        "Stratum_ID"
+    ]
+)
+
+psu_col = find_column(
+    frame,
+    [
+        "Survey_PSU",
+        "SDMVPSU",
+        "PSU",
+        "PSU_ID"
+    ]
+)
+
+frame_keys = list(zip(
+    frame[stratum_col].astype(float),
+    frame[psu_col].astype(float)
+))
+
+check(
+    "PSU frame keys unique",
+    len(set(frame_keys)) == len(frame_keys)
+)
+
+psu_lookup = {
+    key: i
+    for i, key in enumerate(frame_keys)
+}
+
+participant_keys = list(zip(
+    temporal["Survey_Stratum"].astype(float),
+    temporal["Survey_PSU"].astype(float)
+))
+
+check(
+    "All temporal participants mapped to PSU frame",
+    set(participant_keys).issubset(
+        set(frame_keys)
+    )
+)
+
+psu_indices = np.array([
+    psu_lookup[key]
+    for key in participant_keys
+])
+
+# Construct participant-level replicate weights.
+
+W_BOOT = (
+    factors[:, psu_indices]
+    * wt[None, :]
+)
+
+check(
+    "Replicate weights valid",
+    np.isfinite(W_BOOT).all()
+    and (W_BOOT >= 0).all()
+    and (W_BOOT.sum(axis=1) > 0).all()
+)
+
+BOOT_TOTAL = W_BOOT.sum(axis=1)
+
+BOOT_POSITIVE = W_BOOT @ yt.astype(float)
+
+BOOT_NEGATIVE = W_BOOT @ (
+    1 - yt.astype(float)
+)
+
+print(
+    "Bootstrap weight matrix:",
+    W_BOOT.shape
+)
+
+# ============================================================
+# 11. VECTORIZED BOOTSTRAP METRICS
+# ============================================================
+
+def bootstrap_metrics(referral):
+
+    r = np.asarray(
+        referral, dtype=float
+    )
+
+    tp = W_BOOT @ (yt * r)
+
+    fp = W_BOOT @ (
+        (1 - yt) * r
+    )
+
+    with np.errstate(
+        divide="ignore",
+        invalid="ignore"
+    ):
+
+        sensitivity = tp / BOOT_POSITIVE
+
+        specificity = (
+            1 - fp / BOOT_NEGATIVE
+        )
+
+        referral_rate = (
+            tp + fp
+        ) / BOOT_TOTAL
+
+        nb = (
+            tp - fp
+            * PRIMARY_DECISION_THRESHOLD
+            / (1 - PRIMARY_DECISION_THRESHOLD)
+        ) / BOOT_TOTAL
+
+    return {
+        "Sensitivity": sensitivity,
+        "Specificity": specificity,
+        "Referral_Rate": referral_rate,
+        "Net_Benefit": nb,
+        "False_Positive_per_1000": (
+            1000 * fp / BOOT_TOTAL
+        ),
+        "True_Positive_per_1000": (
+            1000 * tp / BOOT_TOTAL
+        ),
+        "Referrals_per_1000": (
+            1000 * referral_rate
+        )
+    }
+
+
+# ============================================================
+# 12. POLICY REGISTRATION
+# ============================================================
+
+def register_policy(
+    cfg,
+    policy_name,
+    referral,
+    threshold=np.nan,
+    source="Frozen",
+    target=np.nan,
+    boundary_fraction=np.nan
+):
+
+    referral = np.asarray(
+        referral, dtype=float
+    )
+
+    if not (
+        np.isfinite(referral).all()
+        and (referral >= 0).all()
+        and (referral <= 1).all()
+    ):
+
+        raise ValueError(
+            "Invalid referral decisions."
+        )
+
+    key = (
+        cfg["Configuration_ID"],
+        policy_name
+    )
+
+    metrics = clinical_metrics(
+        yt, referral, wt
+    )
+
+    policy_store[key] = {
+        "Referral": referral,
+        "Metrics": metrics
+    }
+
+    policy_records.append({
+        "Configuration_ID": cfg[
+            "Configuration_ID"
+        ],
+        "Model_ID": cfg["Model_ID"],
+        "Probability_Scenario": cfg[
+            "Probability_Scenario"
+        ],
+        "Method": cfg["Method"],
+        "Alpha": cfg["Alpha"],
+        "Policy": policy_name,
+        "Threshold": threshold,
+        "Threshold_Source": source,
+        "Target": target,
+        "Boundary_Referral_Probability": (
+            boundary_fraction
+        ),
+        **metrics
+    })
+
+    return metrics
+
+
+# ============================================================
+# 13. MAIN MATCHED ANALYSIS
+# ============================================================
+
+print("\nSTEP 5 — Matched clinical operating points")
+
+selected_configs = []
+
+for model in PRIMARY_MODELS:
+
+    for scenario in SCENARIOS:
+
+        for method in METHODS:
+
+            for alpha in ALPHAS:
+
+                cid = config_id(
+                    model,
+                    scenario,
+                    method,
+                    alpha
+                )
+
+                if cid not in config_lookup:
+
+                    raise KeyError(
+                        f"Frozen configuration missing: {cid}"
+                    )
+
+                selected_configs.append(
+                    config_lookup[cid]
+                )
+
+print(
+    "Selected configurations:",
+    len(selected_configs)
+)
+
+for cfg in tqdm(
+    selected_configs,
+    desc="Matched policies"
+):
+
+    cid = cfg["Configuration_ID"]
+
+    model = cfg["Model_ID"]
+
+    scenario = cfg[
+        "Probability_Scenario"
+    ]
+
+    method = cfg["Method"]
+
+    alpha = float(cfg["Alpha"])
+
+    q0 = float(cfg["Q0"])
+    q1 = float(cfg["Q1"])
+
+    probability_column = (
+        f"{model}__{scenario}"
+    )
+
+    ph = historical[
+        probability_column
+    ].to_numpy(dtype=float)
+
+    pt = temporal[
+        probability_column
+    ].to_numpy(dtype=float)
+
+    for label, p in [
+        ("Historical", ph),
+        ("Temporal", pt)
+    ]:
+
+        if not (
+            np.isfinite(p).all()
+            and (p >= 0).all()
+            and (p <= 1).all()
+        ):
+
+            raise ValueError(
+                f"Invalid {label} probabilities: {cid}"
+            )
+
+    # --------------------------------------------------------
+    # A. Reconstruct original conformal decisions
+    # --------------------------------------------------------
+
+    set_h = reconstruct_sets(
+        ph, q0, q1
+    )
+
+    set_t = reconstruct_sets(
+        pt, q0, q1
+    )
+
+    original_set_col = (
+        f"{cid}__Set_Code"
+    )
+
+    if original_set_col not in temporal.columns:
+
+        raise KeyError(original_set_col)
+
+    saved_set_t = temporal[
+        original_set_col
+    ].to_numpy(dtype=int)
+
+    check(
+        f"Frozen set reproduction: {cid}",
+        np.array_equal(
+            set_t, saved_set_t
+        )
+    )
+
+    referral_h = conformal_referral(
+        set_h
+    )
+
+    referral_t = conformal_referral(
+        set_t
+    )
+
+    saved_referral_col = (
+        f"{cid}__Refer_Positive_And_Deferred"
+    )
+
+    if saved_referral_col in temporal.columns:
+
+        saved_referral = temporal[
+            saved_referral_col
+        ].to_numpy(dtype=float)
+
+        check(
+            f"Frozen referral reproduction: {cid}",
+            np.array_equal(
+                referral_t,
+                saved_referral
+            )
+        )
+
+    # --------------------------------------------------------
+    # B. Mathematical equivalence
+    # --------------------------------------------------------
+
+    equivalent_threshold = 1 - q1
+
+    membership_referral = (
+        positive_membership_referral(
+            pt, q1
+        )
+    )
+
+    # The full positive-or-deferred policy also refers
+    # empty prediction sets.
+    #
+    # For binary scores:
+    # referral = (p > q0) OR ((1-p) <= q1)
+
+    exact_algebraic_referral = (
+        (pt > q0)
+        | ((1 - pt) <= q1)
+    ).astype(float)
+
+    check(
+        f"Algebraic referral identity: {cid}",
+        np.array_equal(
+            referral_t,
+            exact_algebraic_referral
+        )
+    )
+
+    empty_n = int(
+        (set_t == 0).sum()
+    )
+
+    membership_mismatch = int(
+        np.sum(
+            referral_t != membership_referral
+        )
+    )
+
+    naive_threshold_referral = (
+        pt >= equivalent_threshold
+    ).astype(float)
+
+    numerical_boundary_mismatch = int(
+        np.sum(
+            membership_referral
+            != naive_threshold_referral
+        )
+    )
+
+    # Full conformal referral is itself a monotone
+    # threshold rule, including empty sets:
+    #
+    # If q0 < 1-q1:
+    #     refer when p > q0
+    #
+    # Otherwise:
+    #     refer when 1-p <= q1
+
+    if q0 < equivalent_threshold:
+
+        effective_threshold = q0
+
+        threshold_operator = ">"
+
+        effective_referral = (
+            pt > q0
+        ).astype(float)
+
+    else:
+
+        effective_threshold = equivalent_threshold
+
+        threshold_operator = ">="
+
+        effective_referral = (
+            positive_membership_referral(
+                pt, q1
+            )
+        )
+
+    effective_mismatch = int(
+        np.sum(
+            referral_t != effective_referral
+        )
+    )
+
+    equivalence_records.append({
+        "Configuration_ID": cid,
+        "Model_ID": model,
+        "Probability_Scenario": scenario,
+        "Method": method,
+        "Alpha": alpha,
+        "Q0": q0,
+        "Q1": q1,
+        "Positive_Membership_Threshold": (
+            equivalent_threshold
+        ),
+        "Effective_Referral_Threshold": (
+            effective_threshold
+        ),
+        "Threshold_Operator": threshold_operator,
+        "Empty_Set_N": empty_n,
+        "Empty_Set_Weighted_Rate": weighted_mean(
+            set_t == 0, wt
+        ),
+        "Positive_Membership_Mismatch_N": (
+            membership_mismatch
+        ),
+        "Numerical_Boundary_Mismatch_N": (
+            numerical_boundary_mismatch
+        ),
+        "Effective_Threshold_Mismatch_N": (
+            effective_mismatch
+        ),
+        "Effective_Threshold_Equivalent": (
+            effective_mismatch == 0
+        )
+    })
+
+    # --------------------------------------------------------
+    # C. Register reference policies
+    # --------------------------------------------------------
+
+    conformal_metrics = register_policy(
+        cfg,
+        "Conformal_Positive_And_Deferred",
+        referral_t,
+        source="Frozen_Conformal_Thresholds"
+    )
+
+    register_policy(
+        cfg,
+        "Probability_PT_10",
+        (pt >= PRIMARY_DECISION_THRESHOLD)
+        .astype(float),
+        threshold=PRIMARY_DECISION_THRESHOLD,
+        source="Prespecified_Clinical_Threshold"
+    )
+
+    register_policy(
+        cfg,
+        "Probability_Equivalent_Threshold",
+        effective_referral,
+        threshold=effective_threshold,
+        source="Frozen_Conformal_Quantiles"
+    )
+
+    register_policy(
+        cfg,
+        "Refer_All",
+        np.ones(len(yt)),
+        source="Reference_Policy"
+    )
+
+    register_policy(
+        cfg,
+        "Refer_None",
+        np.zeros(len(yt)),
+        source="Reference_Policy"
+    )
+
+    # --------------------------------------------------------
+    # D. Matched temporal operating points
+    # --------------------------------------------------------
+
+    for match_type in [
+        "Sensitivity",
+        "Referral_Rate"
+    ]:
+
+        target = conformal_metrics[
+            match_type
+        ]
+
+        for mode in [
+            "Deterministic",
+            "Fractional"
+        ]:
+
+            matched_referral, info = (
+                match_operating_point(
+                    yt,
+                    pt,
+                    wt,
+                    target,
+                    match_type,
+                    mode
+                )
+            )
+
+            name = (
+                f"Temporal_Matched_"
+                f"{match_type}_{mode}"
+            )
+
+            result = register_policy(
+                cfg,
+                name,
+                matched_referral,
+                threshold=info["Threshold"],
+                source="Temporal_Posthoc_Matching",
+                target=target,
+                boundary_fraction=info[
+                    "Boundary_Referral_Probability"
+                ]
+            )
+
+            threshold_records.append({
+                "Configuration_ID": cid,
+                "Policy": name,
+                **info,
+                "Historical_Threshold_Selection": False,
+                "Achieved_Temporal_Value": (
+                    result[match_type]
+                ),
+                "Matching_Error": (
+                    result[match_type] - target
+                )
+            })
+
+            if mode == "Fractional":
+
+                check(
+                    f"Exact {match_type} matching: {cid}",
+                    np.isclose(
+                        result[match_type],
+                        target,
+                        atol=1e-8,
+                        rtol=0
+                    )
+                )
+
+    # --------------------------------------------------------
+    # E. Historical threshold matching
+    # --------------------------------------------------------
+
+    historical_metrics = clinical_metrics(
+        yh,
+        referral_h,
+        wh
+    )
+
+    for match_type in [
+        "Sensitivity",
+        "Referral_Rate"
+    ]:
+
+        target_h = historical_metrics[
+            match_type
+        ]
+
+        matched_h, info = (
+            match_operating_point(
+                yh,
+                ph,
+                wh,
+                target_h,
+                match_type,
+                "Deterministic"
+            )
+        )
+
+        historical_threshold = info[
+            "Threshold"
+        ]
+
+        # Apply historical threshold without
+        # optimization on temporal outcomes.
+
+        matched_t = (
+            pt >= historical_threshold
+        ).astype(float)
+
+        name = (
+            f"Historical_Matched_{match_type}"
+        )
+
+        result = register_policy(
+            cfg,
+            name,
+            matched_t,
+            threshold=historical_threshold,
+            source="Historical_Posthoc_Matching",
+            target=target_h
+        )
+
+        achieved_h = clinical_metrics(
+            yh,
+            matched_h,
+            wh
+        )[match_type]
+
+        threshold_records.append({
+            "Configuration_ID": cid,
+            "Policy": name,
+            **info,
+            "Historical_Threshold_Selection": True,
+            "Achieved_Historical_Value": achieved_h,
+            "Achieved_Temporal_Value": (
+                result[match_type]
+            ),
+            "Temporal_Conformal_Value": (
+                conformal_metrics[match_type]
+            ),
+            "Matching_Error": (
+                result[match_type]
+                - conformal_metrics[match_type]
+            )
+        })
+
+    # --------------------------------------------------------
+    # F. Save primary participant-level decisions
+    # --------------------------------------------------------
+
+    if (
+        np.isclose(alpha, PRIMARY_ALPHA)
+        and scenario == PRIMARY_SCENARIO
+    ):
+
+        participant_records.append(
+            pd.DataFrame({
+                "Participant_ID": temporal[
+                    "Participant_ID"
+                ],
+                "Configuration_ID": cid,
+                "Albuminuria": yt,
+                "Survey_Weight": wt,
+                "Probability": pt,
+                "Conformal_Set_Code": set_t,
+                "Conformal_Referral": referral_t,
+                "Equivalent_Probability_Referral": (
+                    effective_referral
+                ),
+                "Matched_Sensitivity_Referral": (
+                    policy_store[
+                        (
+                            cid,
+                            "Temporal_Matched_"
+                            "Sensitivity_Deterministic"
+                        )
+                    ]["Referral"]
+                ),
+                "Matched_Burden_Referral": (
+                    policy_store[
+                        (
+                            cid,
+                            "Temporal_Matched_"
+                            "Referral_Rate_Deterministic"
+                        )
+                    ]["Referral"]
+                )
+            })
+        )
+
+# ============================================================
+# 14. COMPARE POLICIES
+# ============================================================
+
+print("\nSTEP 6 — Paired clinical policy comparisons")
+
+COMPARISON_POLICIES = [
+    "Probability_PT_10",
+    "Probability_Equivalent_Threshold",
+    "Temporal_Matched_Sensitivity_Deterministic",
+    "Temporal_Matched_Sensitivity_Fractional",
+    "Temporal_Matched_Referral_Rate_Deterministic",
+    "Temporal_Matched_Referral_Rate_Fractional",
+    "Historical_Matched_Sensitivity",
+    "Historical_Matched_Referral_Rate"
+]
+
+COMPARISON_METRICS = [
+    "Sensitivity",
+    "Specificity",
+    "Referral_Rate",
+    "Net_Benefit",
+    "False_Positive_per_1000",
+    "True_Positive_per_1000",
+    "Missed_Positive_per_1000",
+    "Referrals_per_1000"
+]
+
+for cfg in selected_configs:
+
+    cid = cfg["Configuration_ID"]
+
+    reference = policy_store[
+        (
+            cid,
+            "Conformal_Positive_And_Deferred"
+        )
+    ]
+
+    for policy in COMPARISON_POLICIES:
+
+        alternative = policy_store[
+            (cid, policy)
+        ]
+
+        comparison_store[
+            (cid, policy)
+        ] = {
+            "Alternative": alternative[
+                "Referral"
+            ],
+            "Reference": reference[
+                "Referral"
+            ]
+        }
+
+        for metric in COMPARISON_METRICS:
+
+            a = alternative["Metrics"][metric]
+
+            b = reference["Metrics"][metric]
+
+            comparison_records.append({
+                "Configuration_ID": cid,
+                "Model_ID": cfg["Model_ID"],
+                "Probability_Scenario": cfg[
+                    "Probability_Scenario"
+                ],
+                "Method": cfg["Method"],
+                "Alpha": cfg["Alpha"],
+                "Alternative_Policy": policy,
+                "Reference_Policy": (
+                    "Conformal_Positive_And_Deferred"
+                ),
+                "Metric": metric,
+                "Alternative_Value": a,
+                "Reference_Value": b,
+                "Difference_Alternative_Minus_Conformal": (
+                    a - b
+                )
+            })
+
+# ============================================================
+# 15. FIXED-POLICY PAIRED BOOTSTRAP INFERENCE
+# ============================================================
+
+print("\nSTEP 7 — Paired survey-adjusted confidence intervals")
+
+# These intervals condition on the evaluated policies.
+#
+# For temporal matched thresholds, this does NOT
+# account for the threshold-selection procedure.
+#
+# Adaptive matching is handled separately below.
+
+BOOTSTRAP_POLICIES = [
+    "Probability_PT_10",
+    "Probability_Equivalent_Threshold",
+    "Temporal_Matched_Sensitivity_Deterministic",
+    "Temporal_Matched_Referral_Rate_Deterministic",
+    "Historical_Matched_Sensitivity",
+    "Historical_Matched_Referral_Rate"
+]
+
+for cfg in tqdm(
+    selected_configs,
+    desc="Fixed-policy bootstrap"
+):
+
+    # Focus inference on alpha = 0.10.
+    # Other alpha levels remain descriptive.
+
+    if not np.isclose(
+        cfg["Alpha"],
+        PRIMARY_ALPHA
+    ):
+
+        continue
+
+    cid = cfg["Configuration_ID"]
+
+    reference = policy_store[
+        (
+            cid,
+            "Conformal_Positive_And_Deferred"
+        )
+    ]
+
+    ref_boot = bootstrap_metrics(
+        reference["Referral"]
+    )
+
+    for policy in BOOTSTRAP_POLICIES:
+
+        alternative = policy_store[
+            (cid, policy)
+        ]
+
+        alt_boot = bootstrap_metrics(
+            alternative["Referral"]
+        )
+
+        for metric in alt_boot:
+
+            delta = (
+                alt_boot[metric]
+                - ref_boot[metric]
+            )
+
+            lower, upper, valid_fraction = (
+                percentile_ci(delta)
+            )
+
+            observed = (
+                alternative["Metrics"][metric]
+                - reference["Metrics"][metric]
+            )
+
+            bootstrap_records.append({
+                "Configuration_ID": cid,
+                "Model_ID": cfg["Model_ID"],
+                "Probability_Scenario": cfg[
+                    "Probability_Scenario"
+                ],
+                "Method": cfg["Method"],
+                "Alpha": cfg["Alpha"],
+                "Alternative_Policy": policy,
+                "Metric": metric,
+                "Difference": observed,
+                "CI_Lower": lower,
+                "CI_Upper": upper,
+                "Valid_Fraction": valid_fraction,
+                "Bootstrap_Replicates": N_BOOTSTRAP,
+                "Inference_Type": (
+                    "Conditional_Fixed_Policy"
+                ),
+                "Threshold_Rematched_Within_Replicate": False,
+                "Multiplicity_Adjustment": "None",
+                "Analysis_Status": "Posthoc_Exploratory"
+            })
+
+# ============================================================
+# 16. ADAPTIVE MATCHING WITHIN BOOTSTRAP REPLICATES
+# ============================================================
+
+print("\nSTEP 8 — Adaptive matched-sensitivity bootstrap")
+
+# Unlike fixed-policy inference, this section repeats
+# the matching procedure inside each bootstrap replicate.
+#
+# The conformal thresholds remain frozen.
+#
+# Primary focus:
+# M2 and M4, alpha=0.10, both calibration scenarios,
+# Marginal and Mondrian.
+
+adaptive_records = []
+
+adaptive_configs = [
+    cfg for cfg in selected_configs
+    if np.isclose(
+        cfg["Alpha"], PRIMARY_ALPHA
+    )
+]
+
+for cfg in tqdm(
+    adaptive_configs,
+    desc="Adaptive bootstrap configurations"
+):
+
+    cid = cfg["Configuration_ID"]
+
+    model = cfg["Model_ID"]
+
+    scenario = cfg[
+        "Probability_Scenario"
+    ]
+
+    p = temporal[
+        f"{model}__{scenario}"
+    ].to_numpy(dtype=float)
+
+    r_conf = policy_store[
+        (
+            cid,
+            "Conformal_Positive_And_Deferred"
+        )
+    ]["Referral"]
+
+    for match_type in [
+        "Sensitivity",
+        "Referral_Rate"
+    ]:
+
+        deltas = {
+            metric: np.full(
+                N_BOOTSTRAP, np.nan
+            )
+            for metric in [
+                "Sensitivity",
+                "Specificity",
+                "Referral_Rate",
+                "Net_Benefit",
+                "False_Positive_per_1000"
+            ]
+        }
+
+        for b in range(N_BOOTSTRAP):
+
+            wb = W_BOOT[b]
+
+            if (
+                np.sum(wb * yt) <= 0
+                or np.sum(wb * (1 - yt)) <= 0
+            ):
+
+                continue
+
+            ref_metrics = clinical_metrics(
+                yt,
+                r_conf,
+                wb
+            )
+
+            target_b = ref_metrics[
+                match_type
+            ]
+
+            matched_b, _ = (
+                match_operating_point(
+                    yt,
+                    p,
+                    wb,
+                    target_b,
+                    match_type,
+                    "Fractional"
+                )
+            )
+
+            alt_metrics = clinical_metrics(
+                yt,
+                matched_b,
+                wb
+            )
+
+            for metric in deltas:
+
+                deltas[metric][b] = (
+                    alt_metrics[metric]
+                    - ref_metrics[metric]
+                )
+
+        original_policy = (
+            f"Temporal_Matched_"
+            f"{match_type}_Fractional"
+        )
+
+        original_metrics = policy_store[
+            (cid, original_policy)
+        ]["Metrics"]
+
+        reference_metrics = policy_store[
+            (
+                cid,
+                "Conformal_Positive_And_Deferred"
+            )
+        ]["Metrics"]
+
+        for metric, values in deltas.items():
+
+            lower, upper, valid_fraction = (
+                percentile_ci(values)
+            )
+
+            observed = (
+                original_metrics[metric]
+                - reference_metrics[metric]
+            )
+
+            adaptive_records.append({
+                "Configuration_ID": cid,
+                "Model_ID": model,
+                "Probability_Scenario": scenario,
+                "Method": cfg["Method"],
+                "Alpha": cfg["Alpha"],
+                "Alternative_Policy": original_policy,
+                "Match_Type": match_type,
+                "Metric": metric,
+                "Difference": observed,
+                "CI_Lower": lower,
+                "CI_Upper": upper,
+                "Valid_Fraction": valid_fraction,
+                "Bootstrap_Replicates": N_BOOTSTRAP,
+                "Inference_Type": (
+                    "Adaptive_Matching_Bootstrap"
+                ),
+                "Threshold_Rematched_Within_Replicate": True,
+                "Multiplicity_Adjustment": "None",
+                "Analysis_Status": "Posthoc_Exploratory"
+            })
+
+# ============================================================
+# 17. DECISION CURVE ANALYSIS
+# ============================================================
+
+print("\nSTEP 9 — Decision curve analysis")
+
+# Important distinction:
+#
+# Standard DCA:
+# Probability referral threshold changes with pt.
+#
+# Fixed-policy utility curves:
+# A fixed referral policy is evaluated under
+# different clinical harm-benefit trade-offs.
+#
+# Matched sensitivity policies are post-hoc.
+
+for cfg in selected_configs:
+
+    if not np.isclose(
+        cfg["Alpha"], PRIMARY_ALPHA
+    ):
+
+        continue
+
+    cid = cfg["Configuration_ID"]
+
+    model = cfg["Model_ID"]
+
+    scenario = cfg[
+        "Probability_Scenario"
+    ]
+
+    p = temporal[
+        f"{model}__{scenario}"
+    ].to_numpy(dtype=float)
+
+    fixed_names = [
+        "Conformal_Positive_And_Deferred",
+        "Probability_Equivalent_Threshold",
+        "Temporal_Matched_Sensitivity_Fractional",
+        "Historical_Matched_Sensitivity",
+        "Refer_All",
+        "Refer_None"
+    ]
+
+    for threshold in DECISION_THRESHOLDS:
+
+        standard_referral = (
+            p >= threshold
+        ).astype(float)
+
+        policies = {
+            "Probability_Threshold_DCA": (
+                standard_referral
+            )
+        }
+
+        for name in fixed_names:
+
+            policies[name] = policy_store[
+                (cid, name)
+            ]["Referral"]
+
+        for name, referral in policies.items():
+
+            dca_records.append({
+                "Configuration_ID": cid,
+                "Model_ID": model,
+                "Probability_Scenario": scenario,
+                "Method": cfg["Method"],
+                "Alpha": cfg["Alpha"],
+                "Clinical_Threshold": threshold,
+                "Policy": name,
+                "Net_Benefit": net_benefit(
+                    yt,
+                    referral,
+                    wt,
+                    threshold
+                ),
+                "Policy_Type": (
+                    "Threshold_Varying"
+                    if name == "Probability_Threshold_DCA"
+                    else "Fixed_Policy"
+                )
+            })
+
+# ============================================================
+# 18. WEIGHTED CALIBRATION SENSITIVITY
+# ============================================================
+
+print("\nSTEP 10 — Calibration sensitivity analysis")
+
+policy_df = pd.DataFrame(
+    policy_records
+)
+
+for model in PRIMARY_MODELS:
+
+    for method in METHODS:
+
+        for alpha in ALPHAS:
+
+            for policy in [
+                "Conformal_Positive_And_Deferred",
+                "Probability_PT_10",
+                "Temporal_Matched_Sensitivity_Fractional",
+                "Historical_Matched_Sensitivity"
+            ]:
+
+                selected = policy_df.loc[
+                    (policy_df["Model_ID"] == model)
+                    & (policy_df["Method"] == method)
+                    & np.isclose(
+                        policy_df["Alpha"],
+                        alpha
+                    )
+                    & (policy_df["Policy"] == policy)
+                ]
+
+                u = selected.loc[
+                    selected["Probability_Scenario"]
+                    == "Unweighted_Calibration"
+                ]
+
+                w = selected.loc[
+                    selected["Probability_Scenario"]
+                    == "Weighted_Calibration"
+                ]
+
+                if len(u) != 1 or len(w) != 1:
+
+                    continue
+
+                u = u.iloc[0]
+                w = w.iloc[0]
+
+                for metric in [
+                    "Sensitivity",
+                    "Specificity",
+                    "Referral_Rate",
+                    "Net_Benefit",
+                    "False_Positive_per_1000"
+                ]:
+
+                    calibration_records.append({
+                        "Model_ID": model,
+                        "Method": method,
+                        "Alpha": alpha,
+                        "Policy": policy,
+                        "Metric": metric,
+                        "Unweighted_Calibration": u[metric],
+                        "Weighted_Calibration": w[metric],
+                        "Difference_Weighted_Minus_Unweighted": (
+                            w[metric] - u[metric]
+                        )
+                    })
+
+# ============================================================
+# 19. BUILD TRADE-OFF CURVES
+# ============================================================
+
+print("\nSTEP 11 — Sensitivity-referral trade-off curves")
+
+for model in PRIMARY_MODELS:
+
+    for scenario in SCENARIOS:
+
+        p = temporal[
+            f"{model}__{scenario}"
+        ].to_numpy(dtype=float)
+
+        curve = operating_curve(
+            yt, p, wt
+        )
+
+        curve["Model_ID"] = model
+
+        curve[
+            "Probability_Scenario"
+        ] = scenario
+
+        curve_records.append(curve)
+
+curve_df = pd.concat(
+    curve_records,
+    ignore_index=True
+)
+
+equivalence_df = pd.DataFrame(
+    equivalence_records
+)
+
+comparison_df = pd.DataFrame(
+    comparison_records
+)
+
+bootstrap_df = pd.DataFrame(
+    bootstrap_records
+)
+
+adaptive_df = pd.DataFrame(
+    adaptive_records
+)
+
+dca_df = pd.DataFrame(
+    dca_records
+)
+
+calibration_df = pd.DataFrame(
+    calibration_records
+)
+
+threshold_df = pd.DataFrame(
+    threshold_records
+)
+
+# ============================================================
+# 20. PRIMARY PUBLICATION TABLE
+# ============================================================
+
+primary_table = policy_df.loc[
+    (policy_df["Probability_Scenario"]
+     == PRIMARY_SCENARIO)
+    & np.isclose(
+        policy_df["Alpha"],
+        PRIMARY_ALPHA
+    )
+    & (policy_df["Method"] == "Mondrian")
+    & policy_df["Policy"].isin([
+        "Conformal_Positive_And_Deferred",
+        "Probability_PT_10",
+        "Probability_Equivalent_Threshold",
+        "Temporal_Matched_Sensitivity_Deterministic",
+        "Temporal_Matched_Sensitivity_Fractional",
+        "Temporal_Matched_Referral_Rate_Deterministic",
+        "Historical_Matched_Sensitivity",
+        "Historical_Matched_Referral_Rate"
+    ])
+].copy()
+
+primary_table = primary_table[
+    [
+        "Model_ID",
+        "Policy",
+        "Threshold",
+        "Threshold_Source",
+        "Sensitivity",
+        "Specificity",
+        "Referral_Rate",
+        "Net_Benefit",
+        "False_Positive_per_1000",
+        "Missed_Positive_per_1000"
+    ]
+]
+
+primary_adaptive = adaptive_df.loc[
+    (adaptive_df["Probability_Scenario"]
+     == PRIMARY_SCENARIO)
+    & (adaptive_df["Method"] == "Mondrian")
+].copy()
+
+# ============================================================
+# 21. PUBLICATION FIGURES
+# ============================================================
+
+print("\nSTEP 12 — Generating publication figures")
+
+COLORS = {
+    "Probability": "#336699",
+    "Marginal": "#E69F00",
+    "Mondrian": "#009E73",
+    "Matched": "#CC79A7"
+}
+
+figure_paths = []
+
+
+def save_figure(fig, filename):
+
+    path = FIGURE_DIR / filename
+
+    fig.savefig(
+        path,
+        dpi=600,
+        bbox_inches="tight",
+        facecolor="white"
+    )
+
+    figure_paths.append(path)
+
+    plt.show()
+
+    plt.close(fig)
+
+
+# ------------------------------------------------------------
+# FIGURE 28.1 — Sensitivity-referral trade-off
+# ------------------------------------------------------------
+
+fig, axes = plt.subplots(
+    1, 2,
+    figsize=(13, 5.5),
+    sharex=True,
+    sharey=True
+)
+
+for ax, model in zip(
+    axes, PRIMARY_MODELS
+):
+
+    curve = curve_df.loc[
+        (curve_df["Model_ID"] == model)
+        & (
+            curve_df["Probability_Scenario"]
+            == PRIMARY_SCENARIO
+        )
+    ]
+
+    ax.plot(
+        curve["Referral_Rate"] * 100,
+        curve["Sensitivity"] * 100,
+        color=COLORS["Probability"],
+        linewidth=2,
+        label="Probability threshold curve"
+    )
+
+    for method, marker in [
+        ("Marginal", "s"),
+        ("Mondrian", "D")
+    ]:
+
+        row = policy_df.loc[
+            (policy_df["Model_ID"] == model)
+            & (
+                policy_df["Probability_Scenario"]
+                == PRIMARY_SCENARIO
+            )
+            & (policy_df["Method"] == method)
+            & np.isclose(
+                policy_df["Alpha"],
+                PRIMARY_ALPHA
+            )
+            & (
+                policy_df["Policy"]
+                == "Conformal_Positive_And_Deferred"
+            )
+        ].iloc[0]
+
+        x = row["Referral_Rate"] * 100
+
+        y = row["Sensitivity"] * 100
+
+        ax.scatter(
+            x, y,
+            marker=marker,
+            s=85,
+            color=COLORS[method],
+            edgecolor="black",
+            zorder=5,
+            label=f"{method}, alpha=0.10"
+        )
+
+        ax.annotate(
+            f"{method}\n({x:.1f}%, {y:.1f}%)",
+            (x, y),
+            xytext=(8, -25),
+            textcoords="offset points",
+            fontsize=9
+        )
+
+    ax.set_title(model, fontweight="bold")
+
+    ax.set_xlabel("Referral rate (%)")
+
+    ax.set_xlim(0, 100)
+
+    ax.set_ylim(0, 103)
+
+    ax.grid(alpha=0.18)
+
+axes[0].set_ylabel("Sensitivity (%)")
+
+axes[0].legend(
+    loc="lower right",
+    fontsize=8
+)
+
+fig.tight_layout()
+
+save_figure(
+    fig,
+    "Figure_28_01_Sensitivity_Referral_Tradeoff.png"
+)
+
+# ------------------------------------------------------------
+# FIGURE 28.2 — Matched sensitivity referral burden
+# ------------------------------------------------------------
+
+fig, axes = plt.subplots(
+    1, 2,
+    figsize=(12, 5.5),
+    sharey=True
+)
+
+for ax, model in zip(
+    axes, PRIMARY_MODELS
+):
+
+    cid = config_id(
+        model,
+        PRIMARY_SCENARIO,
+        "Mondrian",
+        PRIMARY_ALPHA
+    )
+
+    names = [
+        "Conformal_Positive_And_Deferred",
+        "Temporal_Matched_Sensitivity_Fractional",
+        "Historical_Matched_Sensitivity"
+    ]
+
+    labels = [
+        "Mondrian",
+        "Matched\nsensitivity",
+        "Historical\nthreshold"
+    ]
+
+    rows = [
+        policy_store[(cid, name)]["Metrics"]
+        for name in names
+    ]
+
+    referral_rates = [
+        r["Referral_Rate"] * 100
+        for r in rows
+    ]
+
+    bars = ax.bar(
+        labels,
+        referral_rates,
+        color=[
+            COLORS["Mondrian"],
+            COLORS["Probability"],
+            "#999999"
+        ],
+        width=0.65
+    )
+
+    for bar, row in zip(bars, rows):
+
+        ax.text(
+            bar.get_x() + bar.get_width() / 2,
+            bar.get_height() + 1,
+            f"{bar.get_height():.2f}%\n"
+            f"Sens. {row['Sensitivity']*100:.2f}%",
+            ha="center",
+            fontsize=9
+        )
+
+    ax.set_title(
+        model,
+        fontweight="bold"
+    )
+
+    ax.set_ylim(
+        0,
+        max(80, max(referral_rates) + 15)
+    )
+
+    ax.grid(
+        axis="y",
+        alpha=0.18
+    )
+
+axes[0].set_ylabel("Referral rate (%)")
+
+fig.tight_layout()
+
+save_figure(
+    fig,
+    "Figure_28_02_Matched_Sensitivity_Burden.png"
+)
+
+# ------------------------------------------------------------
+# FIGURE 28.3 — Decision curves
+# ------------------------------------------------------------
+
+fig, axes = plt.subplots(
+    1, 2,
+    figsize=(13, 5.5),
+    sharey=True
+)
+
+for ax, model in zip(
+    axes, PRIMARY_MODELS
+):
+
+    cid = config_id(
+        model,
+        PRIMARY_SCENARIO,
+        "Mondrian",
+        PRIMARY_ALPHA
+    )
+
+    subset = dca_df.loc[
+        dca_df["Configuration_ID"] == cid
+    ]
+
+    plot_policies = [
+        (
+            "Probability_Threshold_DCA",
+            "Probability-based DCA",
+            COLORS["Probability"],
+            "-"
+        ),
+        (
+            "Conformal_Positive_And_Deferred",
+            "Mondrian fixed policy",
+            COLORS["Mondrian"],
+            "-"
+        ),
+        (
+            "Temporal_Matched_Sensitivity_Fractional",
+            "Matched sensitivity fixed policy",
+            COLORS["Matched"],
+            "--"
+        ),
+        (
+            "Refer_All",
+            "Refer all",
+            "#777777",
+            ":"
+        ),
+        (
+            "Refer_None",
+            "Refer none",
+            "#222222",
+            ":"
+        )
+    ]
+
+    for name, label, color, style in plot_policies:
+
+        rows = subset.loc[
+            subset["Policy"] == name
+        ]
+
+        ax.plot(
+            rows["Clinical_Threshold"],
+            rows["Net_Benefit"],
+            label=label,
+            color=color,
+            linestyle=style,
+            linewidth=1.8
+        )
+
+    ax.axvline(
+        PRIMARY_DECISION_THRESHOLD,
+        color="#999999",
+        linestyle="--",
+        linewidth=1
+    )
+
+    ax.set_title(
+        model,
+        fontweight="bold"
+    )
+
+    ax.set_xlabel(
+        "Clinical decision threshold"
+    )
+
+    ax.grid(alpha=0.18)
+
+axes[0].set_ylabel("Net benefit")
+
+axes[0].legend(
+    fontsize=8,
+    loc="best"
+)
+
+fig.tight_layout()
+
+save_figure(
+    fig,
+    "Figure_28_03_Matched_Policy_DCA.png"
+)
+
+# ------------------------------------------------------------
+# FIGURE 28.4 — False-positive referrals
+# ------------------------------------------------------------
+
+fig, axes = plt.subplots(
+    1, 2,
+    figsize=(12, 5),
+    sharey=True
+)
+
+for ax, model in zip(
+    axes, PRIMARY_MODELS
+):
+
+    cid = config_id(
+        model,
+        PRIMARY_SCENARIO,
+        "Mondrian",
+        PRIMARY_ALPHA
+    )
+
+    names = [
+        "Probability_PT_10",
+        "Conformal_Positive_And_Deferred",
+        "Temporal_Matched_Sensitivity_Fractional"
+    ]
+
+    labels = [
+        "Probability\nPT=0.10",
+        "Mondrian",
+        "Matched\nsensitivity"
+    ]
+
+    values = [
+        policy_store[(cid, name)]["Metrics"][
+            "False_Positive_per_1000"
+        ]
+        for name in names
+    ]
+
+    bars = ax.bar(
+        labels,
+        values,
+        color=[
+            COLORS["Probability"],
+            COLORS["Mondrian"],
+            COLORS["Matched"]
+        ],
+        width=0.65
+    )
+
+    for bar in bars:
+
+        ax.text(
+            bar.get_x() + bar.get_width()/2,
+            bar.get_height() + 5,
+            f"{bar.get_height():.1f}",
+            ha="center",
+            fontsize=10
+        )
+
+    ax.set_title(
+        model,
+        fontweight="bold"
+    )
+
+    ax.set_ylim(
+        0,
+        max(values) * 1.18 + 10
+    )
+
+    ax.grid(
+        axis="y",
+        alpha=0.18
+    )
+
+axes[0].set_ylabel(
+    "False-positive referrals per 1,000"
+)
+
+fig.tight_layout()
+
+save_figure(
+    fig,
+    "Figure_28_04_False_Positive_Referrals.png"
+)
+
+# ------------------------------------------------------------
+# FIGURE 28.5 — Weighted calibration sensitivity
+# ------------------------------------------------------------
+
+fig, axes = plt.subplots(
+    1, 2,
+    figsize=(12, 5.5),
+    sharey=True
+)
+
+for ax, model in zip(
+    axes, PRIMARY_MODELS
+):
+
+    for scenario, marker in [
+        ("Unweighted_Calibration", "o"),
+        ("Weighted_Calibration", "s")
+    ]:
+
+        for method in METHODS:
+
+            cid = config_id(
+                model,
+                scenario,
+                method,
+                PRIMARY_ALPHA
+            )
+
+            metrics = policy_store[
+                (
+                    cid,
+                    "Conformal_Positive_And_Deferred"
+                )
+            ]["Metrics"]
+
+            ax.scatter(
+                metrics["Referral_Rate"] * 100,
+                metrics["Sensitivity"] * 100,
+                marker=marker,
+                s=90,
+                color=COLORS[method],
+                edgecolor="black",
+                label=(
+                    f"{method}, "
+                    f"{scenario.split('_')[0]}"
+                )
+            )
+
+    ax.set_title(
+        model,
+        fontweight="bold"
+    )
+
+    ax.set_xlabel("Referral rate (%)")
+
+    ax.set_xlim(0, 100)
+
+    ax.set_ylim(0, 103)
+
+    ax.grid(alpha=0.18)
+
+axes[0].set_ylabel("Sensitivity (%)")
+
+axes[0].legend(
+    fontsize=8,
+    loc="best"
+)
+
+fig.tight_layout()
+
+save_figure(
+    fig,
+    "Figure_28_05_Calibration_Sensitivity.png"
+)
+
+# ============================================================
+# 22. FINAL VALIDATION
+# ============================================================
+
+print("\nSTEP 13 — Final validation")
+
+check(
+    "Expected conformal configurations analyzed",
+    len(equivalence_df) == 24,
+    len(equivalence_df)
+)
+
+check(
+    "No duplicated policy records",
+    not policy_df.duplicated(
+        ["Configuration_ID", "Policy"]
+    ).any()
+)
+
+check(
+    "All referral rates within bounds",
+    policy_df["Referral_Rate"].between(
+        0, 1
+    ).all()
+)
+
+check(
+    "All sensitivity values within bounds",
+    policy_df["Sensitivity"].between(
+        0, 1
+    ).all()
+)
+
+check(
+    "All specificity values within bounds",
+    policy_df["Specificity"].between(
+        0, 1
+    ).all()
+)
+
+check(
+    "Expected primary adaptive comparisons available",
+    len(primary_adaptive) == 20,
+    len(primary_adaptive)
+)
+
+# Record mathematical equivalence rather than forcing
+# the research result to support a specific hypothesis.
+
+n_equivalent = int(
+    equivalence_df[
+        "Effective_Threshold_Equivalent"
+    ].sum()
+)
+
+checks_df = pd.DataFrame(checks)
+
+summary = {
+    "Version": VERSION,
+    "Timestamp_UTC": datetime.now(
+        timezone.utc
+    ).isoformat(),
+    "Analysis_Type": "Posthoc_Exploratory",
+    "Historical_N": len(yh),
+    "Temporal_N": len(yt),
+    "Temporal_Weighted_Prevalence": (
+        weighted_mean(yt, wt)
+    ),
+    "Primary_Models": ", ".join(PRIMARY_MODELS),
+    "Primary_Alpha": PRIMARY_ALPHA,
+    "Primary_Clinical_Threshold": (
+        PRIMARY_DECISION_THRESHOLD
+    ),
+    "Configurations_Analyzed": len(
+        equivalence_df
+    ),
+    "Equivalent_Threshold_Configurations": (
+        n_equivalent
+    ),
+    "Policy_Records": len(policy_df),
+    "Comparison_Records": len(comparison_df),
+    "Fixed_Bootstrap_Records": len(
+        bootstrap_df
+    ),
+    "Adaptive_Bootstrap_Records": len(
+        adaptive_df
+    ),
+    "DCA_Records": len(dca_df),
+    "Bootstrap_Replicates": N_BOOTSTRAP,
+    "Figures_Created": len(figure_paths),
+    "Passed_Checks": int(
+        (checks_df["Status"] == "PASS").sum()
+    ),
+    "Failed_Checks": int(
+        (checks_df["Status"] == "FAIL").sum()
+    ),
+    "Unverified_Checks": int(
+        (checks_df["Status"] == "UNVERIFIED").sum()
+    ),
+    "Model_Retraining_Performed": False,
+    "Probability_Recalibration_Performed": False,
+    "Conformal_Refitting_Performed": False,
+    "Original_Protocol_Modified": False,
+    "Original_Results_Modified": False,
+    "Temporal_Threshold_Matching_Posthoc": True,
+    "Historical_Matching_Uses_Conformal_Calibration_Data": True,
+    "Multiplicity_Adjustment_For_Posthoc_Analyses": False
+}
+
+# ============================================================
+# 23. EXPORT ANALYTICAL ARTIFACTS
+# ============================================================
+
+print("\nSTEP 14 — Saving analytical artifacts")
+
+artifact_tables = {
+    "Mathematical_Equivalence": equivalence_df,
+    "Matched_Thresholds": threshold_df,
+    "All_Policy_Performance": policy_df,
+    "Paired_Policy_Comparisons": comparison_df,
+    "Fixed_Policy_Bootstrap": bootstrap_df,
+    "Adaptive_Matching_Bootstrap": adaptive_df,
+    "Decision_Curves": dca_df,
+    "Calibration_Sensitivity": calibration_df,
+    "Sensitivity_Referral_Curves": curve_df,
+    "Primary_Publication_Table": primary_table,
+    "Primary_Adaptive_Inference": primary_adaptive,
+    "Validation_Checks": checks_df
+}
+
+if participant_records:
+
+    artifact_tables[
+        "Primary_Participant_Decisions"
+    ] = pd.concat(
+        participant_records,
+        ignore_index=True
+    )
+
+output_artifacts = []
+
+for name, table in artifact_tables.items():
+
+    path = ARTIFACT_DIR / (
+        f"Cell28_{name}.parquet"
+    )
+
+    table.to_parquet(
+        path,
+        index=False
+    )
+
+    output_artifacts.append({
+        "Artifact": name,
+        "Path": str(path.relative_to(BASE)),
+        "SHA256": sha256_file(path),
+        "Rows": len(table)
+    })
+
+# ============================================================
+# 24. EXPORT EXCEL REPORT
+# ============================================================
+
+report_path = (
+    OUTPUT_DIR /
+    "28_Matched_Clinical_Decision_Analysis.xlsx"
+)
+
+excel_tables = {
+    "Executive_Summary": pd.DataFrame([
+        {"Item": k, "Value": v}
+        for k, v in summary.items()
+    ]),
+    "Primary_Results": primary_table,
+    "Primary_Adaptive_CI": primary_adaptive,
+    "Mathematical_Equivalence": equivalence_df,
+    "Matched_Thresholds": threshold_df,
+    "All_Policies": policy_df,
+    "Policy_Comparisons": comparison_df,
+    "Fixed_Bootstrap_CI": bootstrap_df,
+    "Adaptive_Bootstrap_CI": adaptive_df,
+    "Decision_Curves": dca_df,
+    "Calibration_Sensitivity": calibration_df,
+    "Validation_Checks": checks_df
+}
+
+with pd.ExcelWriter(
+    report_path,
+    engine="openpyxl"
+) as writer:
+
+    for name, table in excel_tables.items():
+
+        table.to_excel(
+            writer,
+            sheet_name=name[:31],
+            index=False,
+            inf_rep="Infinity"
+        )
+
+    for ws in writer.book.worksheets:
+
+        ws.freeze_panes = "A2"
+
+        ws.auto_filter.ref = ws.dimensions
+
+        for cell in ws[1]:
+
+            cell.font = Font(
+                bold=True,
+                color="FFFFFF"
+            )
+
+            cell.fill = PatternFill(
+                "solid",
+                fgColor="17365D"
+            )
+
+            cell.alignment = Alignment(
+                vertical="center",
+                wrap_text=True
+            )
+
+        ws.row_dimensions[1].height = 32
+
+        for column in ws.columns:
+
+            values = [
+                len(str(cell.value))
+                for cell in list(column)[:200]
+                if cell.value is not None
+            ]
+
+            width = min(
+                max(
+                    max(values, default=10) + 3,
+                    13
+                ),
+                65
+            )
+
+            ws.column_dimensions[
+                column[0].column_letter
+            ].width = width
+
+        for row in ws.iter_rows(
+            min_row=2
+        ):
+
+            for cell in row:
+
+                if isinstance(
+                    cell.value, float
+                ):
+
+                    cell.number_format = "0.000000"
+
+                if cell.value == "PASS":
+
+                    cell.fill = PatternFill(
+                        "solid",
+                        fgColor="E2F0D9"
+                    )
+
+                elif cell.value == "FAIL":
+
+                    cell.fill = PatternFill(
+                        "solid",
+                        fgColor="FCE4D6"
+                    )
+
+# ============================================================
+# 25. SAVE REGISTRY AND CHECKPOINT
+# ============================================================
+
+registry_path = (
+    OUTPUT_DIR /
+    "Matched_Clinical_Decision_Registry.json"
+)
+
+registry = {
+    **summary,
+    "Input_Artifacts": {
+        "Historical_Predictions": {
+            "Path": str(
+                historical_path.relative_to(BASE)
+            ),
+            "SHA256": sha256_file(
+                historical_path
+            )
+        },
+        "Temporal_Decisions": {
+            "Path": str(
+                temporal_path.relative_to(BASE)
+            ),
+            "SHA256": sha256_file(
+                temporal_path
+            )
+        },
+        "Conformal_Registry": {
+            "Path": str(
+                conformal_registry_path.relative_to(BASE)
+            ),
+            "SHA256": sha256_file(
+                conformal_registry_path
+            )
+        },
+        "Bootstrap_Factors": {
+            "Path": str(
+                factor_path.relative_to(BASE)
+            ),
+            "SHA256": sha256_file(
+                factor_path
+            )
+        },
+        "Bootstrap_PSU_Frame": {
+            "Path": str(
+                frame_path.relative_to(BASE)
+            ),
+            "SHA256": sha256_file(
+                frame_path
+            )
+        }
+    },
+    "Output_Artifacts": output_artifacts,
+    "Report_Path": str(
+        report_path.relative_to(BASE)
+    ),
+    "Report_SHA256": sha256_file(
+        report_path
+    ),
+    "Figures": [
+        {
+            "Path": str(
+                p.relative_to(BASE)
+            ),
+            "SHA256": sha256_file(p)
+        }
+        for p in figure_paths
+    ],
+    "Methodological_Notes": [
+        "All analyses are post-hoc.",
+        "Frozen models and calibrators were not modified.",
+        "Temporal matching is descriptive and outcome-informed.",
+        "Historical matching uses historical assessment data "
+        "also used for conformal threshold fitting.",
+        "Historical thresholds were applied to temporal data "
+        "without temporal outcome-based optimization.",
+        "Fractional tie-boundary policies represent expected "
+        "performance under randomized boundary decisions.",
+        "Fixed-policy bootstrap intervals condition on the "
+        "selected policy.",
+        "Adaptive bootstrap intervals repeat temporal matching "
+        "within each survey replicate.",
+        "Bootstrap intervals are exploratory percentile intervals.",
+        "No multiplicity adjustment was applied.",
+        "Exact policy equivalence may produce degenerate "
+        "zero-width difference intervals."
+    ]
+}
+
+with open(
+    registry_path,
+    "w",
+    encoding="utf-8"
+) as f:
+
+    json.dump(
+        registry,
+        f,
+        indent=4,
+        default=str
+    )
+
+checkpoint = {
+    **summary,
+    "Cell28_Completed": True,
+    "Report_Path": str(
+        report_path.relative_to(BASE)
+    ),
+    "Report_SHA256": sha256_file(
+        report_path
+    ),
+    "Registry_Path": str(
+        registry_path.relative_to(BASE)
+    ),
+    "Registry_SHA256": sha256_file(
+        registry_path
+    ),
+    "Cell29_Ready_For_Execution": (
+        summary["Failed_Checks"] == 0
+    )
+}
+
+checkpoint_path = (
+    CHECKPOINT_DIR /
+    "Cell_28_Checkpoint.json"
+)
+
+with open(
+    checkpoint_path,
+    "w",
+    encoding="utf-8"
+) as f:
+
+    json.dump(
+        checkpoint,
+        f,
+        indent=4,
+        default=str
+    )
+
+# ============================================================
+# 26. FINAL OUTPUT
+# ============================================================
+
+print("\n" + "=" * 80)
+print("CELL 28 — FINAL SUMMARY")
+print("=" * 80)
+
+for key, value in summary.items():
+
+    print(f"{key}: {value}")
+
+print("\n" + "=" * 80)
+print("MATHEMATICAL EQUIVALENCE")
+print("=" * 80)
+
+print(
+    equivalence_df.loc[
+        (
+            equivalence_df["Probability_Scenario"]
+            == PRIMARY_SCENARIO
+        )
+        & np.isclose(
+            equivalence_df["Alpha"],
+            PRIMARY_ALPHA
+        ),
+        [
+            "Model_ID",
+            "Method",
+            "Q0",
+            "Q1",
+            "Effective_Referral_Threshold",
+            "Empty_Set_N",
+            "Effective_Threshold_Mismatch_N",
+            "Effective_Threshold_Equivalent"
+        ]
+    ].to_string(index=False)
+)
+
+print("\n" + "=" * 80)
+print("PRIMARY MONDRIAN MATCHED SENSITIVITY RESULTS")
+print("=" * 80)
+
+print(
+    primary_table[
+        [
+            "Model_ID",
+            "Policy",
+            "Sensitivity",
+            "Specificity",
+            "Referral_Rate",
+            "Net_Benefit",
+            "False_Positive_per_1000"
+        ]
+    ].round(6).to_string(index=False)
+)
+
+print("\n" + "=" * 80)
+print("ADAPTIVE BOOTSTRAP COMPARISONS")
+print("=" * 80)
+
+print(
+    primary_adaptive.loc[
+        primary_adaptive["Metric"].isin([
+            "Referral_Rate",
+            "Net_Benefit",
+            "False_Positive_per_1000"
+        ]),
+        [
+            "Model_ID",
+            "Match_Type",
+            "Metric",
+            "Difference",
+            "CI_Lower",
+            "CI_Upper"
+        ]
+    ].round(8).to_string(index=False)
+)
+
+print("\nReport saved to:")
+print(report_path)
+
+print("\nFigures saved to:")
+print(FIGURE_DIR)
+
+print("\nCheckpoint saved to:")
+print(checkpoint_path)
+
+print("\n" + "=" * 80)
+print("CELL 28 COMPLETED")
+print("=" * 80)

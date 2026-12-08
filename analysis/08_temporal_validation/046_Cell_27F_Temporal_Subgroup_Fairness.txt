@@ -1,0 +1,5820 @@
+# ============================================================
+# CELL 27F
+# Independent Temporal Subgroup Fairness and Equity Analysis
+# Version: 27F.1.0
+# ============================================================
+
+import os
+import json
+import time
+import hashlib
+import warnings
+import itertools
+
+from pathlib import Path
+from datetime import datetime, timezone
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from scipy.special import logit, expit
+from scipy.optimize import brentq
+
+from sklearn.metrics import (
+    roc_auc_score,
+    average_precision_score,
+    log_loss
+)
+
+from sklearn.linear_model import LogisticRegression
+
+from IPython.display import display
+
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+START_TIME = time.time()
+
+VERSION = "27F.1.0"
+
+print("=" * 75)
+print("CELL 27F: TEMPORAL SUBGROUP FAIRNESS AND EQUITY")
+print("=" * 75)
+
+
+# ============================================================
+# 1. GOOGLE DRIVE AND DIRECTORIES
+# ============================================================
+
+BASE_DIR = Path(
+    "/content/drive/MyDrive/NHANES_Research"
+)
+
+if not BASE_DIR.exists():
+    from google.colab import drive
+    drive.mount("/content/drive")
+
+assert BASE_DIR.exists(), "Research directory not found."
+
+CHECKPOINT_DIR = BASE_DIR / "09_Checkpoints"
+
+PROTOCOL_DIR = (
+    BASE_DIR / "06_Uncertainty" /
+    "Final_Research_Protocol"
+)
+
+RESULT_DIR = (
+    BASE_DIR / "07_Results" /
+    "Temporal_Validation" /
+    "27F_Subgroup_Fairness"
+)
+
+FIGURE_DIR = (
+    BASE_DIR / "08_Figures" /
+    "Temporal_Validation" /
+    "27F_Subgroup_Fairness"
+)
+
+ARTIFACT_DIR = RESULT_DIR / "Fairness_Artifacts"
+
+for directory in [
+    RESULT_DIR,
+    FIGURE_DIR,
+    ARTIFACT_DIR
+]:
+    directory.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+print("Directories initialized.")
+
+
+# ============================================================
+# 2. ANALYSIS CONFIGURATION
+# ============================================================
+
+MODELS = ["M1", "M2", "M3", "M4", "M6"]
+
+PRIMARY_MODELS = ["M2", "M4"]
+
+MODEL_NAMES = {
+    "M1": "Random Forest - Set A",
+    "M2": "Random Forest - Set B",
+    "M3": "XGBoost - Set C",
+    "M4": "LightGBM - Shift Reduced",
+    "M6": "Logistic Regression - Set B"
+}
+
+PROBABILITY_SCENARIOS = [
+    "Original",
+    "Unweighted_Calibration",
+    "Weighted_Calibration"
+]
+
+PRIMARY_SCENARIO = "Unweighted_Calibration"
+
+EVALUATIONS = [
+    "Unweighted",
+    "Model_Specific_Weighted",
+    "Common_Domain_Weighted"
+]
+
+PRIMARY_EVALUATION = "Common_Domain_Weighted"
+
+CONFORMAL_METHODS = [
+    "Marginal",
+    "Mondrian"
+]
+
+ALPHA_LEVELS = [0.05, 0.10, 0.20]
+
+PRIMARY_ALPHA = 0.10
+
+SCREENING_THRESHOLDS = [
+    0.05, 0.10, 0.15,
+    0.20, 0.25, 0.30
+]
+
+MIN_GROUP_N = 100
+MIN_POSITIVE_N = 20
+MIN_NEGATIVE_N = 20
+
+MIN_WEIGHTED_ESS = 50
+
+MIN_SINGLETON_N = 30
+MIN_SINGLETON_ESS = 30
+
+ECE_BINS = 10
+EPSILON = 1e-6
+
+TEMPORAL_CYCLE = "2021-2023"
+
+PRIMARY_GROUPINGS = [
+    "Age_Group",
+    "Sex",
+    "Race_Ethnicity"
+]
+
+print("Analysis configuration initialized.")
+
+
+# ============================================================
+# 3. HELPER FUNCTIONS
+# ============================================================
+
+def sha256_file(path):
+
+    path = Path(path)
+
+    h = hashlib.sha256()
+
+    with open(path, "rb") as f:
+
+        for chunk in iter(
+            lambda: f.read(1024 * 1024),
+            b""
+        ):
+            h.update(chunk)
+
+    return h.hexdigest()
+
+
+def load_json(path):
+
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_json(data, path):
+
+    with open(path, "w", encoding="utf-8") as f:
+
+        json.dump(
+            data,
+            f,
+            indent=4,
+            default=str,
+            allow_nan=False
+        )
+
+
+def resolve_path(path):
+
+    path = Path(path)
+
+    if path.is_absolute():
+        return path
+
+    return BASE_DIR / path
+
+
+def relative_path(path):
+
+    return str(
+        Path(path).relative_to(BASE_DIR)
+    )
+
+
+def safe_divide(a, b):
+
+    if b <= 0:
+        return np.nan
+
+    return float(a / b)
+
+
+def weighted_mean(x, w):
+
+    x = np.asarray(x, dtype=float)
+    w = np.asarray(w, dtype=float)
+
+    if len(x) == 0 or w.sum() <= 0:
+        return np.nan
+
+    return float(
+        np.sum(x * w) / np.sum(w)
+    )
+
+
+def kish_ess(w):
+
+    w = np.asarray(w, dtype=float)
+
+    if len(w) == 0:
+        return 0.0
+
+    denominator = np.sum(w ** 2)
+
+    if denominator <= 0:
+        return 0.0
+
+    return float(
+        np.sum(w) ** 2 / denominator
+    )
+
+
+def conditional_mean(x, condition, w):
+
+    condition = np.asarray(
+        condition,
+        dtype=bool
+    )
+
+    return weighted_mean(
+        np.asarray(x)[condition],
+        np.asarray(w)[condition]
+    )
+
+
+def find_unique_file(filename, root):
+
+    matches = list(
+        Path(root).rglob(filename)
+    )
+
+    if len(matches) != 1:
+
+        raise RuntimeError(
+            f"Expected one file named {filename}. "
+            f"Found {len(matches)}: {matches}"
+        )
+
+    return matches[0]
+
+
+def verified_file(path, expected_hash):
+
+    path = resolve_path(path)
+
+    assert path.exists(), (
+        f"Missing file: {path}"
+    )
+
+    actual_hash = sha256_file(path)
+
+    assert actual_hash == expected_hash, (
+        f"SHA256 mismatch: {path}"
+    )
+
+    return path
+
+
+VALIDATION_LOG = []
+
+
+def check(name, condition, details=""):
+
+    passed = bool(condition)
+
+    VALIDATION_LOG.append({
+        "Check": name,
+        "Passed": passed,
+        "Details": str(details)
+    })
+
+    if not passed:
+
+        raise AssertionError(
+            f"{name}: {details}"
+        )
+
+
+# ============================================================
+# 4. VERIFY PREVIOUS CHECKPOINTS
+# ============================================================
+
+print("\n[1/15] Verifying previous checkpoints...")
+
+checkpoint26 = load_json(
+    CHECKPOINT_DIR / "Cell_26_Checkpoint.json"
+)
+
+checkpoint27C = load_json(
+    CHECKPOINT_DIR / "Cell_27C_Checkpoint.json"
+)
+
+checkpoint27D = load_json(
+    CHECKPOINT_DIR / "Cell_27D_Checkpoint.json"
+)
+
+checkpoint27E = load_json(
+    CHECKPOINT_DIR / "Cell_27E_Checkpoint.json"
+)
+
+check(
+    "Final protocol locked",
+    checkpoint26["Final_Protocol_Locked"]
+)
+
+check(
+    "Temporal test authorized",
+    checkpoint26["Temporal_Test_Access_Allowed"]
+)
+
+for stage, checkpoint in [
+    ("27C", checkpoint27C),
+    ("27D", checkpoint27D),
+    ("27E", checkpoint27E)
+]:
+
+    check(
+        f"Cell {stage} integrity",
+        checkpoint.get(
+            "All_Integrity_Checks_Passed",
+            False
+        )
+    )
+
+    for flag in [
+        "Base_Models_Retrained",
+        "Calibrators_Refitted",
+        "Conformal_Thresholds_Refitted",
+        "Threshold_Optimization_Performed"
+    ]:
+
+        if flag in checkpoint:
+
+            check(
+                f"{stage}: {flag} is False",
+                not checkpoint[flag]
+            )
+
+check(
+    "Cell 27F authorized",
+    checkpoint27E.get(
+        "Cell27F_Authorized",
+        False
+    )
+)
+
+print("Previous checkpoints verified.")
+
+
+# ============================================================
+# 5. VERIFY FROZEN RESEARCH PROTOCOL
+# ============================================================
+
+print("\n[2/15] Verifying frozen research protocol...")
+
+protocol_path = (
+    PROTOCOL_DIR /
+    "Final_Research_Protocol.json"
+)
+
+manifest_path = (
+    PROTOCOL_DIR /
+    "Frozen_Artifact_Manifest.json"
+)
+
+verified_file(
+    protocol_path,
+    checkpoint26["Protocol_SHA256"]
+)
+
+verified_file(
+    manifest_path,
+    checkpoint26["Manifest_SHA256"]
+)
+
+protocol = load_json(protocol_path)
+manifest = load_json(manifest_path)
+
+FROZEN_ARTIFACT_AUDIT = []
+
+for artifact in manifest["Artifacts"]:
+
+    path = resolve_path(
+        artifact["Path"]
+    )
+
+    exists = path.exists()
+
+    actual_hash = (
+        sha256_file(path)
+        if exists else None
+    )
+
+    hash_matches = (
+        actual_hash == artifact["SHA256"]
+    )
+
+    size_matches = (
+        exists and
+        path.stat().st_size ==
+        artifact["Size_Bytes"]
+    )
+
+    FROZEN_ARTIFACT_AUDIT.append({
+        "Path": artifact["Path"],
+        "Exists": exists,
+        "Hash_Matches": hash_matches,
+        "Size_Matches": size_matches
+    })
+
+frozen_audit = pd.DataFrame(
+    FROZEN_ARTIFACT_AUDIT
+)
+
+check(
+    "All frozen artifacts verified",
+    (
+        frozen_audit["Exists"] &
+        frozen_audit["Hash_Matches"] &
+        frozen_audit["Size_Matches"]
+    ).all()
+)
+
+print(
+    f"Frozen artifacts verified: "
+    f"{len(frozen_audit)}"
+)
+
+
+# ============================================================
+# 6. LOAD TEMPORAL EVALUATION DATA
+# ============================================================
+
+print("\n[3/15] Loading temporal evaluation data...")
+
+evaluation_path = verified_file(
+    checkpoint27C[
+        "Temporal_Evaluation_Data_Path"
+    ],
+    checkpoint27C[
+        "Temporal_Evaluation_Data_SHA256"
+    ]
+)
+
+temporal = pd.read_parquet(
+    evaluation_path
+)
+
+check(
+    "Temporal sample size",
+    len(temporal) == 5910,
+    len(temporal)
+)
+
+check(
+    "Unique temporal participants",
+    temporal["Participant_ID"].is_unique
+)
+
+check(
+    "No missing participant identifiers",
+    temporal["Participant_ID"].notna().all()
+)
+
+check(
+    "Binary outcome",
+    temporal["Albuminuria"].isin([0, 1]).all()
+)
+
+check(
+    "Expected positive cases",
+    temporal["Albuminuria"].sum() == 721
+)
+
+required_probability_columns = [
+
+    f"{model}__{scenario}"
+
+    for model in MODELS
+    for scenario in PROBABILITY_SCENARIOS
+
+]
+
+for col in required_probability_columns:
+
+    check(
+        f"Probability column: {col}",
+        col in temporal.columns
+    )
+
+    check(
+        f"Valid probabilities: {col}",
+        temporal[col].between(0, 1).all()
+    )
+
+print("Temporal participants:", len(temporal))
+
+print(
+    "Albuminuria cases:",
+    int(temporal["Albuminuria"].sum())
+)
+
+
+# ============================================================
+# 7. LOAD PARTICIPANT CHARACTERISTICS
+# ============================================================
+
+print("\n[4/15] Loading subgroup characteristics...")
+
+harmonized_path = (
+    BASE_DIR /
+    "02_Processed_Data" /
+    "Harmonized_Data" /
+    "NHANES_2015_2023_Harmonized_Adults.parquet"
+)
+
+harmonized = pd.read_parquet(
+    harmonized_path
+)
+
+SUBGROUP_VARIABLES = [
+    "Age",
+    "Sex",
+    "Race_Ethnicity",
+    "Poverty_Income_Ratio",
+    "Education",
+    "Diabetes_Status",
+    "Hypertension_History",
+    "Health_Insurance",
+    "BMI"
+]
+
+required_columns = [
+    "Participant_ID"
+] + SUBGROUP_VARIABLES
+
+missing_columns = [
+
+    col for col in required_columns
+
+    if col not in harmonized.columns
+
+]
+
+check(
+    "Subgroup variables available",
+    len(missing_columns) == 0,
+    missing_columns
+)
+
+characteristics = harmonized.loc[
+
+    harmonized["Participant_ID"].isin(
+        temporal["Participant_ID"]
+    ),
+
+    required_columns
+
+].copy()
+
+check(
+    "Unique subgroup participant identifiers",
+    characteristics["Participant_ID"].is_unique
+)
+
+# Avoid duplicate columns after merging.
+
+existing_columns = [
+
+    col for col in SUBGROUP_VARIABLES
+
+    if col in temporal.columns
+
+]
+
+temporal = temporal.drop(
+    columns=existing_columns
+)
+
+temporal = temporal.merge(
+
+    characteristics,
+
+    on="Participant_ID",
+
+    how="left",
+
+    validate="one_to_one",
+
+    indicator=True
+
+)
+
+check(
+    "All temporal participants matched",
+    temporal["_merge"].eq("both").all()
+)
+
+temporal = temporal.drop(
+    columns="_merge"
+)
+
+del harmonized
+del characteristics
+
+
+# ============================================================
+# 8. DEFINE SUBGROUPS
+# ============================================================
+
+def category_map(series, mapping):
+
+    return (
+        series.map(mapping)
+        .fillna("Missing")
+        .astype(str)
+    )
+
+
+subgroups = pd.DataFrame({
+
+    "Participant_ID":
+        temporal["Participant_ID"]
+
+})
+
+
+# Age groups
+
+subgroups["Age_Group"] = pd.cut(
+
+    temporal["Age"],
+
+    bins=[20, 40, 60, np.inf],
+
+    labels=[
+        "20-39",
+        "40-59",
+        "60+"
+    ],
+
+    right=False
+
+).astype(object).fillna("Missing")
+
+
+# Sex
+
+subgroups["Sex"] = category_map(
+
+    temporal["Sex"],
+
+    {
+        1: "Male",
+        2: "Female"
+    }
+
+)
+
+
+# Race and ethnicity
+
+subgroups["Race_Ethnicity"] = category_map(
+
+    temporal["Race_Ethnicity"],
+
+    {
+        1: "Mexican American",
+        2: "Other Hispanic",
+        3: "Non-Hispanic White",
+        4: "Non-Hispanic Black",
+        6: "Non-Hispanic Asian",
+        7: "Other or Multiracial"
+    }
+
+)
+
+
+# Poverty-income ratio
+
+subgroups["Income_Group"] = pd.cut(
+
+    temporal["Poverty_Income_Ratio"],
+
+    bins=[0, 1, 2, 4, np.inf],
+
+    labels=[
+        "PIR < 1",
+        "PIR 1-<2",
+        "PIR 2-<4",
+        "PIR >= 4"
+    ],
+
+    right=False
+
+).astype(object).fillna("Missing")
+
+
+# Education
+
+subgroups["Education_Group"] = category_map(
+
+    temporal["Education"],
+
+    {
+        1: "Less than 9th grade",
+        2: "9th-11th grade",
+        3: "High school",
+        4: "Some college",
+        5: "College graduate"
+    }
+
+)
+
+
+# Diabetes
+
+subgroups["Diabetes_Group"] = category_map(
+
+    temporal["Diabetes_Status"],
+
+    {
+        1: "Diabetes",
+        2: "No diabetes",
+        3: "Borderline"
+    }
+
+)
+
+
+# Hypertension
+
+subgroups["Hypertension_Group"] = category_map(
+
+    temporal["Hypertension_History"],
+
+    {
+        1: "Hypertension",
+        2: "No hypertension"
+    }
+
+)
+
+
+# Insurance
+
+subgroups["Insurance_Group"] = category_map(
+
+    temporal["Health_Insurance"],
+
+    {
+        1: "Insured",
+        2: "Uninsured"
+    }
+
+)
+
+
+# BMI
+
+subgroups["BMI_Group"] = pd.cut(
+
+    temporal["BMI"],
+
+    bins=[0, 18.5, 25, 30, np.inf],
+
+    labels=[
+        "Underweight",
+        "Normal weight",
+        "Overweight",
+        "Obesity"
+    ],
+
+    right=False
+
+).astype(object).fillna("Missing")
+
+
+# Intersectional groups
+
+subgroups["Age_Sex"] = (
+
+    subgroups["Age_Group"].astype(str)
+
+    + " | " +
+
+    subgroups["Sex"].astype(str)
+
+)
+
+subgroups["Race_Sex"] = (
+
+    subgroups["Race_Ethnicity"].astype(str)
+
+    + " | " +
+
+    subgroups["Sex"].astype(str)
+
+)
+
+subgroups["Overall"] = "All participants"
+
+GROUPINGS = [
+
+    col for col in subgroups.columns
+
+    if col != "Participant_ID"
+
+]
+
+INTERSECTIONAL_GROUPINGS = [
+    "Age_Sex",
+    "Race_Sex"
+]
+
+
+def group_type(grouping):
+
+    if grouping == "Overall":
+        return "Overall"
+
+    if grouping in PRIMARY_GROUPINGS:
+        return "Primary"
+
+    if grouping in INTERSECTIONAL_GROUPINGS:
+        return "Intersectional"
+
+    return "Exploratory"
+
+
+for grouping in GROUPINGS:
+
+    check(
+        f"Complete subgroup assignment: {grouping}",
+        subgroups[grouping].notna().all()
+    )
+
+print("Subgroup definitions completed.")
+
+display(
+    subgroups.head()
+)
+
+
+# ============================================================
+# 9. SURVEY WEIGHTING AND EVALUATION DOMAINS
+# ============================================================
+
+print("\n[5/15] Preparing evaluation domains...")
+
+weight_columns = [
+    "MEC_Weight",
+    "Phlebotomy_Weight"
+]
+
+eligibility_columns = [
+    "Eligible_Unweighted",
+    "Eligible_MEC_Weighted",
+    "Eligible_Phlebotomy_Weighted",
+    "Eligible_Common_Weighted"
+]
+
+for col in weight_columns + eligibility_columns:
+
+    check(
+        f"Evaluation variable available: {col}",
+        col in temporal.columns
+    )
+
+
+def evaluation_domain(model, evaluation):
+
+    if evaluation == "Unweighted":
+
+        mask = temporal[
+            "Eligible_Unweighted"
+        ].astype(bool).to_numpy()
+
+        weights = np.ones(
+            len(temporal),
+            dtype=float
+        )
+
+        weight_name = "None"
+
+    elif evaluation == "Common_Domain_Weighted":
+
+        mask = temporal[
+            "Eligible_Common_Weighted"
+        ].astype(bool).to_numpy()
+
+        weights = temporal[
+            "Phlebotomy_Weight"
+        ].to_numpy(dtype=float)
+
+        weight_name = "Phlebotomy_Weight"
+
+    elif evaluation == "Model_Specific_Weighted":
+
+        if model == "M1":
+
+            mask = temporal[
+                "Eligible_MEC_Weighted"
+            ].astype(bool).to_numpy()
+
+            weights = temporal[
+                "MEC_Weight"
+            ].to_numpy(dtype=float)
+
+            weight_name = "MEC_Weight"
+
+        else:
+
+            mask = temporal[
+                "Eligible_Phlebotomy_Weighted"
+            ].astype(bool).to_numpy()
+
+            weights = temporal[
+                "Phlebotomy_Weight"
+            ].to_numpy(dtype=float)
+
+            weight_name = "Phlebotomy_Weight"
+
+    else:
+
+        raise ValueError(evaluation)
+
+    assert np.isfinite(weights[mask]).all()
+
+    assert (weights[mask] > 0).all()
+
+    return mask, weights, weight_name
+
+
+DOMAIN_CACHE = {}
+
+DOMAIN_ROWS = []
+
+for model in MODELS:
+
+    for evaluation in EVALUATIONS:
+
+        mask, w, weight_name = evaluation_domain(
+            model,
+            evaluation
+        )
+
+        DOMAIN_CACHE[
+            (model, evaluation)
+        ] = (mask, w, weight_name)
+
+        DOMAIN_ROWS.append({
+
+            "Model_ID": model,
+
+            "Evaluation": evaluation,
+
+            "Weight": weight_name,
+
+            "N": int(mask.sum()),
+
+            "Kish_ESS": kish_ess(w[mask])
+
+        })
+
+domain_table = pd.DataFrame(DOMAIN_ROWS)
+
+check(
+    "Common weighted domain size",
+    domain_table.loc[
+
+        domain_table["Evaluation"].eq(
+            PRIMARY_EVALUATION
+        ),
+
+        "N"
+
+    ].eq(5680).all()
+)
+
+display(domain_table)
+
+
+# ============================================================
+# 10. LOAD FROZEN CONFORMAL THRESHOLDS
+# ============================================================
+
+print("\n[6/15] Loading frozen conformal thresholds...")
+
+conformal_registry_path = (
+
+    BASE_DIR /
+    "06_Uncertainty" /
+    "Conformal_Prediction" /
+    "Conformal_Registry.json"
+
+)
+
+checkpoint20 = load_json(
+
+    CHECKPOINT_DIR /
+    "Cell_20_Checkpoint.json"
+
+)
+
+verified_file(
+
+    conformal_registry_path,
+
+    checkpoint20[
+        "Conformal_Registry_SHA256"
+    ]
+
+)
+
+conformal_registry = load_json(
+    conformal_registry_path
+)
+
+thresholds = pd.DataFrame(
+
+    conformal_registry["Configurations"]
+
+)
+
+thresholds = thresholds.loc[
+
+    thresholds["Model_ID"].isin(MODELS)
+
+    &
+
+    thresholds["Alpha"].isin(ALPHA_LEVELS)
+
+    &
+
+    thresholds["Probability_Scenario"].isin(
+        PROBABILITY_SCENARIOS
+    )
+
+].copy()
+
+check(
+    "Expected conformal configurations",
+    len(thresholds) == 90,
+    len(thresholds)
+)
+
+check(
+    "Unique conformal configurations",
+    thresholds["Configuration_ID"].is_unique
+)
+
+check(
+    "Valid frozen conformal thresholds",
+    (
+        thresholds["Q0"].between(0, 1) &
+        thresholds["Q1"].between(0, 1)
+    ).all()
+)
+
+print("Frozen conformal configurations:", len(thresholds))
+
+
+# ============================================================
+# 11. LOAD AND VERIFY CELL 27E DECISIONS
+# ============================================================
+
+report27E_path = find_unique_file(
+
+    "27E_Temporal_Selective_Prediction_and_DCA.xlsx",
+
+    BASE_DIR / "07_Results" / "Temporal_Validation"
+
+)
+
+if "Report_SHA256" in checkpoint27E:
+
+    verified_file(
+
+        report27E_path,
+
+        checkpoint27E["Report_SHA256"]
+
+    )
+
+artifact_registry27E = pd.read_excel(
+
+    report27E_path,
+
+    sheet_name="Output_Artifact_Registry"
+
+)
+
+decision_record = artifact_registry27E.loc[
+
+    artifact_registry27E["Artifact"].eq(
+        "Participant_Decisions"
+    )
+
+]
+
+check(
+    "Unique frozen decision artifact",
+    len(decision_record) == 1
+)
+
+decision_record = decision_record.iloc[0]
+
+decision_path = verified_file(
+
+    decision_record["Path"],
+
+    decision_record["SHA256"]
+
+)
+
+frozen_decisions = pd.read_parquet(
+    decision_path
+)
+
+check(
+    "Unique frozen decision participants",
+    frozen_decisions["Participant_ID"].is_unique
+)
+
+check(
+    "Frozen decision participant agreement",
+    set(frozen_decisions["Participant_ID"]) ==
+    set(temporal["Participant_ID"])
+)
+
+frozen_decisions = (
+
+    frozen_decisions
+
+    .set_index("Participant_ID")
+
+    .loc[temporal["Participant_ID"]]
+
+    .reset_index()
+
+)
+
+y_all = temporal[
+    "Albuminuria"
+].to_numpy(dtype=int)
+
+CONFORMAL_CACHE = {}
+
+DECISION_AUDIT = []
+
+for row in thresholds.itertuples(index=False):
+
+    probability_column = (
+
+        f"{row.Model_ID}__"
+
+        f"{row.Probability_Scenario}"
+
+    )
+
+    p = temporal[
+        probability_column
+    ].to_numpy(dtype=float)
+
+    include_negative = p <= row.Q0
+
+    include_positive = (1 - p) <= row.Q1
+
+    set_code = (
+
+        include_negative.astype(np.int8)
+
+        +
+
+        2 * include_positive.astype(np.int8)
+
+    )
+
+    decision = np.select(
+
+        [
+            set_code == 1,
+            set_code == 2
+        ],
+
+        [0, 1],
+
+        default=-1
+
+    ).astype(np.int8)
+
+    expected_column = (
+
+        f"{row.Configuration_ID}__Decision"
+
+    )
+
+    candidate_columns = [
+
+        expected_column,
+
+        f"{row.Configuration_ID}__Conformal_Decision",
+
+        f"{row.Configuration_ID}__Selective_Decision"
+
+    ]
+
+    matched_columns = [
+
+        col for col in candidate_columns
+
+        if col in frozen_decisions.columns
+
+    ]
+
+    reproduced = None
+
+    if matched_columns:
+
+        reproduced = np.array_equal(
+
+            decision,
+
+            frozen_decisions[
+                matched_columns[0]
+            ].to_numpy()
+
+        )
+
+        check(
+            f"Frozen decision reproduction: "
+            f"{row.Configuration_ID}",
+            reproduced
+        )
+
+    CONFORMAL_CACHE[
+        row.Configuration_ID
+    ] = {
+
+        "Set_Code": set_code,
+
+        "Decision": decision
+
+    }
+
+    DECISION_AUDIT.append({
+
+        "Configuration_ID":
+            row.Configuration_ID,
+
+        "Frozen_Decision_Column":
+            matched_columns[0]
+            if matched_columns else None,
+
+        "Direct_Reproduction_Available":
+            bool(matched_columns),
+
+        "Reproduced":
+            reproduced,
+
+        "Thresholds_Refitted":
+            False
+
+    })
+
+decision_audit = pd.DataFrame(
+    DECISION_AUDIT
+)
+
+print(
+    "Direct frozen decision reproductions:",
+    decision_audit[
+        "Direct_Reproduction_Available"
+    ].sum()
+)
+
+# Configurations without a matching column name
+# will be verified against aggregate Cell 27D/27E
+# results later in this cell.
+
+
+# ============================================================
+# 12. METRIC FUNCTIONS
+# ============================================================
+
+print("\n[7/15] Initializing fairness metrics...")
+
+
+def sample_information(y, w, evaluation):
+
+    y = np.asarray(y)
+    w = np.asarray(w)
+
+    n = len(y)
+
+    n_pos = int(np.sum(y == 1))
+    n_neg = int(np.sum(y == 0))
+
+    ess = kish_ess(w)
+
+    adequate_n = (
+
+        n >= MIN_GROUP_N
+
+        and n_pos >= MIN_POSITIVE_N
+
+        and n_neg >= MIN_NEGATIVE_N
+
+    )
+
+    adequate_ess = (
+
+        evaluation == "Unweighted"
+
+        or ess >= MIN_WEIGHTED_ESS
+
+    )
+
+    return {
+
+        "N": n,
+
+        "Positive_N": n_pos,
+
+        "Negative_N": n_neg,
+
+        "Kish_ESS": ess,
+
+        "Positive_Kish_ESS":
+            kish_ess(w[y == 1]),
+
+        "Negative_Kish_ESS":
+            kish_ess(w[y == 0]),
+
+        "Weight_Sum":
+            float(w.sum()),
+
+        "Observed_Prevalence":
+            weighted_mean(y, w),
+
+        "Adequate_Sample_Size":
+            adequate_n,
+
+        "Weighted_ESS_Flag_Passed":
+            adequate_ess,
+
+        "Reliable_Group":
+            adequate_n and adequate_ess
+
+    }
+
+
+def calibration_metrics(y, p, w):
+
+    p = np.asarray(p, dtype=float)
+    y = np.asarray(y, dtype=int)
+
+    observed = weighted_mean(y, w)
+    predicted = weighted_mean(p, w)
+
+    bins = np.minimum(
+
+        np.floor(p * ECE_BINS).astype(int),
+
+        ECE_BINS - 1
+
+    )
+
+    ece = 0.0
+    mce = 0.0
+
+    for b in range(ECE_BINS):
+
+        mask = bins == b
+
+        if not mask.any():
+            continue
+
+        observed_bin = weighted_mean(
+            y[mask],
+            w[mask]
+        )
+
+        predicted_bin = weighted_mean(
+            p[mask],
+            w[mask]
+        )
+
+        error = abs(
+            observed_bin - predicted_bin
+        )
+
+        ece += (
+
+            w[mask].sum() / w.sum()
+
+        ) * error
+
+        mce = max(mce, error)
+
+    intercept = np.nan
+    slope = np.nan
+
+    if len(np.unique(y)) == 2:
+
+        z = logit(
+
+            np.clip(
+                p,
+                EPSILON,
+                1 - EPSILON
+            )
+
+        )
+
+        try:
+
+            intercept = brentq(
+
+                lambda a: weighted_mean(
+                    expit(z + a) - y,
+                    w
+                ),
+
+                -50,
+                50
+
+            )
+
+        except ValueError:
+            pass
+
+        if np.std(z) > 1e-12:
+
+            try:
+
+                model = LogisticRegression(
+
+                    penalty=None,
+
+                    solver="lbfgs",
+
+                    max_iter=5000
+
+                )
+
+                model.fit(
+
+                    z.reshape(-1, 1),
+
+                    y,
+
+                    sample_weight=w / w.mean()
+
+                )
+
+                slope = float(
+                    model.coef_[0, 0]
+                )
+
+            except Exception:
+                pass
+
+    return {
+
+        "Mean_Predicted_Probability":
+            predicted,
+
+        "Mean_Prediction_Bias":
+            predicted - observed,
+
+        "Observed_Expected_Ratio":
+            safe_divide(observed, predicted),
+
+        "ECE": float(ece),
+
+        "MCE": float(mce),
+
+        "Calibration_Intercept":
+            intercept,
+
+        "Calibration_Slope":
+            slope
+
+    }
+
+
+def probability_metrics(y, p, w, reliable):
+
+    y = np.asarray(y)
+    p = np.asarray(p)
+
+    auc = np.nan
+    ap = np.nan
+
+    if len(np.unique(y)) == 2:
+
+        auc = roc_auc_score(
+
+            y, p,
+
+            sample_weight=w
+
+        )
+
+        ap = average_precision_score(
+
+            y, p,
+
+            sample_weight=w
+
+        )
+
+    results = {
+
+        "AUROC": auc,
+
+        "AUPRC": ap,
+
+        "Brier_Score":
+
+            weighted_mean(
+                (y - p) ** 2,
+                w
+            ),
+
+        "Log_Loss":
+
+            log_loss(
+
+                y,
+
+                np.clip(
+                    p,
+                    EPSILON,
+                    1 - EPSILON
+                ),
+
+                labels=[0, 1],
+
+                sample_weight=w
+
+            )
+
+    }
+
+    results.update(
+
+        calibration_metrics(y, p, w)
+
+    )
+
+    if not reliable:
+
+        results["Calibration_Intercept"] = np.nan
+
+        results["Calibration_Slope"] = np.nan
+
+    return results
+
+
+def conformal_metrics(y, code, decision, w):
+
+    covered = (
+
+        ((y == 0) & ((code & 1) > 0))
+
+        |
+
+        ((y == 1) & ((code & 2) > 0))
+
+    )
+
+    accepted = decision != -1
+
+    deferred = ~accepted
+
+    wrong = accepted & (decision != y)
+
+    negative = y == 0
+    positive = y == 1
+
+    set_size = (
+
+        ((code & 1) > 0).astype(int)
+
+        +
+
+        ((code & 2) > 0).astype(int)
+
+    )
+
+    accepted_n = int(accepted.sum())
+
+    accepted_ess = kish_ess(
+        w[accepted]
+    )
+
+    selective_reliable = (
+
+        accepted_n >= MIN_SINGLETON_N
+
+        and accepted_ess >= MIN_SINGLETON_ESS
+
+    )
+
+    neg_coverage = conditional_mean(
+
+        covered,
+        negative,
+        w
+
+    )
+
+    pos_coverage = conditional_mean(
+
+        covered,
+        positive,
+        w
+
+    )
+
+    return {
+
+        "Empirical_Coverage":
+            weighted_mean(covered, w),
+
+        "Negative_Class_Coverage":
+            neg_coverage,
+
+        "Positive_Class_Coverage":
+            pos_coverage,
+
+        "Worst_Class_Coverage":
+            np.minimum(
+                neg_coverage,
+                pos_coverage
+            ),
+
+        "Class_Coverage_Gap":
+            abs(neg_coverage - pos_coverage),
+
+        "Average_Set_Size":
+            weighted_mean(set_size, w),
+
+        "Decision_Coverage":
+            weighted_mean(accepted, w),
+
+        "Singleton_Rate":
+            weighted_mean(accepted, w),
+
+        "Deferral_Rate":
+            weighted_mean(deferred, w),
+
+        "Ambiguous_Set_Rate":
+            weighted_mean(code == 3, w),
+
+        "Empty_Set_Rate":
+            weighted_mean(code == 0, w),
+
+        "Selective_Risk":
+
+            conditional_mean(
+                wrong,
+                accepted,
+                w
+            ),
+
+        "Selective_Accuracy":
+
+            conditional_mean(
+                decision == y,
+                accepted,
+                w
+            ),
+
+        "False_Negative_Rate_All_Positive":
+
+            conditional_mean(
+                decision == 0,
+                positive,
+                w
+            ),
+
+        "False_Positive_Rate_All_Negative":
+
+            conditional_mean(
+                decision == 1,
+                negative,
+                w
+            ),
+
+        "Positive_Class_Deferral_Rate":
+
+            conditional_mean(
+                deferred,
+                positive,
+                w
+            ),
+
+        "Negative_Class_Deferral_Rate":
+
+            conditional_mean(
+                deferred,
+                negative,
+                w
+            ),
+
+        "NPV_Among_Negative_Decisions":
+
+            conditional_mean(
+                y == 0,
+                decision == 0,
+                w
+            ),
+
+        "PPV_Among_Positive_Decisions":
+
+            conditional_mean(
+                y == 1,
+                decision == 1,
+                w
+            ),
+
+        "Accepted_N":
+            accepted_n,
+
+        "Deferred_N":
+            int(deferred.sum()),
+
+        "Accepted_Kish_ESS":
+            accepted_ess,
+
+        "Reliable_Selective_Risk":
+            selective_reliable
+
+    }
+
+
+def screening_metrics(y, referral, w):
+
+    referral = np.asarray(
+        referral,
+        dtype=bool
+    )
+
+    tp = (y == 1) & referral
+    fp = (y == 0) & referral
+
+    tn = (y == 0) & (~referral)
+    fn = (y == 1) & (~referral)
+
+    total = w.sum()
+
+    tp_w = w[tp].sum()
+    fp_w = w[fp].sum()
+    tn_w = w[tn].sum()
+    fn_w = w[fn].sum()
+
+    return {
+
+        "Sensitivity":
+
+            safe_divide(
+                tp_w,
+                tp_w + fn_w
+            ),
+
+        "Specificity":
+
+            safe_divide(
+                tn_w,
+                tn_w + fp_w
+            ),
+
+        "False_Negative_Rate":
+
+            safe_divide(
+                fn_w,
+                tp_w + fn_w
+            ),
+
+        "False_Positive_Rate":
+
+            safe_divide(
+                fp_w,
+                fp_w + tn_w
+            ),
+
+        "PPV":
+
+            safe_divide(
+                tp_w,
+                tp_w + fp_w
+            ),
+
+        "NPV":
+
+            safe_divide(
+                tn_w,
+                tn_w + fn_w
+            ),
+
+        "Referral_Rate":
+
+            weighted_mean(
+                referral,
+                w
+            ),
+
+        "Detected_Cases_Per_1000":
+
+            1000 * tp_w / total,
+
+        "Missed_Cases_Per_1000":
+
+            1000 * fn_w / total,
+
+        "Noncase_Referrals_Per_1000":
+
+            1000 * fp_w / total,
+
+        "Referrals_Per_1000":
+
+            1000 * (tp_w + fp_w) / total,
+
+        "TP_Proportion":
+            tp_w / total,
+
+        "FP_Proportion":
+            fp_w / total,
+
+        "TP_N": int(tp.sum()),
+
+        "FP_N": int(fp.sum()),
+
+        "TN_N": int(tn.sum()),
+
+        "FN_N": int(fn.sum())
+
+    }
+
+
+def clinical_utility(screening, prevalence, pt):
+
+    odds = pt / (1 - pt)
+
+    nb = (
+
+        screening["TP_Proportion"]
+
+        -
+
+        screening["FP_Proportion"] * odds
+
+    )
+
+    nb_all = (
+
+        prevalence
+
+        -
+
+        (1 - prevalence) * odds
+
+    )
+
+    nb_none = 0.0
+
+    return {
+
+        "Threshold_Probability": pt,
+
+        "Net_Benefit": nb,
+
+        "Refer_All_Net_Benefit": nb_all,
+
+        "Refer_None_Net_Benefit": nb_none,
+
+        "Net_Benefit_Above_Best_Default":
+
+            nb - max(nb_all, nb_none),
+
+        "Better_Than_Both_Defaults":
+
+            nb > max(nb_all, nb_none),
+
+        "Net_True_Positives_Per_1000":
+
+            nb * 1000
+
+    }
+
+
+# ============================================================
+# 13. UNIT TESTS
+# ============================================================
+
+test_y = np.array([0, 0, 1, 1])
+
+test_p = np.array([0.1, 0.2, 0.8, 0.9])
+
+test_w = np.ones(4)
+
+test_probability = probability_metrics(
+
+    test_y,
+
+    test_p,
+
+    test_w,
+
+    True
+
+)
+
+check(
+    "AUROC unit test",
+    np.isclose(
+        test_probability["AUROC"],
+        1.0
+    )
+)
+
+check(
+    "Brier score unit test",
+    np.isclose(
+        test_probability["Brier_Score"],
+        0.025
+    )
+)
+
+check(
+    "Kish ESS unit test",
+    np.isclose(
+        kish_ess(test_w),
+        4.0
+    )
+)
+
+test_screening = screening_metrics(
+
+    test_y,
+
+    test_p >= 0.5,
+
+    test_w
+
+)
+
+check(
+    "Sensitivity unit test",
+    np.isclose(
+        test_screening["Sensitivity"],
+        1.0
+    )
+)
+
+check(
+    "Specificity unit test",
+    np.isclose(
+        test_screening["Specificity"],
+        1.0
+    )
+)
+
+test_nb = clinical_utility(
+
+    test_screening,
+
+    0.5,
+
+    0.1
+
+)
+
+check(
+    "Net benefit unit test",
+    np.isclose(
+        test_nb["Net_Benefit"],
+        0.5
+    )
+)
+
+test_conformal = conformal_metrics(
+
+    test_y,
+
+    np.array([1, 3, 2, 0]),
+
+    np.array([0, -1, 1, -1]),
+
+    test_w
+
+)
+
+check(
+    "Conformal coverage unit test",
+    np.isclose(
+        test_conformal["Empirical_Coverage"],
+        0.75
+    )
+)
+
+check(
+    "Conformal deferral unit test",
+    np.isclose(
+        test_conformal["Deferral_Rate"],
+        0.5
+    )
+)
+
+print("All metric unit tests passed.")
+
+
+# ============================================================
+# 14. BUILD SUBGROUP MASKS
+# ============================================================
+
+GROUP_MASKS = []
+
+for grouping in GROUPINGS:
+
+    values = subgroups[
+        grouping
+    ].astype(str).to_numpy()
+
+    for group in sorted(np.unique(values)):
+
+        mask = values == group
+
+        GROUP_MASKS.append({
+
+            "Grouping": grouping,
+
+            "Group": group,
+
+            "Group_Type":
+                group_type(grouping),
+
+            "Missing_Category":
+                "Missing" in group,
+
+            "Mask": mask
+
+        })
+
+print(
+    "Total subgroup categories:",
+    len(GROUP_MASKS)
+)
+
+
+# ============================================================
+# 15. SUBGROUP PERFORMANCE ANALYSIS
+# ============================================================
+
+print("\n[8/15] Evaluating subgroup predictive performance...")
+
+PERFORMANCE_ROWS = []
+REGISTRY_ROWS = []
+
+for model in MODELS:
+
+    print("Performance:", model)
+
+    for evaluation in EVALUATIONS:
+
+        domain, weights, weight_name = (
+
+            DOMAIN_CACHE[(model, evaluation)]
+
+        )
+
+        for group_record in GROUP_MASKS:
+
+            mask = (
+
+                domain
+
+                &
+
+                group_record["Mask"]
+
+            )
+
+            if not mask.any():
+                continue
+
+            y = y_all[mask]
+            w = weights[mask]
+
+            sample_info = sample_information(
+
+                y,
+
+                w,
+
+                evaluation
+
+            )
+
+            base = {
+
+                "Cycle": TEMPORAL_CYCLE,
+
+                "Model_ID": model,
+
+                "Evaluation": evaluation,
+
+                "Applicable_Weight": weight_name,
+
+                "Grouping":
+                    group_record["Grouping"],
+
+                "Group":
+                    group_record["Group"],
+
+                "Group_Type":
+                    group_record["Group_Type"],
+
+                "Missing_Category":
+                    group_record["Missing_Category"],
+
+                **sample_info
+
+            }
+
+            REGISTRY_ROWS.append(
+                base.copy()
+            )
+
+            for scenario in PROBABILITY_SCENARIOS:
+
+                p = temporal[
+
+                    f"{model}__{scenario}"
+
+                ].to_numpy(dtype=float)[mask]
+
+                metrics = probability_metrics(
+
+                    y,
+
+                    p,
+
+                    w,
+
+                    sample_info["Reliable_Group"]
+
+                )
+
+                PERFORMANCE_ROWS.append({
+
+                    **base,
+
+                    "Probability_Scenario":
+                        scenario,
+
+                    **metrics
+
+                })
+
+performance = pd.DataFrame(
+    PERFORMANCE_ROWS
+)
+
+subgroup_registry = pd.DataFrame(
+    REGISTRY_ROWS
+)
+
+print(
+    "Performance configurations:",
+    len(performance)
+)
+
+
+# ============================================================
+# 16. CONFORMAL FAIRNESS ANALYSIS
+# ============================================================
+
+print("\n[9/15] Evaluating conformal and selective fairness...")
+
+CONFORMAL_ROWS = []
+SCREENING_ROWS = []
+UTILITY_ROWS = []
+
+for model in MODELS:
+
+    print("Conformal fairness:", model)
+
+    model_thresholds = thresholds.loc[
+
+        thresholds["Model_ID"].eq(model)
+
+    ]
+
+    for evaluation in EVALUATIONS:
+
+        domain, weights, weight_name = (
+
+            DOMAIN_CACHE[(model, evaluation)]
+
+        )
+
+        for group_record in GROUP_MASKS:
+
+            mask = (
+
+                domain
+
+                &
+
+                group_record["Mask"]
+
+            )
+
+            if not mask.any():
+                continue
+
+            y = y_all[mask]
+            w = weights[mask]
+
+            sample_info = sample_information(
+
+                y,
+
+                w,
+
+                evaluation
+
+            )
+
+            base = {
+
+                "Cycle": TEMPORAL_CYCLE,
+
+                "Model_ID": model,
+
+                "Evaluation": evaluation,
+
+                "Applicable_Weight": weight_name,
+
+                "Grouping":
+                    group_record["Grouping"],
+
+                "Group":
+                    group_record["Group"],
+
+                "Group_Type":
+                    group_record["Group_Type"],
+
+                "Missing_Category":
+                    group_record["Missing_Category"],
+
+                **sample_info
+
+            }
+
+            # ------------------------------------------------
+            # A. Frozen conformal policies
+            # ------------------------------------------------
+
+            for row in model_thresholds.itertuples(
+                index=False
+            ):
+
+                cached = CONFORMAL_CACHE[
+                    row.Configuration_ID
+                ]
+
+                code = cached[
+                    "Set_Code"
+                ][mask]
+
+                decision = cached[
+                    "Decision"
+                ][mask]
+
+                metrics = conformal_metrics(
+
+                    y,
+
+                    code,
+
+                    decision,
+
+                    w
+
+                )
+
+                conformal_base = {
+
+                    **base,
+
+                    "Configuration_ID":
+                        row.Configuration_ID,
+
+                    "Probability_Scenario":
+                        row.Probability_Scenario,
+
+                    "Conformal_Method":
+                        row.Method,
+
+                    "Alpha":
+                        row.Alpha,
+
+                    "Target_Coverage":
+                        1 - row.Alpha
+
+                }
+
+                CONFORMAL_ROWS.append({
+
+                    **conformal_base,
+
+                    **metrics,
+
+                    "Coverage_Gap":
+
+                        metrics[
+                            "Empirical_Coverage"
+                        ] - (1 - row.Alpha),
+
+                    "Positive_Coverage_Shortfall":
+
+                        np.maximum(
+
+                            0,
+
+                            (1 - row.Alpha)
+
+                            -
+
+                            metrics[
+                                "Positive_Class_Coverage"
+                            ]
+
+                        ),
+
+                    "Negative_Coverage_Shortfall":
+
+                        np.maximum(
+
+                            0,
+
+                            (1 - row.Alpha)
+
+                            -
+
+                            metrics[
+                                "Negative_Class_Coverage"
+                            ]
+
+                        )
+
+                })
+
+                policies = {
+
+                    "Refer_Positive_Only":
+                        decision == 1,
+
+                    "Refer_Positive_And_Deferred":
+                        decision != 0
+
+                }
+
+                for policy, referral in policies.items():
+
+                    screening = screening_metrics(
+
+                        y,
+
+                        referral,
+
+                        w
+
+                    )
+
+                    screening_base = {
+
+                        **conformal_base,
+
+                        "Policy_Type":
+                            "Fixed_Conformal_Policy",
+
+                        "Referral_Policy":
+                            policy
+
+                    }
+
+                    SCREENING_ROWS.append({
+
+                        **screening_base,
+
+                        "Threshold_Probability":
+                            np.nan,
+
+                        **screening
+
+                    })
+
+                    for pt in SCREENING_THRESHOLDS:
+
+                        utility = clinical_utility(
+
+                            screening,
+
+                            sample_info[
+                                "Observed_Prevalence"
+                            ],
+
+                            pt
+
+                        )
+
+                        UTILITY_ROWS.append({
+
+                            **screening_base,
+
+                            **screening,
+
+                            **utility
+
+                        })
+
+            # ------------------------------------------------
+            # B. Probability-based screening
+            # ------------------------------------------------
+
+            for scenario in PROBABILITY_SCENARIOS:
+
+                p = temporal[
+
+                    f"{model}__{scenario}"
+
+                ].to_numpy(dtype=float)[mask]
+
+                for pt in SCREENING_THRESHOLDS:
+
+                    referral = p >= pt
+
+                    screening = screening_metrics(
+
+                        y,
+
+                        referral,
+
+                        w
+
+                    )
+
+                    screening_base = {
+
+                        **base,
+
+                        "Configuration_ID":
+                            None,
+
+                        "Probability_Scenario":
+                            scenario,
+
+                        "Conformal_Method":
+                            "Not_Applicable",
+
+                        "Alpha":
+                            np.nan,
+
+                        "Target_Coverage":
+                            np.nan,
+
+                        "Policy_Type":
+                            "Probability_Threshold",
+
+                        "Referral_Policy":
+                            "Refer_If_Probability_GE_Threshold"
+
+                    }
+
+                    SCREENING_ROWS.append({
+
+                        **screening_base,
+
+                        "Threshold_Probability":
+                            pt,
+
+                        **screening
+
+                    })
+
+                    utility = clinical_utility(
+
+                        screening,
+
+                        sample_info[
+                            "Observed_Prevalence"
+                        ],
+
+                        pt
+
+                    )
+
+                    UTILITY_ROWS.append({
+
+                        **screening_base,
+
+                        **screening,
+
+                        **utility
+
+                    })
+
+conformal = pd.DataFrame(
+    CONFORMAL_ROWS
+)
+
+screening = pd.DataFrame(
+    SCREENING_ROWS
+)
+
+utility = pd.DataFrame(
+    UTILITY_ROWS
+)
+
+print("Conformal configurations:", len(conformal))
+
+print("Screening configurations:", len(screening))
+
+print("Clinical utility configurations:", len(utility))
+
+
+# ============================================================
+# 17. REPRODUCE OVERALL CELL 27C AND 27D RESULTS
+# ============================================================
+
+print("\n[10/15] Reproducing previous overall results...")
+
+REPRODUCTION_ROWS = []
+
+
+def reproduce_metrics(
+
+    current,
+
+    previous,
+
+    keys,
+
+    metrics,
+
+    source,
+
+    tolerance=1e-8
+
+):
+
+    current = current.copy()
+    previous = previous.copy()
+
+    assert not current.duplicated(keys).any(), (
+        f"Duplicate current keys: {source}"
+    )
+
+    assert not previous.duplicated(keys).any(), (
+        f"Duplicate previous keys: {source}"
+    )
+
+    merged = current.merge(
+
+        previous,
+
+        on=keys,
+
+        how="left",
+
+        suffixes=("_Current", "_Previous"),
+
+        validate="one_to_one",
+
+        indicator=True
+
+    )
+
+    assert merged["_merge"].eq("both").all(), (
+        f"Unmatched configurations: {source}"
+    )
+
+    for metric in metrics:
+
+        a = merged[
+            f"{metric}_Current"
+        ].to_numpy(dtype=float)
+
+        b = merged[
+            f"{metric}_Previous"
+        ].to_numpy(dtype=float)
+
+        passed = np.isclose(
+
+            a,
+
+            b,
+
+            atol=tolerance,
+
+            rtol=0,
+
+            equal_nan=True
+
+        )
+
+        for i in range(len(merged)):
+
+            REPRODUCTION_ROWS.append({
+
+                "Source": source,
+
+                **{
+
+                    key: merged.iloc[i][key]
+
+                    for key in keys
+
+                },
+
+                "Metric": metric,
+
+                "Current_Value": a[i],
+
+                "Previous_Value": b[i],
+
+                "Absolute_Difference":
+                    abs(a[i] - b[i]),
+
+                "Passed":
+                    bool(passed[i])
+
+            })
+
+        check(
+
+            f"{source}: {metric} reproduction",
+
+            passed.all(),
+
+            f"{passed.sum()}/{len(passed)}"
+
+        )
+
+
+# Cell 27C performance
+
+report27C_path = verified_file(
+
+    checkpoint27C["Report_Path"],
+
+    checkpoint27C["Report_SHA256"]
+
+)
+
+previous_performance = pd.read_excel(
+
+    report27C_path,
+
+    sheet_name="Temporal_Performance"
+
+)
+
+previous_performance = previous_performance.rename(
+
+    columns={
+
+        "Scenario": "Probability_Scenario",
+
+        "Evaluation_Strategy": "Evaluation"
+
+    }
+
+)
+
+performance_keys = [
+
+    "Model_ID",
+
+    "Probability_Scenario",
+
+    "Evaluation"
+
+]
+
+performance_metrics_to_check = [
+
+    "AUROC",
+
+    "AUPRC",
+
+    "Brier_Score",
+
+    "ECE"
+
+]
+
+reproduce_metrics(
+
+    performance.loc[
+        performance["Grouping"].eq("Overall")
+    ][
+        performance_keys +
+        performance_metrics_to_check
+    ],
+
+    previous_performance[
+        performance_keys +
+        performance_metrics_to_check
+    ],
+
+    performance_keys,
+
+    performance_metrics_to_check,
+
+    "Cell27C"
+
+)
+
+
+# Cell 27D conformal results
+
+report27D_path = find_unique_file(
+
+    "27D_Temporal_Conformal_Prediction.xlsx",
+
+    BASE_DIR / "07_Results" / "Temporal_Validation"
+
+)
+
+if "Report_SHA256" in checkpoint27D:
+
+    verified_file(
+
+        report27D_path,
+
+        checkpoint27D["Report_SHA256"]
+
+    )
+
+previous_conformal = pd.read_excel(
+
+    report27D_path,
+
+    sheet_name="Temporal_Results"
+
+)
+
+previous_conformal = previous_conformal.rename(
+
+    columns={
+
+        "Method": "Conformal_Method",
+
+        "Scenario": "Probability_Scenario",
+
+        "Evaluation_Strategy": "Evaluation"
+
+    }
+
+)
+
+conformal_keys = [
+
+    "Model_ID",
+
+    "Probability_Scenario",
+
+    "Evaluation",
+
+    "Conformal_Method",
+
+    "Alpha"
+
+]
+
+conformal_metrics_to_check = [
+
+    "Empirical_Coverage",
+
+    "Positive_Class_Coverage",
+
+    "Negative_Class_Coverage",
+
+    "Deferral_Rate",
+
+    "Selective_Risk"
+
+]
+
+previous_conformal = previous_conformal.loc[
+
+    previous_conformal["Alpha"].isin(
+        ALPHA_LEVELS
+    )
+
+]
+
+reproduce_metrics(
+
+    conformal.loc[
+        conformal["Grouping"].eq("Overall")
+    ][
+        conformal_keys +
+        conformal_metrics_to_check
+    ],
+
+    previous_conformal[
+        conformal_keys +
+        conformal_metrics_to_check
+    ],
+
+    conformal_keys,
+
+    conformal_metrics_to_check,
+
+    "Cell27D"
+
+)
+
+
+# Cell 27E selective prediction results
+
+previous_selective = pd.read_excel(
+
+    report27E_path,
+
+    sheet_name="Conformal_Selective_Results"
+
+)
+
+previous_selective = previous_selective.loc[
+
+    previous_selective["Cycle"].astype(str).eq(
+        TEMPORAL_CYCLE
+    )
+
+    &
+
+    previous_selective["Alpha"].isin(
+        ALPHA_LEVELS
+    )
+
+]
+
+selective_metrics_to_check = [
+
+    "Decision_Coverage",
+
+    "Deferral_Rate",
+
+    "Selective_Risk",
+
+    "False_Negative_Rate_All_Positive",
+
+    "False_Positive_Rate_All_Negative"
+
+]
+
+reproduce_metrics(
+
+    conformal.loc[
+        conformal["Grouping"].eq("Overall")
+    ][
+        conformal_keys +
+        selective_metrics_to_check
+    ],
+
+    previous_selective[
+        conformal_keys +
+        selective_metrics_to_check
+    ],
+
+    conformal_keys,
+
+    selective_metrics_to_check,
+
+    "Cell27E_Selective"
+
+)
+
+reproduction_audit = pd.DataFrame(
+    REPRODUCTION_ROWS
+)
+
+print(
+
+    "Successful metric reproductions:",
+
+    reproduction_audit["Passed"].sum(),
+
+    "/",
+
+    len(reproduction_audit)
+
+)
+
+
+# ============================================================
+# 18. BETWEEN-GROUP DISPARITY ANALYSIS
+# ============================================================
+
+print("\n[11/15] Calculating between-group disparities...")
+
+
+def disparity_analysis(data, keys, metrics):
+
+    rows = []
+
+    filtered = data.loc[
+
+        data["Reliable_Group"]
+
+        &
+
+        ~data["Missing_Category"]
+
+        &
+
+        data["Grouping"].ne("Overall")
+
+    ].copy()
+
+    for config, group_data in filtered.groupby(
+
+        keys,
+
+        dropna=False,
+
+        sort=False
+
+    ):
+
+        if not isinstance(config, tuple):
+            config = (config,)
+
+        configuration = dict(
+            zip(keys, config)
+        )
+
+        for metric in metrics:
+
+            eligible = group_data.loc[
+
+                group_data[metric].notna()
+
+            ].copy()
+
+            if metric == "Selective_Risk":
+
+                eligible = eligible.loc[
+
+                    eligible[
+                        "Reliable_Selective_Risk"
+                    ]
+
+                ]
+
+            if len(eligible) < 2:
+                continue
+
+            minimum_index = eligible[
+                metric
+            ].idxmin()
+
+            maximum_index = eligible[
+                metric
+            ].idxmax()
+
+            minimum = float(
+
+                eligible.loc[
+                    minimum_index,
+                    metric
+                ]
+
+            )
+
+            maximum = float(
+
+                eligible.loc[
+                    maximum_index,
+                    metric
+                ]
+
+            )
+
+            ratio = (
+
+                minimum / maximum
+
+                if minimum >= 0 and maximum > 0
+
+                else np.nan
+
+            )
+
+            rows.append({
+
+                **configuration,
+
+                "Metric": metric,
+
+                "Eligible_Groups":
+                    len(eligible),
+
+                "Minimum_Group":
+
+                    eligible.loc[
+                        minimum_index,
+                        "Group"
+                    ],
+
+                "Maximum_Group":
+
+                    eligible.loc[
+                        maximum_index,
+                        "Group"
+                    ],
+
+                "Minimum_Value":
+                    minimum,
+
+                "Maximum_Value":
+                    maximum,
+
+                "Absolute_Disparity":
+                    maximum - minimum,
+
+                "Minimum_Maximum_Ratio":
+                    ratio,
+
+                "Descriptive_Only":
+                    True
+
+            })
+
+    return pd.DataFrame(rows)
+
+
+base_disparity_keys = [
+
+    "Model_ID",
+
+    "Probability_Scenario",
+
+    "Evaluation",
+
+    "Grouping",
+
+    "Group_Type"
+
+]
+
+performance_disparities = disparity_analysis(
+
+    performance,
+
+    base_disparity_keys,
+
+    [
+
+        "AUROC",
+
+        "AUPRC",
+
+        "Brier_Score",
+
+        "ECE",
+
+        "Mean_Prediction_Bias",
+
+        "Observed_Expected_Ratio"
+
+    ]
+
+)
+
+conformal_disparities = disparity_analysis(
+
+    conformal,
+
+    base_disparity_keys + [
+
+        "Conformal_Method",
+
+        "Alpha"
+
+    ],
+
+    [
+
+        "Empirical_Coverage",
+
+        "Positive_Class_Coverage",
+
+        "Negative_Class_Coverage",
+
+        "Deferral_Rate",
+
+        "Selective_Risk",
+
+        "False_Negative_Rate_All_Positive",
+
+        "False_Positive_Rate_All_Negative"
+
+    ]
+
+)
+
+screening_disparities = disparity_analysis(
+
+    screening,
+
+    base_disparity_keys + [
+
+        "Conformal_Method",
+
+        "Alpha",
+
+        "Policy_Type",
+
+        "Referral_Policy",
+
+        "Threshold_Probability"
+
+    ],
+
+    [
+
+        "Sensitivity",
+
+        "Specificity",
+
+        "False_Negative_Rate",
+
+        "False_Positive_Rate",
+
+        "Referral_Rate",
+
+        "PPV",
+
+        "NPV",
+
+        "Missed_Cases_Per_1000"
+
+    ]
+
+)
+
+utility_disparities = disparity_analysis(
+
+    utility,
+
+    base_disparity_keys + [
+
+        "Conformal_Method",
+
+        "Alpha",
+
+        "Policy_Type",
+
+        "Referral_Policy",
+
+        "Threshold_Probability"
+
+    ],
+
+    [
+
+        "Net_Benefit",
+
+        "Net_Benefit_Above_Best_Default"
+
+    ]
+
+)
+
+print(
+    "Performance disparities:",
+    len(performance_disparities)
+)
+
+print(
+    "Conformal disparities:",
+    len(conformal_disparities)
+)
+
+print(
+    "Screening disparities:",
+    len(screening_disparities)
+)
+
+print(
+    "Clinical utility disparities:",
+    len(utility_disparities)
+)
+
+
+# ============================================================
+# 19. EQUALIZED ODDS DISPARITIES
+# ============================================================
+
+equalized_odds_keys = [
+
+    "Model_ID",
+
+    "Probability_Scenario",
+
+    "Evaluation",
+
+    "Grouping",
+
+    "Group_Type",
+
+    "Conformal_Method",
+
+    "Alpha",
+
+    "Policy_Type",
+
+    "Referral_Policy",
+
+    "Threshold_Probability"
+
+]
+
+eo_source = screening_disparities.loc[
+
+    screening_disparities["Metric"].isin([
+
+        "Sensitivity",
+
+        "False_Positive_Rate"
+
+    ])
+
+].copy()
+
+# Preserve NaN configuration fields during pivoting.
+
+eo_source["Alpha"] = (
+
+    eo_source["Alpha"].fillna(-1)
+
+)
+
+eo_source["Threshold_Probability"] = (
+
+    eo_source[
+        "Threshold_Probability"
+    ].fillna(-1)
+
+)
+
+equalized_odds = eo_source.pivot(
+
+    index=equalized_odds_keys,
+
+    columns="Metric",
+
+    values="Absolute_Disparity"
+
+).reset_index()
+
+equalized_odds = equalized_odds.rename(
+
+    columns={
+
+        "Sensitivity": "TPR_Disparity",
+
+        "False_Positive_Rate": "FPR_Disparity"
+
+    }
+
+)
+
+equalized_odds["Equalized_Odds_Gap"] = (
+
+    equalized_odds[
+
+        [
+
+            "TPR_Disparity",
+
+            "FPR_Disparity"
+
+        ]
+
+    ].max(
+
+        axis=1,
+
+        skipna=False
+
+    )
+
+)
+
+equalized_odds["Alpha"] = (
+
+    equalized_odds["Alpha"].replace(
+        -1,
+        np.nan
+    )
+
+)
+
+equalized_odds["Threshold_Probability"] = (
+
+    equalized_odds[
+        "Threshold_Probability"
+    ].replace(
+        -1,
+        np.nan
+    )
+
+)
+
+equalized_odds["Descriptive_Only"] = True
+
+
+# ============================================================
+# 20. PRIMARY ANALYSIS TABLES
+# ============================================================
+
+def primary_filter(data):
+
+    mask = (
+
+        data["Model_ID"].isin(
+            PRIMARY_MODELS
+        )
+
+        &
+
+        data["Probability_Scenario"].eq(
+            PRIMARY_SCENARIO
+        )
+
+        &
+
+        data["Evaluation"].eq(
+            PRIMARY_EVALUATION
+        )
+
+        &
+
+        data["Grouping"].isin(
+            PRIMARY_GROUPINGS
+        )
+
+    )
+
+    if "Alpha" in data.columns:
+
+        mask &= (
+
+            data["Alpha"].isna()
+
+            |
+
+            np.isclose(
+
+                data["Alpha"].fillna(-1),
+
+                PRIMARY_ALPHA
+
+            )
+
+        )
+
+    return data.loc[mask].copy()
+
+
+primary_performance = primary_filter(
+    performance
+)
+
+primary_conformal = primary_filter(
+    conformal
+)
+
+primary_screening = primary_filter(
+    screening
+)
+
+primary_utility = primary_filter(
+    utility
+)
+
+primary_performance_disparities = primary_filter(
+    performance_disparities
+)
+
+primary_conformal_disparities = primary_filter(
+    conformal_disparities
+)
+
+primary_screening_disparities = primary_filter(
+    screening_disparities
+)
+
+primary_utility_disparities = primary_filter(
+    utility_disparities
+)
+
+primary_equalized_odds = primary_filter(
+    equalized_odds
+)
+
+
+# ============================================================
+# 21. M2 VS M4 PAIRED SUBGROUP COMPARISONS
+# ============================================================
+
+comparison_keys = [
+
+    "Grouping",
+
+    "Group",
+
+    "Group_Type",
+
+    "Probability_Scenario",
+
+    "Evaluation"
+
+]
+
+comparison_metrics = [
+
+    "AUROC",
+
+    "AUPRC",
+
+    "Brier_Score",
+
+    "ECE",
+
+    "Mean_Prediction_Bias"
+
+]
+
+m2 = primary_performance.loc[
+
+    primary_performance["Model_ID"].eq("M2")
+
+]
+
+m4 = primary_performance.loc[
+
+    primary_performance["Model_ID"].eq("M4")
+
+]
+
+paired_comparison = m2[
+
+    comparison_keys +
+
+    comparison_metrics +
+
+    [
+
+        "N",
+
+        "Reliable_Group"
+
+    ]
+
+].merge(
+
+    m4[
+
+        comparison_keys +
+
+        comparison_metrics +
+
+        [
+
+            "N",
+
+            "Reliable_Group"
+
+        ]
+
+    ],
+
+    on=comparison_keys,
+
+    suffixes=("_M2", "_M4"),
+
+    validate="one_to_one"
+
+)
+
+check(
+
+    "M2 and M4 common subgroup sample sizes",
+
+    paired_comparison["N_M2"].eq(
+
+        paired_comparison["N_M4"]
+
+    ).all()
+
+)
+
+for metric in comparison_metrics:
+
+    paired_comparison[
+
+        f"{metric}_Difference_M4_Minus_M2"
+
+    ] = (
+
+        paired_comparison[
+            f"{metric}_M4"
+        ]
+
+        -
+
+        paired_comparison[
+            f"{metric}_M2"
+        ]
+
+    )
+
+paired_comparison[
+    "Formal_Inference_Performed"
+] = False
+
+
+# ============================================================
+# 22. MARGINAL VS MONDRIAN COMPARISONS
+# ============================================================
+
+method_keys = [
+
+    "Model_ID",
+
+    "Probability_Scenario",
+
+    "Evaluation",
+
+    "Grouping",
+
+    "Group",
+
+    "Alpha"
+
+]
+
+method_metrics = [
+
+    "Empirical_Coverage",
+
+    "Positive_Class_Coverage",
+
+    "Negative_Class_Coverage",
+
+    "Deferral_Rate",
+
+    "Selective_Risk",
+
+    "False_Negative_Rate_All_Positive"
+
+]
+
+marginal = primary_conformal.loc[
+
+    primary_conformal[
+        "Conformal_Method"
+    ].eq("Marginal")
+
+]
+
+mondrian = primary_conformal.loc[
+
+    primary_conformal[
+        "Conformal_Method"
+    ].eq("Mondrian")
+
+]
+
+method_comparison = marginal[
+
+    method_keys + method_metrics
+
+].merge(
+
+    mondrian[
+
+        method_keys + method_metrics
+
+    ],
+
+    on=method_keys,
+
+    suffixes=("_Marginal", "_Mondrian"),
+
+    validate="one_to_one"
+
+)
+
+for metric in method_metrics:
+
+    method_comparison[
+
+        f"{metric}_Mondrian_Minus_Marginal"
+
+    ] = (
+
+        method_comparison[
+            f"{metric}_Mondrian"
+        ]
+
+        -
+
+        method_comparison[
+            f"{metric}_Marginal"
+        ]
+
+    )
+
+
+# ============================================================
+# 23. COVERAGE SHORTFALL ANALYSIS
+# ============================================================
+
+coverage_shortfall = primary_conformal[[
+
+    "Model_ID",
+
+    "Grouping",
+
+    "Group",
+
+    "Conformal_Method",
+
+    "Alpha",
+
+    "N",
+
+    "Positive_N",
+
+    "Negative_N",
+
+    "Kish_ESS",
+
+    "Reliable_Group",
+
+    "Target_Coverage",
+
+    "Empirical_Coverage",
+
+    "Positive_Class_Coverage",
+
+    "Negative_Class_Coverage",
+
+    "Positive_Coverage_Shortfall",
+
+    "Negative_Coverage_Shortfall"
+
+]].copy()
+
+coverage_shortfall[
+    "Marginal_Coverage_Shortfall"
+] = np.maximum(
+
+    0,
+
+    coverage_shortfall["Target_Coverage"]
+
+    -
+
+    coverage_shortfall["Empirical_Coverage"]
+
+)
+
+coverage_shortfall[
+    "Both_Classes_Meet_Target"
+] = (
+
+    (
+
+        coverage_shortfall[
+            "Positive_Class_Coverage"
+        ]
+
+        >=
+
+        coverage_shortfall[
+            "Target_Coverage"
+        ]
+
+    )
+
+    &
+
+    (
+
+        coverage_shortfall[
+            "Negative_Class_Coverage"
+        ]
+
+        >=
+
+        coverage_shortfall[
+            "Target_Coverage"
+        ]
+
+    )
+
+)
+
+coverage_shortfall[
+    "Coverage_Guarantee_Claimed"
+] = False
+
+
+# ============================================================
+# 24. INTERSECTIONAL ANALYSIS
+# ============================================================
+
+intersectional_performance = performance.loc[
+
+    performance["Grouping"].isin(
+        INTERSECTIONAL_GROUPINGS
+    )
+
+].copy()
+
+intersectional_conformal = conformal.loc[
+
+    conformal["Grouping"].isin(
+        INTERSECTIONAL_GROUPINGS
+    )
+
+].copy()
+
+intersectional_screening = screening.loc[
+
+    screening["Grouping"].isin(
+        INTERSECTIONAL_GROUPINGS
+    )
+
+].copy()
+
+intersectional_utility = utility.loc[
+
+    utility["Grouping"].isin(
+        INTERSECTIONAL_GROUPINGS
+    )
+
+].copy()
+
+
+# ============================================================
+# 25. SUBGROUP CONSISTENCY AUDIT
+# ============================================================
+
+print("\n[12/15] Performing subgroup consistency audits...")
+
+CONSISTENCY_ROWS = []
+
+for model in MODELS:
+
+    for evaluation in EVALUATIONS:
+
+        domain, w, weight_name = (
+
+            DOMAIN_CACHE[(model, evaluation)]
+
+        )
+
+        for grouping in GROUPINGS:
+
+            group_values = subgroups[
+                grouping
+            ].astype(str).to_numpy()
+
+            total_n = 0
+            total_positive = 0
+            total_weight = 0.0
+
+            for group in np.unique(group_values):
+
+                mask = (
+
+                    domain
+
+                    &
+
+                    (group_values == group)
+
+                )
+
+                total_n += int(mask.sum())
+
+                total_positive += int(
+                    y_all[mask].sum()
+                )
+
+                total_weight += float(
+                    w[mask].sum()
+                )
+
+            n_matches = (
+
+                total_n == int(domain.sum())
+
+            )
+
+            positive_matches = (
+
+                total_positive ==
+
+                int(y_all[domain].sum())
+
+            )
+
+            weight_matches = np.isclose(
+
+                total_weight,
+
+                w[domain].sum(),
+
+                rtol=1e-12,
+
+                atol=1e-6
+
+            )
+
+            CONSISTENCY_ROWS.append({
+
+                "Model_ID": model,
+
+                "Evaluation": evaluation,
+
+                "Grouping": grouping,
+
+                "Domain_N":
+                    int(domain.sum()),
+
+                "Subgroup_Total_N":
+                    total_n,
+
+                "N_Matches":
+                    n_matches,
+
+                "Positive_N_Matches":
+                    positive_matches,
+
+                "Weight_Sum_Matches":
+                    weight_matches,
+
+                "Passed":
+
+                    n_matches
+
+                    and positive_matches
+
+                    and weight_matches
+
+            })
+
+consistency_audit = pd.DataFrame(
+    CONSISTENCY_ROWS
+)
+
+check(
+
+    "All subgroup partition consistency checks",
+
+    consistency_audit["Passed"].all()
+
+)
+
+check(
+
+    "Conformal decision coverage and deferral sum",
+
+    np.allclose(
+
+        conformal["Decision_Coverage"]
+
+        +
+
+        conformal["Deferral_Rate"],
+
+        1.0,
+
+        atol=1e-10
+
+    )
+
+)
+
+check(
+
+    "Conformal set composition sums to one",
+
+    np.allclose(
+
+        conformal["Singleton_Rate"]
+
+        +
+
+        conformal["Ambiguous_Set_Rate"]
+
+        +
+
+        conformal["Empty_Set_Rate"],
+
+        1.0,
+
+        atol=1e-10
+
+    )
+
+)
+
+check(
+
+    "Screening sensitivity and FNR consistency",
+
+    np.allclose(
+
+        screening["Sensitivity"].dropna()
+
+        +
+
+        screening["False_Negative_Rate"].dropna(),
+
+        1.0,
+
+        atol=1e-10
+
+    )
+
+)
+
+check(
+
+    "Screening specificity and FPR consistency",
+
+    np.allclose(
+
+        screening["Specificity"].dropna()
+
+        +
+
+        screening["False_Positive_Rate"].dropna(),
+
+        1.0,
+
+        atol=1e-10
+
+    )
+
+)
+
+check(
+
+    "No negative disparity values",
+
+    all(
+
+        table["Absolute_Disparity"].ge(0).all()
+
+        for table in [
+
+            performance_disparities,
+
+            conformal_disparities,
+
+            screening_disparities,
+
+            utility_disparities
+
+        ]
+
+    )
+
+)
+
+print("Subgroup consistency checks passed.")
+
+
+# ============================================================
+# 26. PUBLICATION FIGURES
+# ============================================================
+
+print("\n[13/15] Generating publication figures...")
+
+plt.rcParams.update({
+
+    "font.family": "DejaVu Sans",
+
+    "font.size": 11,
+
+    "axes.titlesize": 13,
+
+    "axes.labelsize": 11,
+
+    "figure.dpi": 150,
+
+    "savefig.dpi": 300,
+
+    "axes.spines.top": False,
+
+    "axes.spines.right": False
+
+})
+
+FIGURE_REGISTRY = []
+
+
+def save_figure(fig, name):
+
+    png = FIGURE_DIR / f"{name}.png"
+
+    pdf = FIGURE_DIR / f"{name}.pdf"
+
+    fig.savefig(
+
+        png,
+
+        dpi=300,
+
+        bbox_inches="tight"
+
+    )
+
+    fig.savefig(
+
+        pdf,
+
+        bbox_inches="tight"
+
+    )
+
+    FIGURE_REGISTRY.append({
+
+        "Figure": name,
+
+        "PNG_Path": relative_path(png),
+
+        "PDF_Path": relative_path(pdf),
+
+        "PNG_SHA256": sha256_file(png),
+
+        "PDF_SHA256": sha256_file(pdf)
+
+    })
+
+    plt.show()
+
+    plt.close(fig)
+
+
+def grouped_bar_plot(
+
+    data,
+
+    metric,
+
+    series_column,
+
+    title,
+
+    ylabel,
+
+    filename,
+
+    target=None
+
+):
+
+    data = data.loc[
+
+        data["Reliable_Group"]
+
+        &
+
+        ~data["Missing_Category"]
+
+    ].copy()
+
+    if metric == "Selective_Risk":
+
+        data = data.loc[
+
+            data["Reliable_Selective_Risk"]
+
+        ]
+
+    data["Group_Label"] = (
+
+        data["Grouping"].astype(str)
+
+        + ": " +
+
+        data["Group"].astype(str)
+
+    )
+
+    pivot = data.pivot(
+
+        index="Group_Label",
+
+        columns=series_column,
+
+        values=metric
+
+    )
+
+    if pivot.empty:
+        return
+
+    fig, ax = plt.subplots(
+
+        figsize=(10, max(4, len(pivot) * 0.45))
+
+    )
+
+    pivot.plot(
+
+        kind="barh",
+
+        ax=ax,
+
+        width=0.75
+
+    )
+
+    if target is not None:
+
+        ax.axvline(
+
+            target,
+
+            linestyle="--",
+
+            color="black",
+
+            linewidth=1.2,
+
+            label="Target"
+
+        )
+
+    ax.set_title(title)
+
+    ax.set_xlabel(ylabel)
+
+    ax.set_ylabel("")
+
+    ax.grid(
+
+        axis="x",
+
+        alpha=0.2
+
+    )
+
+    ax.legend(
+
+        loc="best",
+
+        frameon=False
+
+    )
+
+    fig.tight_layout()
+
+    save_figure(fig, filename)
+
+
+# Predictive performance figures
+
+for metric, ylabel in [
+
+    ("AUROC", "AUROC"),
+
+    ("AUPRC", "Average precision"),
+
+    ("Brier_Score", "Brier score"),
+
+    ("ECE", "Expected calibration error")
+
+]:
+
+    grouped_bar_plot(
+
+        primary_performance,
+
+        metric,
+
+        "Model_ID",
+
+        f"Temporal subgroup {ylabel}",
+
+        ylabel,
+
+        f"Figure_27F_{metric}_By_Subgroup"
+
+    )
+
+
+# Conformal figures
+
+for model in PRIMARY_MODELS:
+
+    plot_data = primary_conformal.loc[
+
+        primary_conformal["Model_ID"].eq(
+            model
+        )
+
+    ]
+
+    for metric, ylabel, target in [
+
+        (
+
+            "Empirical_Coverage",
+
+            "Overall conformal coverage",
+
+            0.90
+
+        ),
+
+        (
+
+            "Positive_Class_Coverage",
+
+            "Positive-class coverage",
+
+            0.90
+
+        ),
+
+        (
+
+            "Deferral_Rate",
+
+            "Deferral rate",
+
+            None
+
+        ),
+
+        (
+
+            "Selective_Risk",
+
+            "Selective risk",
+
+            None
+
+        )
+
+    ]:
+
+        grouped_bar_plot(
+
+            plot_data,
+
+            metric,
+
+            "Conformal_Method",
+
+            f"{model}: {ylabel} by subgroup",
+
+            ylabel,
+
+            f"Figure_27F_{model}_{metric}",
+
+            target
+
+        )
+
+
+# Clinical screening figures at illustrative pt=0.10
+
+for model in PRIMARY_MODELS:
+
+    plot_data = primary_utility.loc[
+
+        primary_utility["Model_ID"].eq(model)
+
+        &
+
+        np.isclose(
+
+            primary_utility[
+                "Threshold_Probability"
+            ],
+
+            0.10
+
+        )
+
+        &
+
+        primary_utility["Referral_Policy"].isin([
+
+            "Refer_Positive_And_Deferred",
+
+            "Refer_If_Probability_GE_Threshold"
+
+        ])
+
+    ].copy()
+
+    plot_data["Strategy"] = np.where(
+
+        plot_data["Policy_Type"].eq(
+            "Probability_Threshold"
+        ),
+
+        "Probability-based",
+
+        plot_data["Conformal_Method"]
+
+    )
+
+    for metric, ylabel in [
+
+        ("Sensitivity", "Screening sensitivity"),
+
+        ("Referral_Rate", "Referral rate"),
+
+        ("Net_Benefit", "Net benefit")
+
+    ]:
+
+        grouped_bar_plot(
+
+            plot_data,
+
+            metric,
+
+            "Strategy",
+
+            f"{model}: {ylabel} at pt=0.10",
+
+            ylabel,
+
+            f"Figure_27F_{model}_{metric}_Clinical"
+
+        )
+
+figure_registry = pd.DataFrame(
+    FIGURE_REGISTRY
+)
+
+print("Publication figures:", len(figure_registry))
+
+
+# ============================================================
+# 27. METHODOLOGICAL NOTES
+# ============================================================
+
+methodological_notes = pd.DataFrame([
+
+    {
+
+        "Topic": "Temporal evaluation",
+
+        "Description":
+
+            "Independent temporal evaluation of frozen "
+            "models using NHANES 2021-2023."
+
+    },
+
+    {
+
+        "Topic": "Primary outcome",
+
+        "Description":
+
+            "Albuminuria defined as UACR >= 30 mg/g. "
+            "Single-measure albuminuria does not establish "
+            "confirmed chronic kidney disease."
+
+    },
+
+    {
+
+        "Topic": "Primary models",
+
+        "Description":
+
+            "M2 and M4 retained as frozen primary models."
+
+    },
+
+    {
+
+        "Topic": "Primary evaluation",
+
+        "Description":
+
+            "Common phlebotomy-weighted eligible domain "
+            "for comparable model-specific subgroup estimates."
+
+    },
+
+    {
+
+        "Topic": "Survey design",
+
+        "Description":
+
+            "Survey-weighted point estimates are reported. "
+            "Design-adjusted uncertainty intervals and "
+            "formal inference are deferred to Cell 27H."
+
+    },
+
+    {
+
+        "Topic": "Minimum subgroup size",
+
+        "Description":
+
+            "Minimum N=100, positive N=20, negative N=20. "
+            "Weighted Kish ESS >=50 is used as an additional "
+            "descriptive reliability criterion."
+
+    },
+
+    {
+
+        "Topic": "Selective risk reliability",
+
+        "Description":
+
+            "Minimum accepted N=30 and accepted Kish ESS=30. "
+            "Sparse estimates are retained for audit but "
+            "excluded from selective-risk disparity summaries."
+
+    },
+
+    {
+
+        "Topic": "Missing subgroup information",
+
+        "Description":
+
+            "Missing categories are retained for descriptive "
+            "assessment but excluded from disparity calculations."
+
+    },
+
+    {
+
+        "Topic": "Subgroup coverage",
+
+        "Description":
+
+            "Overall and class-specific conformal coverage "
+            "are empirical estimates. No subgroup coverage "
+            "guarantee is asserted."
+
+    },
+
+    {
+
+        "Topic": "Temporal distribution shift",
+
+        "Description":
+
+            "Exchangeability between calibration and temporal "
+            "test samples is not assumed."
+
+    },
+
+    {
+
+        "Topic": "Equalized odds",
+
+        "Description":
+
+            "Maximum of the between-group TPR and FPR ranges "
+            "for the same referral policy and evaluation domain."
+
+    },
+
+    {
+
+        "Topic": "Clinical utility",
+
+        "Description":
+
+            "Net benefit uses all eligible subgroup participants "
+            "as the denominator. Deferred cases are referred "
+            "under the primary conformal referral policy."
+
+    },
+
+    {
+
+        "Topic": "Thresholds",
+
+        "Description":
+
+            "Fixed screening thresholds from 0.05 to 0.30 "
+            "in increments of 0.05 are evaluated. "
+            "No temporal threshold optimization is performed."
+
+    },
+
+    {
+
+        "Topic": "Clinical interpretation",
+
+        "Description":
+
+            "Thresholds are illustrative and require clinical "
+            "justification before deployment."
+
+    },
+
+    {
+
+        "Topic": "Disparity interpretation",
+
+        "Description":
+
+            "Between-group disparities are descriptive and "
+            "do not establish discrimination, causal effects, "
+            "or statistical significance."
+
+    },
+
+    {
+
+        "Topic": "Intersectional analysis",
+
+        "Description":
+
+            "Age-by-sex and race-by-sex analyses are exploratory "
+            "and may contain sparse subgroups."
+
+    },
+
+    {
+
+        "Topic": "Fairness intervention",
+
+        "Description":
+
+            "No subgroup-specific threshold tuning, recalibration, "
+            "model retraining, or fairness optimization is performed."
+
+    },
+
+    {
+
+        "Topic": "Target population",
+
+        "Description":
+
+            "Estimates are conditional on observed UACR and "
+            "applicable survey-weight eligibility. Outcome "
+            "nonresponse may limit population generalizability."
+
+    }
+
+])
+
+
+# ============================================================
+# 28. SAVE COMPLETE ANALYTICAL ARTIFACTS
+# ============================================================
+
+print("\n[14/15] Saving complete analytical artifacts...")
+
+ARTIFACT_TABLES = {
+
+    "Subgroup_Registry":
+        subgroup_registry,
+
+    "Probability_Performance":
+        performance,
+
+    "Conformal_Fairness":
+        conformal,
+
+    "Screening_Fairness":
+        screening,
+
+    "Clinical_Utility":
+        utility,
+
+    "Performance_Disparities":
+        performance_disparities,
+
+    "Conformal_Disparities":
+        conformal_disparities,
+
+    "Screening_Disparities":
+        screening_disparities,
+
+    "Utility_Disparities":
+        utility_disparities,
+
+    "Equalized_Odds":
+        equalized_odds,
+
+    "Participant_Subgroups":
+        subgroups,
+
+    "Metric_Reproduction":
+        reproduction_audit,
+
+    "Subgroup_Consistency":
+        consistency_audit
+
+}
+
+OUTPUT_ARTIFACT_ROWS = []
+
+for name, table in ARTIFACT_TABLES.items():
+
+    path = (
+
+        ARTIFACT_DIR /
+
+        f"Cell27F_{name}.parquet"
+
+    )
+
+    table.to_parquet(
+
+        path,
+
+        index=False
+
+    )
+
+    OUTPUT_ARTIFACT_ROWS.append({
+
+        "Artifact": name,
+
+        "Path": relative_path(path),
+
+        "SHA256": sha256_file(path),
+
+        "Rows": len(table),
+
+        "Columns": len(table.columns)
+
+    })
+
+output_artifact_registry = pd.DataFrame(
+
+    OUTPUT_ARTIFACT_ROWS
+
+)
+
+display(output_artifact_registry)
+
+
+# ============================================================
+# 29. SUMMARY TABLE
+# ============================================================
+
+summary = pd.DataFrame([
+
+    ("Version", VERSION),
+
+    ("Temporal_Cycle", TEMPORAL_CYCLE),
+
+    ("Temporal_N", len(temporal)),
+
+    ("Temporal_Positive_N", int(y_all.sum())),
+
+    ("Common_Weighted_N", 5680),
+
+    ("Models_Evaluated", len(MODELS)),
+
+    ("Primary_Models", ", ".join(PRIMARY_MODELS)),
+
+    ("Probability_Scenarios", len(PROBABILITY_SCENARIOS)),
+
+    ("Evaluation_Strategies", len(EVALUATIONS)),
+
+    ("Subgroup_Groupings", len(GROUPINGS) - 1),
+
+    ("Subgroup_Categories", len(GROUP_MASKS) - 1),
+
+    ("Probability_Performance_Configurations", len(performance)),
+
+    ("Conformal_Configurations", len(conformal)),
+
+    ("Screening_Configurations", len(screening)),
+
+    ("Clinical_Utility_Configurations", len(utility)),
+
+    ("Performance_Disparities", len(performance_disparities)),
+
+    ("Conformal_Disparities", len(conformal_disparities)),
+
+    ("Screening_Disparities", len(screening_disparities)),
+
+    ("Clinical_Utility_Disparities", len(utility_disparities)),
+
+    ("Frozen_Artifacts_Verified", len(frozen_audit)),
+
+    ("Metric_Reproduction_Checks", len(reproduction_audit)),
+
+    ("Metric_Reproduction_Passed", int(reproduction_audit["Passed"].sum())),
+
+    ("Subgroup_Consistency_Checks", len(consistency_audit)),
+
+    ("Subgroup_Consistency_Passed", int(consistency_audit["Passed"].sum())),
+
+    ("Publication_Figures", len(figure_registry)),
+
+    ("Base_Models_Retrained", False),
+
+    ("Calibrators_Refitted", False),
+
+    ("Conformal_Thresholds_Refitted", False),
+
+    ("Subgroup_Threshold_Optimization", False),
+
+    ("Formal_Inference_Performed", False),
+
+    ("Final_Protocol_Locked", True)
+
+], columns=["Item", "Result"])
+
+
+# ============================================================
+# 30. EXCEL REPORT
+# ============================================================
+
+validation_table = pd.DataFrame(
+    VALIDATION_LOG
+)
+
+REPORT_TABLES = {
+
+    "Summary":
+        summary,
+
+    "Subgroup_Registry":
+        subgroup_registry,
+
+    "All_Probability_Performance":
+        performance,
+
+    "All_Conformal_Fairness":
+        conformal,
+
+    "All_Screening_Fairness":
+        screening,
+
+    "All_Clinical_Utility":
+        utility,
+
+    "Performance_Disparities":
+        performance_disparities,
+
+    "Conformal_Disparities":
+        conformal_disparities,
+
+    "Screening_Disparities":
+        screening_disparities,
+
+    "Clinical_Utility_Disparities":
+        utility_disparities,
+
+    "Primary_Performance":
+        primary_performance,
+
+    "Primary_Conformal":
+        primary_conformal,
+
+    "Primary_Screening":
+        primary_screening,
+
+    "Primary_Clinical_Utility":
+        primary_utility,
+
+    "Primary_Performance_Gaps":
+        primary_performance_disparities,
+
+    "Primary_Conformal_Gaps":
+        primary_conformal_disparities,
+
+    "Primary_Screening_Gaps":
+        primary_screening_disparities,
+
+    "Primary_Utility_Gaps":
+        primary_utility_disparities,
+
+    "M2_vs_M4_Subgroups":
+        paired_comparison,
+
+    "Marginal_vs_Mondrian":
+        method_comparison,
+
+    "Coverage_Shortfall":
+        coverage_shortfall,
+
+    "Equalized_Odds":
+        equalized_odds,
+
+    "Primary_Equalized_Odds":
+        primary_equalized_odds,
+
+    "Intersectional_Performance":
+        intersectional_performance,
+
+    "Intersectional_Conformal":
+        intersectional_conformal,
+
+    "Intersectional_Screening":
+        intersectional_screening,
+
+    "Intersectional_Utility":
+        intersectional_utility,
+
+    "Evaluation_Domains":
+        domain_table,
+
+    "Metric_Reproduction":
+        reproduction_audit,
+
+    "Frozen_Decision_Audit":
+        decision_audit,
+
+    "Subgroup_Consistency":
+        consistency_audit,
+
+    "Frozen_Artifact_Audit":
+        frozen_audit,
+
+    "Automated_Validation":
+        validation_table,
+
+    "Output_Artifact_Registry":
+        output_artifact_registry,
+
+    "Figure_Registry":
+        figure_registry,
+
+    "Methodological_Notes":
+        methodological_notes
+
+}
+
+REPORT_PATH = (
+
+    RESULT_DIR /
+
+    "27F_Temporal_Subgroup_Fairness_and_Equity.xlsx"
+
+)
+
+# Full tables remain available in Parquet and CSV.
+# Limit large Excel sheets to primary and overall
+# configurations to avoid excessive workbook size.
+
+EXCEL_ROW_LIMIT = 100000
+
+EXCEL_EXPORT_LOG = []
+
+with pd.ExcelWriter(
+
+    REPORT_PATH,
+
+    engine="openpyxl"
+
+) as writer:
+
+    for sheet, table in REPORT_TABLES.items():
+
+        export = table.copy()
+
+        export_scope = "Complete"
+
+        if len(export) > EXCEL_ROW_LIMIT:
+
+            if "Model_ID" in export.columns:
+
+                export = export.loc[
+
+                    export["Model_ID"].isin(
+                        PRIMARY_MODELS
+                    )
+
+                ]
+
+            if "Probability_Scenario" in export.columns:
+
+                export = export.loc[
+
+                    export["Probability_Scenario"].eq(
+                        PRIMARY_SCENARIO
+                    )
+
+                ]
+
+            if "Evaluation" in export.columns:
+
+                export = export.loc[
+
+                    export["Evaluation"].eq(
+                        PRIMARY_EVALUATION
+                    )
+
+                ]
+
+            export_scope = "Primary configurations"
+
+        if len(export) > EXCEL_ROW_LIMIT:
+
+            export = export.head(
+                EXCEL_ROW_LIMIT
+            )
+
+            export_scope += "; first 100000 rows"
+
+        export.to_excel(
+
+            writer,
+
+            sheet_name=sheet[:31],
+
+            index=False
+
+        )
+
+        EXCEL_EXPORT_LOG.append({
+
+            "Sheet": sheet[:31],
+
+            "Complete_Rows": len(table),
+
+            "Exported_Rows": len(export),
+
+            "Export_Scope": export_scope
+
+        })
+
+        # Save complete CSV regardless of Excel size.
+
+        table.to_csv(
+
+            RESULT_DIR /
+
+            f"Cell27F_{sheet}.csv",
+
+            index=False
+
+        )
+
+    pd.DataFrame(
+
+        EXCEL_EXPORT_LOG
+
+    ).to_excel(
+
+        writer,
+
+        sheet_name="Excel_Export_Manifest",
+
+        index=False
+
+    )
+
+    # Basic workbook formatting.
+
+    from openpyxl.styles import (
+
+        Font,
+
+        PatternFill,
+
+        Alignment
+
+    )
+
+    for ws in writer.book.worksheets:
+
+        ws.freeze_panes = "A2"
+
+        ws.auto_filter.ref = ws.dimensions
+
+        for cell in ws[1]:
+
+            cell.font = Font(
+
+                bold=True,
+
+                color="FFFFFF"
+
+            )
+
+            cell.fill = PatternFill(
+
+                "solid",
+
+                fgColor="244062"
+
+            )
+
+            cell.alignment = Alignment(
+
+                vertical="center",
+
+                wrap_text=True
+
+            )
+
+        ws.row_dimensions[1].height = 30
+
+        for column_cells in ws.iter_cols(
+
+            min_row=1,
+
+            max_row=min(ws.max_row, 30)
+
+        ):
+
+            max_length = max(
+
+                len(str(cell.value))
+
+                if cell.value is not None
+
+                else 0
+
+                for cell in column_cells
+
+            )
+
+            ws.column_dimensions[
+
+                column_cells[0].column_letter
+
+            ].width = min(
+
+                max(max_length + 2, 12),
+
+                45
+
+            )
+
+print("Excel report saved.")
+
+
+# ============================================================
+# 31. SAVE FAIRNESS ANALYSIS REGISTRY
+# ============================================================
+
+FAIRNESS_REGISTRY_PATH = (
+
+    RESULT_DIR /
+
+    "Temporal_Subgroup_Fairness_Registry.json"
+
+)
+
+fairness_registry = {
+
+    "Version": VERSION,
+
+    "Temporal_Cycle": TEMPORAL_CYCLE,
+
+    "Models": MODELS,
+
+    "Primary_Models": PRIMARY_MODELS,
+
+    "Probability_Scenarios":
+        PROBABILITY_SCENARIOS,
+
+    "Primary_Probability_Scenario":
+        PRIMARY_SCENARIO,
+
+    "Evaluation_Strategies":
+        EVALUATIONS,
+
+    "Primary_Evaluation":
+        PRIMARY_EVALUATION,
+
+    "Primary_Groupings":
+        PRIMARY_GROUPINGS,
+
+    "All_Groupings":
+        GROUPINGS,
+
+    "Intersectional_Groupings":
+        INTERSECTIONAL_GROUPINGS,
+
+    "Conformal_Methods":
+        CONFORMAL_METHODS,
+
+    "Alpha_Levels":
+        ALPHA_LEVELS,
+
+    "Primary_Alpha":
+        PRIMARY_ALPHA,
+
+    "Screening_Thresholds":
+        SCREENING_THRESHOLDS,
+
+    "Minimum_Group_N":
+        MIN_GROUP_N,
+
+    "Minimum_Positive_N":
+        MIN_POSITIVE_N,
+
+    "Minimum_Negative_N":
+        MIN_NEGATIVE_N,
+
+    "Minimum_Weighted_ESS":
+        MIN_WEIGHTED_ESS,
+
+    "Minimum_Singleton_N":
+        MIN_SINGLETON_N,
+
+    "Minimum_Singleton_ESS":
+        MIN_SINGLETON_ESS,
+
+    "Source_Evaluation_Data_SHA256":
+
+        sha256_file(evaluation_path),
+
+    "Source_Decisions_SHA256":
+
+        sha256_file(decision_path),
+
+    "Conformal_Registry_SHA256":
+
+        sha256_file(conformal_registry_path),
+
+    "Final_Protocol_SHA256":
+
+        sha256_file(protocol_path),
+
+    "Base_Models_Retrained":
+        False,
+
+    "Calibrators_Refitted":
+        False,
+
+    "Conformal_Thresholds_Refitted":
+        False,
+
+    "Threshold_Optimization_Performed":
+        False,
+
+    "Formal_Inference_Performed":
+        False,
+
+    "Subgroup_Coverage_Guarantee_Claimed":
+        False,
+
+    "Output_Artifacts":
+
+        output_artifact_registry.to_dict(
+            orient="records"
+        )
+
+}
+
+save_json(
+
+    fairness_registry,
+
+    FAIRNESS_REGISTRY_PATH
+
+)
+
+
+# ============================================================
+# 32. FINAL CHECKPOINT
+# ============================================================
+
+print("\n[15/15] Creating final checkpoint...")
+
+all_validation_passed = bool(
+
+    validation_table["Passed"].all()
+
+)
+
+all_reproduction_passed = bool(
+
+    reproduction_audit["Passed"].all()
+
+)
+
+all_consistency_passed = bool(
+
+    consistency_audit["Passed"].all()
+
+)
+
+all_frozen_passed = bool(
+
+    (
+
+        frozen_audit["Exists"]
+
+        &
+
+        frozen_audit["Hash_Matches"]
+
+        &
+
+        frozen_audit["Size_Matches"]
+
+    ).all()
+
+)
+
+cell27G_authorized = (
+
+    all_validation_passed
+
+    and all_reproduction_passed
+
+    and all_consistency_passed
+
+    and all_frozen_passed
+
+)
+
+CHECKPOINT_PATH = (
+
+    CHECKPOINT_DIR /
+
+    "Cell_27F_Checkpoint.json"
+
+)
+
+checkpoint = {
+
+    "Stage": "Cell_27F",
+
+    "Version": VERSION,
+
+    "Execution_Date_UTC":
+
+        datetime.now(
+            timezone.utc
+        ).isoformat(),
+
+    "Status":
+
+        "Completed"
+
+        if cell27G_authorized
+
+        else "Review_Required",
+
+    "All_Integrity_Checks_Passed":
+
+        all_frozen_passed,
+
+    "All_Unit_Tests_Passed":
+
+        bool(
+
+            validation_table.loc[
+
+                validation_table["Check"]
+
+                .str.contains("unit test"),
+
+                "Passed"
+
+            ].all()
+
+        ),
+
+    "All_Automated_Validation_Checks_Passed":
+
+        all_validation_passed,
+
+    "All_Previous_Metric_Reproduction_Checks_Passed":
+
+        all_reproduction_passed,
+
+    "All_Subgroup_Consistency_Checks_Passed":
+
+        all_consistency_passed,
+
+    "Temporal_Test_Loaded": True,
+
+    "Temporal_Outcomes_Loaded": True,
+
+    "Independent_Performance_Evaluated": True,
+
+    "Temporal_Subgroup_Fairness_Evaluated": True,
+
+    "Temporal_Clinical_Equity_Evaluated": True,
+
+    "Temporal_Cohort_N": len(temporal),
+
+    "Common_Weighted_Comparison_N": 5680,
+
+    "Models_Evaluated": MODELS,
+
+    "Primary_Models": PRIMARY_MODELS,
+
+    "Probability_Performance_Configurations":
+
+        len(performance),
+
+    "Conformal_Fairness_Configurations":
+
+        len(conformal),
+
+    "Screening_Fairness_Configurations":
+
+        len(screening),
+
+    "Clinical_Utility_Configurations":
+
+        len(utility),
+
+    "Metric_Reproduction_Checks":
+
+        len(reproduction_audit),
+
+    "Subgroup_Consistency_Checks":
+
+        len(consistency_audit),
+
+    "Frozen_Artifacts_Verified":
+
+        len(frozen_audit),
+
+    "Base_Models_Retrained": False,
+
+    "Preprocessing_Refitted": False,
+
+    "Calibrators_Refitted": False,
+
+    "Conformal_Thresholds_Refitted": False,
+
+    "Model_Selection_Changed": False,
+
+    "Calibration_Selection_Changed": False,
+
+    "Feature_Selection_Changed": False,
+
+    "Threshold_Optimization_Performed": False,
+
+    "Subgroup_Threshold_Optimization_Performed":
+
+        False,
+
+    "Formal_Statistical_Inference_Performed":
+
+        False,
+
+    "Original_Data_Modified": False,
+
+    "Frozen_Protocol_Modified": False,
+
+    "Final_Protocol_Locked": True,
+
+    "Temporal_Test_Access_Allowed": True,
+
+    "Cell27G_Authorized":
+
+        cell27G_authorized,
+
+    "Final_Protocol_SHA256":
+
+        sha256_file(protocol_path),
+
+    "Manifest_SHA256":
+
+        sha256_file(manifest_path),
+
+    "Fairness_Registry_Path":
+
+        relative_path(
+            FAIRNESS_REGISTRY_PATH
+        ),
+
+    "Fairness_Registry_SHA256":
+
+        sha256_file(
+            FAIRNESS_REGISTRY_PATH
+        ),
+
+    "Report_Path":
+
+        relative_path(REPORT_PATH),
+
+    "Report_SHA256":
+
+        sha256_file(REPORT_PATH),
+
+    "Excel_Worksheets":
+
+        len(REPORT_TABLES) + 1,
+
+    "Publication_Figures":
+
+        len(figure_registry),
+
+    "Execution_Minutes":
+
+        round(
+
+            (time.time() - START_TIME) / 60,
+
+            3
+
+        )
+
+}
+
+save_json(
+
+    checkpoint,
+
+    CHECKPOINT_PATH
+
+)
+
+
+# ============================================================
+# 33. DISPLAY PRIMARY RESULTS
+# ============================================================
+
+print("\n" + "=" * 75)
+
+print("PRIMARY SUBGROUP PERFORMANCE")
+
+print("=" * 75)
+
+display(
+
+    primary_performance[[
+
+        "Model_ID",
+
+        "Grouping",
+
+        "Group",
+
+        "N",
+
+        "Positive_N",
+
+        "Kish_ESS",
+
+        "Observed_Prevalence",
+
+        "AUROC",
+
+        "AUPRC",
+
+        "Brier_Score",
+
+        "ECE",
+
+        "Reliable_Group"
+
+    ]].round(6)
+
+)
+
+print("\n" + "=" * 75)
+
+print("PRIMARY CONFORMAL FAIRNESS")
+
+print("=" * 75)
+
+display(
+
+    primary_conformal[[
+
+        "Model_ID",
+
+        "Grouping",
+
+        "Group",
+
+        "Conformal_Method",
+
+        "N",
+
+        "Empirical_Coverage",
+
+        "Positive_Class_Coverage",
+
+        "Negative_Class_Coverage",
+
+        "Deferral_Rate",
+
+        "Selective_Risk",
+
+        "False_Negative_Rate_All_Positive",
+
+        "Reliable_Group"
+
+    ]].round(6)
+
+)
+
+print("\n" + "=" * 75)
+
+print("PRIMARY CLINICAL EQUITY AT PT = 0.10")
+
+print("=" * 75)
+
+display(
+
+    primary_utility.loc[
+
+        np.isclose(
+
+            primary_utility[
+                "Threshold_Probability"
+            ],
+
+            0.10
+
+        )
+
+        &
+
+        primary_utility[
+            "Referral_Policy"
+        ].isin([
+
+            "Refer_Positive_And_Deferred",
+
+            "Refer_If_Probability_GE_Threshold"
+
+        ])
+
+    ][[
+
+        "Model_ID",
+
+        "Grouping",
+
+        "Group",
+
+        "Conformal_Method",
+
+        "Referral_Policy",
+
+        "Sensitivity",
+
+        "Specificity",
+
+        "Referral_Rate",
+
+        "Missed_Cases_Per_1000",
+
+        "Net_Benefit",
+
+        "Reliable_Group"
+
+    ]].round(6)
+
+)
+
+print("\n" + "=" * 75)
+
+print("PRIMARY PERFORMANCE DISPARITIES")
+
+print("=" * 75)
+
+display(
+
+    primary_performance_disparities[[
+
+        "Model_ID",
+
+        "Grouping",
+
+        "Metric",
+
+        "Minimum_Group",
+
+        "Maximum_Group",
+
+        "Minimum_Value",
+
+        "Maximum_Value",
+
+        "Absolute_Disparity"
+
+    ]].round(6)
+
+)
+
+
+# ============================================================
+# 34. COMPLETION SUMMARY
+# ============================================================
+
+print("\n" + "=" * 75)
+
+print("CELL 27F COMPLETION SUMMARY")
+
+print("=" * 75)
+
+print(
+
+    "Temporal participants:",
+
+    len(temporal)
+
+)
+
+print(
+
+    "Frozen artifacts verified:",
+
+    len(frozen_audit)
+
+)
+
+print(
+
+    "Automated validation checks:",
+
+    int(validation_table["Passed"].sum()),
+
+    "/",
+
+    len(validation_table)
+
+)
+
+print(
+
+    "Previous metric reproductions:",
+
+    int(reproduction_audit["Passed"].sum()),
+
+    "/",
+
+    len(reproduction_audit)
+
+)
+
+print(
+
+    "Subgroup consistency checks:",
+
+    int(consistency_audit["Passed"].sum()),
+
+    "/",
+
+    len(consistency_audit)
+
+)
+
+print(
+
+    "Probability performance configurations:",
+
+    len(performance)
+
+)
+
+print(
+
+    "Conformal fairness configurations:",
+
+    len(conformal)
+
+)
+
+print(
+
+    "Screening fairness configurations:",
+
+    len(screening)
+
+)
+
+print(
+
+    "Clinical utility configurations:",
+
+    len(utility)
+
+)
+
+print(
+
+    "Publication figures:",
+
+    len(figure_registry)
+
+)
+
+print(
+
+    "Excel worksheets:",
+
+    len(REPORT_TABLES) + 1
+
+)
+
+print(
+
+    "Execution time (minutes):",
+
+    checkpoint["Execution_Minutes"]
+
+)
+
+print("\nReport saved to:")
+
+print(REPORT_PATH)
+
+print("\nRegistry saved to:")
+
+print(FAIRNESS_REGISTRY_PATH)
+
+print("\nCheckpoint saved to:")
+
+print(CHECKPOINT_PATH)
+
+print("\nBase models retrained: False")
+
+print("Calibrators refitted: False")
+
+print("Conformal thresholds refitted: False")
+
+print("Subgroup thresholds optimized: False")
+
+print("Final protocol locked: True")
+
+print(
+
+    "\nCell 27G Authorized:",
+
+    cell27G_authorized
+
+)
+
+print("=" * 75)
+
+if cell27G_authorized:
+
+    print("CELL 27F COMPLETED SUCCESSFULLY")
+
+else:
+
+    print("CELL 27F REQUIRES REVIEW")
+
+print("=" * 75)

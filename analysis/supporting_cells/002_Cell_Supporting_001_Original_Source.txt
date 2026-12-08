@@ -1,0 +1,8 @@
+from google.colab import drive
+from pathlib import Path
+
+drive.mount('/content/drive')
+
+BASE_DIR = Path('/content/drive/MyDrive/NHANES_Research')
+
+print("Project exists:", BASE_DIR.exists())

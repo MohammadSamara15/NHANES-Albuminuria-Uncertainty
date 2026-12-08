@@ -1,0 +1,7349 @@
+# ============================================================
+# CELL 27I
+# FINAL RESULTS CONSOLIDATION AND MANUSCRIPT-READY OUTPUTS
+#
+# Version: 27I.1.0
+#
+# NHANES Uncertainty-Aware Machine Learning Research
+#
+# No model training
+# No recalibration
+# No threshold optimization
+# No new hypothesis testing
+# ============================================================
+
+import os
+import gc
+import re
+import json
+import time
+import shutil
+import hashlib
+import platform
+import warnings
+import importlib.metadata
+
+from pathlib import Path
+from datetime import datetime, timezone
+
+import numpy as np
+import pandas as pd
+
+from openpyxl import load_workbook
+from openpyxl.styles import (
+    Font,
+    PatternFill,
+    Alignment,
+    Border,
+    Side
+)
+from openpyxl.utils import get_column_letter
+
+from IPython.display import display
+
+warnings.filterwarnings(
+    "ignore",
+    category=FutureWarning
+)
+
+START = time.time()
+
+VERSION = "27I.1.0"
+
+PRIMARY_MODELS = ["M2", "M4"]
+
+APPROVED_MODELS = [
+    "M1", "M2", "M3", "M4", "M6"
+]
+
+PRIMARY_SCENARIO = "Unweighted_Calibration"
+
+PRIMARY_EVALUATION = "Common_Domain_Weighted"
+
+PRIMARY_ALPHA = 0.10
+
+ILLUSTRATIVE_THRESHOLD = 0.10
+
+TEMPORAL_PARTITION = "Temporal_Test"
+
+HISTORICAL_PARTITION = "Historical_Assessment"
+
+TARGET_JOURNAL = "npj Digital Medicine"
+
+# ============================================================
+# 1. GOOGLE DRIVE
+# ============================================================
+
+BASE = Path(
+    "/content/drive/MyDrive/NHANES_Research"
+)
+
+if not BASE.exists():
+
+    from google.colab import drive
+
+    drive.mount("/content/drive")
+
+assert BASE.exists(), "Research folder not found."
+
+RESULTS_ROOT = BASE / "07_Results"
+
+CHECKPOINTS = BASE / "09_Checkpoints"
+
+FIGURES_ROOT = BASE / "08_Figures"
+
+PROTOCOL_DIR = (
+    BASE
+    / "06_Uncertainty"
+    / "Final_Research_Protocol"
+)
+
+OUTPUT = (
+    RESULTS_ROOT
+    / "27I_Final_Publication_Package"
+)
+
+MAIN = OUTPUT / "01_Main_Manuscript"
+
+SUPPLEMENT = OUTPUT / "02_Supplementary_Materials"
+
+FIGURES = OUTPUT / "03_Publication_Figures"
+
+AUDIT_DIR = OUTPUT / "04_Methodological_Audit"
+
+REPRO = OUTPUT / "05_Reproducibility"
+
+SUMMARY_DIR = OUTPUT / "06_Research_Findings"
+
+MASTER = OUTPUT / "07_Master_Results"
+
+ARCHIVE = OUTPUT / "08_Source_Reports"
+
+MAIN_FIGURES = FIGURES / "Main_Candidates"
+
+SUPPLEMENT_FIGURES = FIGURES / "Supplementary_Candidates"
+
+for folder in [
+    OUTPUT,
+    MAIN,
+    SUPPLEMENT,
+    FIGURES,
+    AUDIT_DIR,
+    REPRO,
+    SUMMARY_DIR,
+    MASTER,
+    ARCHIVE,
+    MAIN_FIGURES,
+    SUPPLEMENT_FIGURES
+]:
+
+    folder.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+# ============================================================
+# 2. GENERAL HELPERS
+# ============================================================
+
+AUDIT = []
+
+SOURCE_ROWS = []
+
+TABLE_ROWS = []
+
+FIGURE_ROWS = []
+
+FINDINGS = []
+
+METHODOLOGICAL_REVIEW = []
+
+
+def sha256(path):
+
+    h = hashlib.sha256()
+
+    with open(path, "rb") as f:
+
+        for chunk in iter(
+            lambda: f.read(1024 * 1024),
+            b""
+        ):
+
+            h.update(chunk)
+
+    return h.hexdigest()
+
+
+def read_json(path):
+
+    with open(path, encoding="utf-8") as f:
+
+        return json.load(f)
+
+
+def write_json(data, path):
+
+    path = Path(path)
+
+    temp = path.with_suffix(
+        path.suffix + ".tmp"
+    )
+
+    with open(
+        temp,
+        "w",
+        encoding="utf-8"
+    ) as f:
+
+        json.dump(
+            data,
+            f,
+            indent=4,
+            default=str,
+            allow_nan=False
+        )
+
+    os.replace(temp, path)
+
+
+def resolve(path):
+
+    path = Path(path)
+
+    if path.is_absolute():
+
+        return path
+
+    return BASE / path
+
+
+def relative(path):
+
+    return str(
+        Path(path).relative_to(BASE)
+    )
+
+
+def check(name, condition, details=""):
+
+    passed = bool(condition)
+
+    AUDIT.append({
+        "Check": name,
+        "Passed": passed,
+        "Details": str(details)
+    })
+
+    if not passed:
+
+        raise AssertionError(
+            f"{name}: {details}"
+        )
+
+
+def review(
+    topic,
+    description,
+    priority="High",
+    status="Open"
+):
+
+    METHODOLOGICAL_REVIEW.append({
+
+        "Topic": topic,
+
+        "Priority": priority,
+
+        "Status": status,
+
+        "Required_Action": description
+
+    })
+
+
+def checkpoint(stage):
+
+    return read_json(
+        CHECKPOINTS
+        / f"Cell_{stage}_Checkpoint.json"
+    )
+
+
+def verified_file(path, expected_hash):
+
+    path = resolve(path)
+
+    check(
+        f"File exists: {path.name}",
+        path.exists()
+    )
+
+    actual_hash = sha256(path)
+
+    check(
+        f"SHA256 verified: {path.name}",
+        actual_hash == expected_hash
+    )
+
+    return path
+
+
+def find_report(filename):
+
+    candidates = [
+
+        p for p in RESULTS_ROOT.rglob(filename)
+
+        if OUTPUT not in p.parents
+
+    ]
+
+    check(
+        f"Unique source report: {filename}",
+        len(candidates) == 1,
+        [str(p) for p in candidates]
+    )
+
+    return candidates[0]
+
+
+def read_sheet(path, sheet):
+
+    with pd.ExcelFile(path) as book:
+
+        check(
+            f"Worksheet available: "
+            f"{Path(path).name} / {sheet}",
+            sheet in book.sheet_names
+        )
+
+        return pd.read_excel(
+            book,
+            sheet_name=sheet
+        )
+
+
+def require_columns(df, columns, name):
+
+    missing = set(columns) - set(df.columns)
+
+    check(
+        f"Required columns: {name}",
+        not missing,
+        sorted(missing)
+    )
+
+
+def select_one(df, **conditions):
+
+    selected = df.copy()
+
+    for col, value in conditions.items():
+
+        if col not in selected.columns:
+
+            raise KeyError(
+                f"Missing column: {col}"
+            )
+
+        if isinstance(
+            value,
+            (float, np.floating)
+        ):
+
+            numeric = pd.to_numeric(
+                selected[col],
+                errors="coerce"
+            )
+
+            selected = selected.loc[
+                np.isclose(
+                    numeric,
+                    value,
+                    atol=1e-10,
+                    rtol=0
+                )
+            ]
+
+        else:
+
+            selected = selected.loc[
+                selected[col].eq(value)
+            ]
+
+    check(
+        f"Unique estimate: {conditions}",
+        len(selected) == 1,
+        f"Rows found: {len(selected)}"
+    )
+
+    return selected.iloc[0]
+
+
+def format_number(value, digits=4):
+
+    if pd.isna(value):
+
+        return "NA"
+
+    return f"{float(value):.{digits}f}"
+
+
+def format_ci(
+    estimate,
+    lower,
+    upper,
+    digits=4,
+    percentage=False
+):
+
+    if any(
+        pd.isna(v)
+        for v in [estimate, lower, upper]
+    ):
+
+        return "NA"
+
+    multiplier = 100 if percentage else 1
+
+    suffix = "%" if percentage else ""
+
+    return (
+
+        f"{estimate * multiplier:.{digits}f}{suffix} "
+
+        f"({lower * multiplier:.{digits}f}, "
+
+        f"{upper * multiplier:.{digits}f})"
+
+    )
+
+
+def format_p(value):
+
+    if pd.isna(value):
+
+        return "NA"
+
+    if value < 0.001:
+
+        return "<0.001"
+
+    return f"{value:.3f}"
+
+
+def clean_sheet_name(name):
+
+    name = re.sub(
+        r"[\[\]:*?/\\]",
+        "_",
+        str(name)
+    )
+
+    return name[:31]
+
+
+def write_excel(tables, path):
+
+    path = Path(path)
+
+    temporary = path.with_suffix(
+        ".tmp.xlsx"
+    )
+
+    used_names = set()
+
+    with pd.ExcelWriter(
+        temporary,
+        engine="openpyxl"
+    ) as writer:
+
+        for name, table in tables.items():
+
+            sheet = clean_sheet_name(name)
+
+            original_sheet = sheet
+
+            counter = 1
+
+            while sheet in used_names:
+
+                suffix = f"_{counter}"
+
+                sheet = (
+                    original_sheet[
+                        :31-len(suffix)
+                    ]
+                    + suffix
+                )
+
+                counter += 1
+
+            used_names.add(sheet)
+
+            table = table.copy()
+
+            check(
+                f"Excel row limit: {sheet}",
+                len(table) <= 1048575
+            )
+
+            table.to_excel(
+                writer,
+                sheet_name=sheet,
+                index=False
+            )
+
+            ws = writer.sheets[sheet]
+
+            ws.freeze_panes = "A2"
+
+            ws.auto_filter.ref = ws.dimensions
+
+            ws.sheet_view.showGridLines = False
+
+            for cell in ws[1]:
+
+                cell.font = Font(
+                    name="Times New Roman",
+                    size=11,
+                    bold=True,
+                    color="FFFFFF"
+                )
+
+                cell.fill = PatternFill(
+                    "solid",
+                    fgColor="263E55"
+                )
+
+                cell.alignment = Alignment(
+                    vertical="center",
+                    wrap_text=True
+                )
+
+            ws.row_dimensions[1].height = 32
+
+            # Limit styling overhead for large tables.
+
+            if len(table) <= 10000:
+
+                for row in ws.iter_rows(
+                    min_row=2
+                ):
+
+                    for cell in row:
+
+                        cell.font = Font(
+                            name="Times New Roman",
+                            size=11
+                        )
+
+                        if isinstance(
+                            cell.value,
+                            float
+                        ):
+
+                            cell.number_format = (
+                                "0.0000"
+                            )
+
+            for col_idx in range(
+                1,
+                ws.max_column + 1
+            ):
+
+                values = [
+
+                    str(
+                        ws.cell(
+                            row=r,
+                            column=col_idx
+                        ).value or ""
+                    )
+
+                    for r in range(
+                        1,
+                        min(ws.max_row, 150) + 1
+                    )
+
+                ]
+
+                width = min(
+                    max(
+                        max(
+                            map(len, values),
+                            default=10
+                        ) + 2,
+                        12
+                    ),
+                    65
+                )
+
+                ws.column_dimensions[
+                    get_column_letter(col_idx)
+                ].width = width
+
+    os.replace(
+        temporary,
+        path
+    )
+
+
+def save_table(
+    table,
+    table_id,
+    title,
+    source,
+    destination,
+    category,
+    notes=""
+):
+
+    csv_path = (
+        destination
+        / f"{table_id}.csv"
+    )
+
+    table.to_csv(
+        csv_path,
+        index=False
+    )
+
+    TABLE_ROWS.append({
+
+        "Table_ID": table_id,
+
+        "Title": title,
+
+        "Category": category,
+
+        "Source": source,
+
+        "Rows": len(table),
+
+        "Columns": len(table.columns),
+
+        "CSV_Path": relative(csv_path),
+
+        "SHA256": sha256(csv_path),
+
+        "Notes": notes
+
+    })
+
+    return table
+
+
+def add_finding(
+    finding_id,
+    domain,
+    statement,
+    source,
+    interpretation,
+    evidence_type
+):
+
+    FINDINGS.append({
+
+        "Finding_ID": finding_id,
+
+        "Domain": domain,
+
+        "Statement": statement,
+
+        "Source": source,
+
+        "Interpretation": interpretation,
+
+        "Evidence_Type": evidence_type
+
+    })
+
+
+# ============================================================
+# 3. VERIFY FINAL RESEARCH PROTOCOL
+# ============================================================
+
+print("\n[1/12] Verifying locked protocol...")
+
+c26 = checkpoint("26")
+
+c27h = checkpoint("27H")
+
+check(
+    "Final protocol locked",
+    c26["Final_Protocol_Locked"]
+)
+
+check(
+    "Cell 27I authorized",
+    c27h["Cell27I_Authorized"]
+)
+
+check(
+    "Cell 27H integrity",
+    c27h["All_Integrity_Checks_Passed"]
+)
+
+check(
+    "Cell 27H inference completed",
+    c27h[
+        "Formal_Statistical_Inference_Performed"
+    ]
+)
+
+check(
+    "Bootstrap replications",
+    c27h["Bootstrap_Replications"] == 2000
+)
+
+protocol_path = verified_file(
+
+    PROTOCOL_DIR
+    / "Final_Research_Protocol.json",
+
+    c26["Protocol_SHA256"]
+
+)
+
+manifest_path = verified_file(
+
+    PROTOCOL_DIR
+    / "Frozen_Artifact_Manifest.json",
+
+    c26["Manifest_SHA256"]
+
+)
+
+authorization_path = verified_file(
+
+    PROTOCOL_DIR
+    / "Temporal_Test_Authorization.json",
+
+    c26["Authorization_SHA256"]
+
+)
+
+protocol = read_json(protocol_path)
+
+frozen_manifest = read_json(manifest_path)
+
+check(
+    "Approved models unchanged",
+    set(protocol["Approved_Models"])
+    == set(APPROVED_MODELS)
+)
+
+check(
+    "Primary models unchanged",
+    set(protocol["Primary_Models"])
+    == set(PRIMARY_MODELS)
+)
+
+frozen_rows = []
+
+for artifact in frozen_manifest["Artifacts"]:
+
+    path = verified_file(
+        artifact["Path"],
+        artifact["SHA256"]
+    )
+
+    check(
+        f"Frozen artifact size: {path.name}",
+        path.stat().st_size
+        == artifact["Size_Bytes"]
+    )
+
+    frozen_rows.append({
+
+        "Path": artifact["Path"],
+
+        "SHA256": artifact["SHA256"],
+
+        "Size_Bytes": artifact["Size_Bytes"],
+
+        "Verified": True
+
+    })
+
+frozen_audit = pd.DataFrame(
+    frozen_rows
+)
+
+print(
+    "Frozen artifacts verified:",
+    len(frozen_audit)
+)
+
+# ============================================================
+# 4. VERIFY TEMPORAL VALIDATION CHECKPOINTS
+# ============================================================
+
+print("\n[2/12] Verifying previous stages...")
+
+STAGES = [
+
+    "27A",
+
+    "27A1",
+
+    "27A2",
+
+    "27B",
+
+    "27C",
+
+    "27D",
+
+    "27E",
+
+    "27F",
+
+    "27G",
+
+    "27H"
+
+]
+
+CPS = {}
+
+checkpoint_rows = []
+
+REPORTS = {}
+
+for stage in STAGES:
+
+    path = (
+        CHECKPOINTS
+        / f"Cell_{stage}_Checkpoint.json"
+    )
+
+    check(
+        f"Checkpoint exists: {stage}",
+        path.exists()
+    )
+
+    cp = read_json(path)
+
+    CPS[stage] = cp
+
+    if "All_Integrity_Checks_Passed" in cp:
+
+        check(
+            f"Stage integrity: {stage}",
+            cp["All_Integrity_Checks_Passed"]
+        )
+
+    for flag in [
+
+        "Base_Models_Retrained",
+
+        "Preprocessing_Refitted",
+
+        "Calibrators_Refitted",
+
+        "Conformal_Thresholds_Refitted",
+
+        "Model_Selection_Changed",
+
+        "Calibration_Selection_Changed",
+
+        "Feature_Selection_Changed",
+
+        "Threshold_Optimization_Performed",
+
+        "Frozen_Protocol_Modified",
+
+        "Original_Data_Modified"
+
+    ]:
+
+        if flag in cp:
+
+            check(
+                f"{stage}: {flag}",
+                not cp[flag]
+            )
+
+    if stage in [
+
+        "27B",
+
+        "27C",
+
+        "27D",
+
+        "27E",
+
+        "27F",
+
+        "27G",
+
+        "27H"
+
+    ]:
+
+        if "Final_Protocol_SHA256" in cp:
+
+            check(
+                f"{stage}: protocol hash",
+                cp["Final_Protocol_SHA256"]
+                == c26["Protocol_SHA256"]
+            )
+
+    checkpoint_rows.append({
+
+        "Stage": stage,
+
+        "Checkpoint_Path": relative(path),
+
+        "Checkpoint_SHA256": sha256(path),
+
+        "Status": cp.get(
+            "Status",
+            "Available"
+        ),
+
+        "Integrity_Passed": cp.get(
+            "All_Integrity_Checks_Passed",
+            "Not_Reported"
+        ),
+
+        "Automated_Checks": cp.get(
+            "Automated_Checks",
+            np.nan
+        ),
+
+        "Automated_Checks_Passed": cp.get(
+            "Automated_Checks_Passed",
+            np.nan
+        ),
+
+        "Publication_Figures": cp.get(
+            "Publication_Figures",
+            np.nan
+        ),
+
+        "Execution_Minutes": cp.get(
+            "Execution_Minutes",
+            np.nan
+        )
+
+    })
+
+    if (
+        "Report_Path" in cp
+        and "Report_SHA256" in cp
+    ):
+
+        REPORTS[stage] = verified_file(
+
+            cp["Report_Path"],
+
+            cp["Report_SHA256"]
+
+        )
+
+    shutil.copy2(
+        path,
+        REPRO / path.name
+    )
+
+checkpoint_summary = pd.DataFrame(
+    checkpoint_rows
+)
+
+display(checkpoint_summary)
+
+# ============================================================
+# 5. REGISTER SOURCE REPORTS
+# ============================================================
+
+print("\n[3/12] Registering source reports...")
+
+SOURCE_REPORT_NAMES = {
+
+    "04":
+        "04_Variable_Harmonization_Assessment.xlsx",
+
+    "05":
+        "05_Detailed_Variable_Audit.xlsx",
+
+    "06":
+        "06_Official_Codebook_Review.xlsx",
+
+    "06A":
+        "06A_Codebook_Extraction_Repair.xlsx",
+
+    "07":
+        "07_Master_Variable_Dictionary.xlsx",
+
+    "07C":
+        "07C_Laboratory_Harmonization_Review.xlsx",
+
+    "08":
+        "08_Harmonized_Dataset_Report.xlsx",
+
+    "09":
+        "09_Outcome_and_Cohort_Report.xlsx",
+
+    "10":
+        "10_Missing_Data_and_Selection_Bias.xlsx",
+
+    "11":
+        "11_Exploratory_Data_Analysis.xlsx",
+
+    "12":
+        "12_Temporal_Distribution_Shift.xlsx",
+
+    "13":
+        "13_Laboratory_Shift_and_Modeling_Protocol.xlsx",
+
+    "14":
+        "14_Machine_Learning_Development.xlsx",
+
+    "15A":
+        "15A_Survey_Weighting_Analysis.xlsx",
+
+    "15B":
+        "15B_Weighted_Model_Training.xlsx",
+
+    "16A":
+        "16A_Laboratory_Measurement_Corrections.xlsx",
+
+    "16B":
+        "16B_Adjusted_Model_Evaluation.xlsx",
+
+    "17":
+        "17_Model_Selection_and_Protocol.xlsx",
+
+    "18":
+        "18_Probability_Calibration.xlsx",
+
+    "19":
+        "19_Calibration_Assessment.xlsx",
+
+    "20":
+        "20_Conformal_Prediction.xlsx",
+
+    "21":
+        "21_Selective_Prediction.xlsx",
+
+    "22":
+        "22_Clinical_Decision_Curve_Analysis.xlsx",
+
+    "23":
+        "23_SHAP_Explainability.xlsx",
+
+    "24":
+        "24_Subgroup_Fairness_and_Equity.xlsx",
+
+    "25":
+        "25_Survey_Adjusted_Confidence_Intervals.xlsx",
+
+    "26":
+        "26_Final_Research_Protocol.xlsx",
+
+    "27A":
+        "27A_Temporal_Cohort_and_Survey_Verification.xlsx",
+
+    "27A1":
+        "27A1_Near_Zero_Weight_Verification.xlsx",
+
+    "27A2":
+        "27A2_Final_Survey_Weight_Correction.xlsx",
+
+    "27B":
+        "27B_Frozen_Temporal_Predictions.xlsx",
+
+    "27C":
+        "27C_Temporal_Performance_and_Calibration.xlsx",
+
+    "27D":
+        "27D_Temporal_Conformal_Prediction.xlsx",
+
+    "27E":
+        "27E_Temporal_Selective_Prediction_and_DCA.xlsx",
+
+    "27F":
+        "27F_Temporal_Subgroup_Fairness_and_Equity.xlsx",
+
+    "27G":
+        "27G_Temporal_Shift_and_SHAP.xlsx",
+
+    "27H":
+        "27H_Survey_Adjusted_Statistical_Inference.xlsx"
+
+}
+
+# Optional earlier reports are registered if available.
+
+OPTIONAL_REPORTS = {
+
+    "02":
+        "02_Data_Quality_Assessment.xlsx",
+
+    "03":
+        "03_Data_Integration_Report.xlsx",
+
+    "21B":
+        "21B_Matched_Selective_Prediction.xlsx",
+
+    "23A":
+        "23A_SHAP_Method_Diagnostics.xlsx"
+
+}
+
+for stage, filename in SOURCE_REPORT_NAMES.items():
+
+    if stage not in REPORTS:
+
+        REPORTS[stage] = find_report(
+            filename
+        )
+
+for stage, filename in OPTIONAL_REPORTS.items():
+
+    matches = [
+
+        p for p in RESULTS_ROOT.rglob(filename)
+
+        if OUTPUT not in p.parents
+
+    ]
+
+    if len(matches) == 1:
+
+        REPORTS[stage] = matches[0]
+
+    elif len(matches) > 1:
+
+        review(
+
+            f"Optional report {stage}",
+
+            "Multiple source versions found. "
+            "Confirm which version should be cited.",
+
+            priority="Medium"
+
+        )
+
+worksheet_rows = []
+
+for stage, path in REPORTS.items():
+
+    source_hash = sha256(path)
+
+    archived_path = (
+        ARCHIVE
+        / f"Cell_{stage}__{path.name}"
+    )
+
+    if (
+
+        not archived_path.exists()
+
+        or sha256(archived_path)
+        != source_hash
+
+    ):
+
+        shutil.copy2(
+            path,
+            archived_path
+        )
+
+    check(
+        f"Archived report verified: {stage}",
+        sha256(archived_path)
+        == source_hash
+    )
+
+    with pd.ExcelFile(path) as book:
+
+        sheet_names = book.sheet_names
+
+    SOURCE_ROWS.append({
+
+        "Stage": stage,
+
+        "Report": path.name,
+
+        "Original_Path": relative(path),
+
+        "Archived_Path": relative(
+            archived_path
+        ),
+
+        "SHA256": source_hash,
+
+        "Size_Bytes": path.stat().st_size,
+
+        "Worksheets": len(sheet_names),
+
+        "Checkpoint_Hash_Verified": (
+
+            stage in CPS
+
+            and "Report_SHA256" in CPS[stage]
+
+            and source_hash
+            == CPS[stage]["Report_SHA256"]
+
+        )
+
+    })
+
+    for sheet in sheet_names:
+
+        worksheet_rows.append({
+
+            "Stage": stage,
+
+            "Report": path.name,
+
+            "Worksheet": sheet,
+
+            "Source_Path": relative(path),
+
+            "Source_SHA256": source_hash
+
+        })
+
+source_registry = pd.DataFrame(
+    SOURCE_ROWS
+)
+
+worksheet_registry = pd.DataFrame(
+    worksheet_rows
+)
+
+print(
+    "Source reports:",
+    len(source_registry)
+)
+
+print(
+    "Source worksheets:",
+    len(worksheet_registry)
+)
+
+# ============================================================
+# 6. LOAD PRIMARY INFERENCE TABLES
+# ============================================================
+
+print("\n[4/12] Loading primary statistical results...")
+
+H = REPORTS["27H"]
+
+all_performance = read_sheet(
+    H,
+    "All_Performance_CI"
+)
+
+primary_performance = read_sheet(
+    H,
+    "Primary_Performance_CI"
+)
+
+primary_tests = read_sheet(
+    H,
+    "Primary_Paired_Tests"
+)
+
+primary_drift = read_sheet(
+    H,
+    "Primary_Temporal_Drift"
+)
+
+all_conformal = read_sheet(
+    H,
+    "All_Conformal_CI"
+)
+
+primary_conformal = read_sheet(
+    H,
+    "Primary_Conformal_CI"
+)
+
+conformal_comparisons = read_sheet(
+    H,
+    "Conformal_Comparisons"
+)
+
+coverage_target = read_sheet(
+    H,
+    "Coverage_Target_Assessment"
+)
+
+all_dca = read_sheet(
+    H,
+    "All_DCA_CI"
+)
+
+dca_comparisons = read_sheet(
+    H,
+    "DCA_Paired_Comparisons"
+)
+
+survey_design = read_sheet(
+    H,
+    "Survey_Design"
+)
+
+evaluation_domains = read_sheet(
+    H,
+    "Evaluation_Domains"
+)
+
+bootstrap_stability = read_sheet(
+    H,
+    "Bootstrap_Stability"
+)
+
+inference_notes = read_sheet(
+    H,
+    "Methodological_Notes"
+)
+
+require_columns(
+
+    all_performance,
+
+    [
+
+        "Partition",
+
+        "Model_ID",
+
+        "Scenario",
+
+        "Evaluation",
+
+        "Metric",
+
+        "Estimate",
+
+        "CI_Lower",
+
+        "CI_Upper",
+
+        "Reliable_Inference"
+
+    ],
+
+    "Cell 27H performance"
+
+)
+
+check(
+    "Two primary hypotheses",
+    len(primary_tests) == 2
+)
+
+check(
+    "Primary hypothesis metrics",
+    set(primary_tests["Metric"])
+    == {"AUROC", "Brier_Score"}
+)
+
+check(
+    "Primary adjusted p-values available",
+    primary_tests[
+        "Holm_Adjusted_P_Value"
+    ].notna().all()
+)
+
+# ============================================================
+# 7. MODEL LABELS AND CHARACTERISTICS
+# ============================================================
+
+MODEL_INFO = {
+
+    "M1": {
+
+        "Algorithm": "Random Forest",
+
+        "Feature_Set": "Set A",
+
+        "Predictors": 16,
+
+        "Role": "Clinical baseline"
+
+    },
+
+    "M2": {
+
+        "Algorithm": "Random Forest",
+
+        "Feature_Set": "Set B",
+
+        "Predictors": 26,
+
+        "Role": "Primary"
+
+    },
+
+    "M3": {
+
+        "Algorithm": "XGBoost",
+
+        "Feature_Set": "Set C",
+
+        "Predictors": 40,
+
+        "Role": "Secondary"
+
+    },
+
+    "M4": {
+
+        "Algorithm": "LightGBM",
+
+        "Feature_Set": "Set C Shift-Reduced",
+
+        "Predictors": 33,
+
+        "Role": "Primary"
+
+    },
+
+    "M6": {
+
+        "Algorithm": "Logistic Regression L2",
+
+        "Feature_Set": "Set B",
+
+        "Predictors": 26,
+
+        "Role": "Benchmark"
+
+    }
+
+}
+
+# Verify feature counts against the frozen protocol.
+
+frozen_models = protocol.get(
+    "Frozen_Models",
+    []
+)
+
+for model in frozen_models:
+
+    mid = model.get("Model_ID")
+
+    if mid not in MODEL_INFO:
+
+        continue
+
+    if isinstance(
+        model.get("Features"),
+        list
+    ):
+
+        check(
+            f"Frozen predictor count: {mid}",
+            len(model["Features"])
+            == MODEL_INFO[mid]["Predictors"]
+        )
+
+model_characteristics = pd.DataFrame([
+
+    {
+
+        "Model_ID": mid,
+
+        **info
+
+    }
+
+    for mid, info in MODEL_INFO.items()
+
+])
+
+# ============================================================
+# 8. PRIMARY ESTIMATE ACCESSORS
+# ============================================================
+
+def performance_row(
+    model,
+    metric,
+    partition=TEMPORAL_PARTITION,
+    scenario=PRIMARY_SCENARIO,
+    evaluation=PRIMARY_EVALUATION
+):
+
+    return select_one(
+
+        all_performance,
+
+        Model_ID=model,
+
+        Metric=metric,
+
+        Partition=partition,
+
+        Scenario=scenario,
+
+        Evaluation=evaluation
+
+    )
+
+
+def conformal_row(
+    model,
+    method,
+    metric,
+    alpha=PRIMARY_ALPHA,
+    partition=TEMPORAL_PARTITION
+):
+
+    return select_one(
+
+        all_conformal,
+
+        Model_ID=model,
+
+        Method_or_Policy=method,
+
+        Metric=metric,
+
+        Alpha=float(alpha),
+
+        Partition=partition,
+
+        Scenario=PRIMARY_SCENARIO,
+
+        Evaluation=PRIMARY_EVALUATION
+
+    )
+
+
+def dca_row(
+    model,
+    policy,
+    metric="Net_Benefit",
+    threshold=ILLUSTRATIVE_THRESHOLD,
+    partition=TEMPORAL_PARTITION
+):
+
+    return select_one(
+
+        all_dca,
+
+        Model_ID=model,
+
+        Method_or_Policy=policy,
+
+        Metric=metric,
+
+        Threshold=float(threshold),
+
+        Partition=partition
+
+    )
+
+
+def row_ci(row, digits=4, percentage=False):
+
+    if not bool(
+        row["Reliable_Inference"]
+    ):
+
+        return "Unreliable interval"
+
+    return format_ci(
+
+        row["Estimate"],
+
+        row["CI_Lower"],
+
+        row["CI_Upper"],
+
+        digits=digits,
+
+        percentage=percentage
+
+    )
+
+# ============================================================
+# 9. MAIN MANUSCRIPT TABLES
+# ============================================================
+
+print("\n[5/12] Building manuscript-ready tables...")
+
+MAIN_TABLES = {}
+
+# ------------------------------------------------------------
+# Table 1 — Study cohorts and analytical partitions
+# ------------------------------------------------------------
+
+cohort_report = read_sheet(
+    REPORTS["09"],
+    "Cohort_Summary"
+)
+
+partition_report = read_sheet(
+    REPORTS["09"],
+    "Partition_Summary"
+)
+
+partition_paths = {
+
+    "Development":
+
+        BASE
+        / "02_Processed_Data"
+        / "Modeling_Partitions"
+        / "Development.parquet",
+
+    "Model_Validation":
+
+        BASE
+        / "02_Processed_Data"
+        / "Modeling_Partitions"
+        / "Model_Validation.parquet",
+
+    "Probability_Calibration":
+
+        BASE
+        / "02_Processed_Data"
+        / "Modeling_Partitions"
+        / "Probability_Calibration.parquet",
+
+    "Conformal_Calibration":
+
+        BASE
+        / "02_Processed_Data"
+        / "Modeling_Partitions"
+        / "Conformal_Calibration.parquet"
+
+}
+
+cohort_rows = []
+
+partition_ids = {}
+
+for name, path in partition_paths.items():
+
+    check(
+        f"Modeling partition exists: {name}",
+        path.exists()
+    )
+
+    df = pd.read_parquet(
+
+        path,
+
+        columns=[
+            "Participant_ID",
+            "Albuminuria"
+        ]
+
+    )
+
+    check(
+        f"Unique participant IDs: {name}",
+        df["Participant_ID"].is_unique
+    )
+
+    check(
+        f"Binary outcome: {name}",
+        df["Albuminuria"].isin([0, 1]).all()
+    )
+
+    partition_ids[name] = set(
+        df["Participant_ID"]
+    )
+
+    cohort_rows.append({
+
+        "Partition": name,
+
+        "NHANES_Cycle": (
+
+            "2015-2016"
+
+            if name == "Development"
+
+            else "2017-March 2020"
+
+        ),
+
+        "Participants": len(df),
+
+        "Albuminuria_Positive": int(
+            df["Albuminuria"].eq(1).sum()
+        ),
+
+        "Albuminuria_Negative": int(
+            df["Albuminuria"].eq(0).sum()
+        ),
+
+        "Unweighted_Prevalence": float(
+            df["Albuminuria"].mean()
+        ),
+
+        "Source_Path": relative(path),
+
+        "Source_SHA256": sha256(path)
+
+    })
+
+    del df
+
+temporal_path = verified_file(
+
+    CPS["27E"]["Temporal_Decisions_Path"],
+
+    CPS["27E"]["Temporal_Decisions_SHA256"]
+
+)
+
+temporal = pd.read_parquet(
+
+    temporal_path,
+
+    columns=[
+
+        "Participant_ID",
+
+        "Albuminuria",
+
+        "Eligible_Common_Weighted",
+
+        "Phlebotomy_Weight",
+
+        "MEC_Weight",
+
+        "Survey_Stratum",
+
+        "Survey_PSU"
+
+    ]
+
+)
+
+check(
+    "Temporal participant IDs unique",
+    temporal["Participant_ID"].is_unique
+)
+
+check(
+    "Temporal outcome binary",
+    temporal["Albuminuria"].isin([0, 1]).all()
+)
+
+partition_ids["Temporal_Test"] = set(
+    temporal["Participant_ID"]
+)
+
+names = list(partition_ids)
+
+for i, a in enumerate(names):
+
+    for b in names[i+1:]:
+
+        check(
+            f"No partition overlap: {a} vs {b}",
+            not partition_ids[a].intersection(
+                partition_ids[b]
+            )
+        )
+
+common = temporal.loc[
+
+    temporal["Eligible_Common_Weighted"]
+    .astype(bool)
+
+].copy()
+
+check(
+    "Temporal common domain size",
+    len(common) == 5680
+)
+
+check(
+    "Temporal common weights positive",
+    common["Phlebotomy_Weight"].gt(0).all()
+)
+
+cohort_rows.append({
+
+    "Partition": "Temporal_Test",
+
+    "NHANES_Cycle": "2021-2023",
+
+    "Participants": len(temporal),
+
+    "Albuminuria_Positive": int(
+        temporal["Albuminuria"].eq(1).sum()
+    ),
+
+    "Albuminuria_Negative": int(
+        temporal["Albuminuria"].eq(0).sum()
+    ),
+
+    "Unweighted_Prevalence": float(
+        temporal["Albuminuria"].mean()
+    ),
+
+    "Source_Path": relative(temporal_path),
+
+    "Source_SHA256": sha256(temporal_path)
+
+})
+
+cohort_rows.append({
+
+    "Partition": "Temporal_Common_Weighted_Domain",
+
+    "NHANES_Cycle": "2021-2023",
+
+    "Participants": len(common),
+
+    "Albuminuria_Positive": int(
+        common["Albuminuria"].eq(1).sum()
+    ),
+
+    "Albuminuria_Negative": int(
+        common["Albuminuria"].eq(0).sum()
+    ),
+
+    "Unweighted_Prevalence": float(
+        common["Albuminuria"].mean()
+    ),
+
+    "Source_Path": relative(temporal_path),
+
+    "Source_SHA256": sha256(temporal_path)
+
+})
+
+cohort_numeric = pd.DataFrame(
+    cohort_rows
+)
+
+cohort_numeric[
+    "Weighted_Prevalence"
+] = np.nan
+
+cohort_numeric.loc[
+
+    cohort_numeric["Partition"].eq(
+        "Temporal_Common_Weighted_Domain"
+    ),
+
+    "Weighted_Prevalence"
+
+] = np.average(
+
+    common["Albuminuria"],
+
+    weights=common["Phlebotomy_Weight"]
+
+)
+
+table1 = cohort_numeric.drop(
+
+    columns=[
+        "Source_Path",
+        "Source_SHA256"
+    ]
+
+).copy()
+
+for col in [
+
+    "Unweighted_Prevalence",
+
+    "Weighted_Prevalence"
+
+]:
+
+    table1[col] = table1[col].map(
+
+        lambda x:
+
+        f"{100*x:.2f}%"
+
+        if pd.notna(x)
+
+        else "Not reported"
+
+    )
+
+MAIN_TABLES["Table_1_Cohorts"] = save_table(
+
+    table1,
+
+    "Table_1_Cohorts",
+
+    "Study cohorts and analytical partitions",
+
+    "Cell 09, Cell 13 and verified Cell 27E artifact",
+
+    MAIN,
+
+    "Main candidate",
+
+    "Temporal common domain is a subset of the "
+    "temporal cohort and must not be added to its N."
+
+)
+
+# ------------------------------------------------------------
+# Table 2 — Temporal predictive performance
+# ------------------------------------------------------------
+
+performance_metrics = [
+
+    "AUROC",
+
+    "AUPRC",
+
+    "Brier_Score",
+
+    "Log_Loss",
+
+    "ECE",
+
+    "AURC"
+
+]
+
+performance_rows = []
+
+for mid in APPROVED_MODELS:
+
+    record = {
+
+        "Model_ID": mid,
+
+        **MODEL_INFO[mid]
+
+    }
+
+    for metric in performance_metrics:
+
+        r = performance_row(
+            mid,
+            metric
+        )
+
+        record[
+            f"{metric} (95% CI)"
+        ] = row_ci(r)
+
+    performance_rows.append(
+        record
+    )
+
+table2 = pd.DataFrame(
+    performance_rows
+)
+
+MAIN_TABLES["Table_2_Performance"] = save_table(
+
+    table2,
+
+    "Table_2_Performance",
+
+    "Independent temporal predictive performance",
+
+    "Cell 27H / All_Performance_CI",
+
+    MAIN,
+
+    "Main candidate",
+
+    "Common phlebotomy-weighted domain. "
+    "Frozen primary probability calibration scenario."
+
+)
+
+# ------------------------------------------------------------
+# Table 3 — Primary statistical hypotheses
+# ------------------------------------------------------------
+
+paired_rows = []
+
+for r in primary_tests.itertuples(
+    index=False
+):
+
+    paired_rows.append({
+
+        "Metric": r.Metric,
+
+        "M2_Estimate": r.M2_Estimate,
+
+        "M4_Estimate": r.M4_Estimate,
+
+        "Difference_M4_minus_M2": r.Estimate,
+
+        "Difference_95%_CI": format_ci(
+
+            r.Estimate,
+
+            r.CI_Lower,
+
+            r.CI_Upper
+
+        ),
+
+        "Unadjusted_P_Value": format_p(
+            r.Centered_Bootstrap_P_Value
+        ),
+
+        "Holm_Adjusted_P_Value": format_p(
+            r.Holm_Adjusted_P_Value
+        ),
+
+        "Significant_After_Holm": bool(
+            r.Primary_Significant_After_Holm
+        )
+
+    })
+
+table3 = pd.DataFrame(
+    paired_rows
+)
+
+MAIN_TABLES["Table_3_Primary_Tests"] = save_table(
+
+    table3,
+
+    "Table_3_Primary_Tests",
+
+    "Prespecified paired temporal model comparisons",
+
+    "Cell 27H / Primary_Paired_Tests",
+
+    MAIN,
+
+    "Main candidate",
+
+    "Confidence intervals are unadjusted. "
+    "Primary decisions use Holm-adjusted p-values. "
+    "Non-significance does not establish equivalence."
+
+)
+
+# ------------------------------------------------------------
+# Table 4 — Temporal generalizability and calibration
+# ------------------------------------------------------------
+
+drift_rows = []
+
+for mid in PRIMARY_MODELS:
+
+    for metric in [
+
+        "AUROC",
+
+        "AUPRC",
+
+        "Brier_Score",
+
+        "ECE",
+
+        "AURC"
+
+    ]:
+
+        historical_row = performance_row(
+
+            mid,
+
+            metric,
+
+            partition=HISTORICAL_PARTITION
+
+        )
+
+        temporal_row = performance_row(
+
+            mid,
+
+            metric
+
+        )
+
+        drift = select_one(
+
+            primary_drift,
+
+            Model_ID=mid,
+
+            Metric=metric
+
+        )
+
+        check(
+            f"Temporal difference reproduction: "
+            f"{mid} {metric}",
+
+            np.isclose(
+
+                drift["Estimate"],
+
+                temporal_row["Estimate"]
+                - historical_row["Estimate"],
+
+                atol=1e-10
+
+            )
+        )
+
+        drift_rows.append({
+
+            "Model_ID": mid,
+
+            "Metric": metric,
+
+            "Historical_2017_2020": row_ci(
+                historical_row
+            ),
+
+            "Temporal_2021_2023": row_ci(
+                temporal_row
+            ),
+
+            "Difference_95%_CI": row_ci(
+                drift
+            ),
+
+            "Exploratory_P_Value": format_p(
+                drift[
+                    "Centered_Bootstrap_P_Value"
+                ]
+            )
+
+        })
+
+table4 = pd.DataFrame(
+    drift_rows
+)
+
+MAIN_TABLES["Table_4_Temporal_Drift"] = save_table(
+
+    table4,
+
+    "Table_4_Temporal_Drift",
+
+    "Temporal changes in predictive performance",
+
+    "Cell 27H / Primary_Temporal_Drift",
+
+    MAIN,
+
+    "Main candidate",
+
+    "Exploratory comparisons across separate survey cycles "
+    "with different applicable survey-weight domains."
+
+)
+
+# ------------------------------------------------------------
+# Table 5 — Calibration assessment
+# ------------------------------------------------------------
+
+calibration_rows = []
+
+for mid in PRIMARY_MODELS:
+
+    for scenario in [
+
+        "Original",
+
+        "Unweighted_Calibration",
+
+        "Weighted_Calibration"
+
+    ]:
+
+        record = {
+
+            "Model_ID": mid,
+
+            "Probability_Scenario": scenario
+
+        }
+
+        for metric in [
+
+            "Brier_Score",
+
+            "Log_Loss",
+
+            "ECE",
+
+            "Observed_Prevalence",
+
+            "Mean_Predicted_Probability",
+
+            "Mean_Prediction_Bias",
+
+            "Observed_Expected_Ratio"
+
+        ]:
+
+            r = performance_row(
+
+                mid,
+
+                metric,
+
+                scenario=scenario
+
+            )
+
+            record[metric] = row_ci(r)
+
+        if scenario == PRIMARY_SCENARIO:
+
+            for metric in [
+
+                "Calibration_Intercept",
+
+                "Calibration_Slope"
+
+            ]:
+
+                r = performance_row(
+                    mid,
+                    metric
+                )
+
+                record[metric] = row_ci(r)
+
+        else:
+
+            record[
+                "Calibration_Intercept"
+            ] = "CI not calculated"
+
+            record[
+                "Calibration_Slope"
+            ] = "CI not calculated"
+
+        calibration_rows.append(
+            record
+        )
+
+table5 = pd.DataFrame(
+    calibration_rows
+)
+
+MAIN_TABLES["Table_5_Calibration"] = save_table(
+
+    table5,
+
+    "Table_5_Calibration",
+
+    "Temporal probability calibration",
+
+    "Cell 27H / All_Performance_CI",
+
+    MAIN,
+
+    "Main candidate",
+
+    "Survey-weighted calibration is a prespecified "
+    "sensitivity analysis, not a replacement for "
+    "the frozen primary scenario."
+
+)
+
+# ------------------------------------------------------------
+# Table 6 — Conformal prediction and selective risk
+# ------------------------------------------------------------
+
+conformal_metrics = [
+
+    "Marginal_Coverage",
+
+    "Positive_Class_Coverage",
+
+    "Negative_Class_Coverage",
+
+    "Singleton_Rate",
+
+    "Deferral_Rate",
+
+    "Selective_Risk",
+
+    "Mean_Set_Size",
+
+    "Empty_Set_Rate"
+
+]
+
+conformal_rows = []
+
+for mid in PRIMARY_MODELS:
+
+    for method in [
+
+        "Marginal",
+
+        "Mondrian"
+
+    ]:
+
+        record = {
+
+            "Model_ID": mid,
+
+            "Method": method,
+
+            "Alpha": PRIMARY_ALPHA,
+
+            "Nominal_Coverage": "90%"
+
+        }
+
+        for metric in conformal_metrics:
+
+            r = conformal_row(
+
+                mid,
+
+                method,
+
+                metric
+
+            )
+
+            record[metric] = row_ci(
+
+                r,
+
+                digits=2,
+
+                percentage=(
+                    metric != "Mean_Set_Size"
+                )
+
+            )
+
+        conformal_rows.append(
+            record
+        )
+
+table6 = pd.DataFrame(
+    conformal_rows
+)
+
+MAIN_TABLES["Table_6_Conformal"] = save_table(
+
+    table6,
+
+    "Table_6_Conformal",
+
+    "Temporal conformal coverage and selective prediction",
+
+    "Cell 27H / Primary_Conformal_CI",
+
+    MAIN,
+
+    "Main candidate",
+
+    "Empirical weighted coverage does not establish "
+    "a finite-sample guarantee under temporal shift."
+
+)
+
+# ------------------------------------------------------------
+# Table 7 — Clinical decision utility
+# ------------------------------------------------------------
+
+dca_rows = []
+
+for mid in PRIMARY_MODELS:
+
+    for policy in [
+
+        "Probability_Threshold",
+
+        "Marginal_Positive_And_Deferred",
+
+        "Mondrian_Positive_And_Deferred"
+
+    ]:
+
+        record = {
+
+            "Model_ID": mid,
+
+            "Policy": policy,
+
+            "Threshold": ILLUSTRATIVE_THRESHOLD
+
+        }
+
+        for metric in [
+
+            "Net_Benefit",
+
+            "Sensitivity",
+
+            "Specificity",
+
+            "Referral_Rate"
+
+        ]:
+
+            r = dca_row(
+
+                mid,
+
+                policy,
+
+                metric
+
+            )
+
+            record[metric] = row_ci(
+
+                r,
+
+                digits=(
+                    4 if metric == "Net_Benefit"
+                    else 2
+                ),
+
+                percentage=(
+                    metric != "Net_Benefit"
+                )
+
+            )
+
+        dca_rows.append(record)
+
+for policy in [
+
+    "Refer_All",
+
+    "Refer_None"
+
+]:
+
+    record = {
+
+        "Model_ID": "Reference",
+
+        "Policy": policy,
+
+        "Threshold": ILLUSTRATIVE_THRESHOLD
+
+    }
+
+    for metric in [
+
+        "Net_Benefit",
+
+        "Sensitivity",
+
+        "Specificity",
+
+        "Referral_Rate"
+
+    ]:
+
+        r = dca_row(
+
+            "Reference",
+
+            policy,
+
+            metric
+
+        )
+
+        record[metric] = row_ci(
+
+            r,
+
+            digits=(
+                4 if metric == "Net_Benefit"
+                else 2
+            ),
+
+            percentage=(
+                metric != "Net_Benefit"
+            )
+
+        )
+
+    dca_rows.append(record)
+
+table7 = pd.DataFrame(
+    dca_rows
+)
+
+MAIN_TABLES["Table_7_Clinical_Utility"] = save_table(
+
+    table7,
+
+    "Table_7_Clinical_Utility",
+
+    "Estimated clinical decision utility at an illustrative threshold",
+
+    "Cell 27H / All_DCA_CI",
+
+    MAIN,
+
+    "Main candidate",
+
+    "The 10% threshold is illustrative, not a "
+    "validated clinical deployment recommendation."
+
+)
+
+# ------------------------------------------------------------
+# Table 8 — Subgroup fairness
+# ------------------------------------------------------------
+
+fairness_performance = read_sheet(
+
+    REPORTS["27F"],
+
+    "Primary_Performance"
+
+)
+
+fairness_conformal = read_sheet(
+
+    REPORTS["27F"],
+
+    "Primary_Conformal"
+
+)
+
+fairness_screening = read_sheet(
+
+    REPORTS["27F"],
+
+    "Primary_Screening"
+
+)
+
+fairness_gaps = read_sheet(
+
+    REPORTS["27F"],
+
+    "Primary_Performance_Gaps"
+
+)
+
+MAIN_TABLES["Table_8_Fairness"] = save_table(
+
+    fairness_performance,
+
+    "Table_8_Fairness",
+
+    "Primary subgroup performance candidate table",
+
+    "Cell 27F / Primary_Performance",
+
+    MAIN,
+
+    "Main candidate",
+
+    "Descriptive subgroup analysis. "
+    "Apply reliability flags and avoid unsupported "
+    "claims of statistical fairness or equivalence."
+
+)
+
+# ------------------------------------------------------------
+# Table 9 — SHAP stability
+# ------------------------------------------------------------
+
+shap_stability = read_sheet(
+
+    REPORTS["27G"],
+
+    "Primary_SHAP_Stability"
+
+)
+
+shap_importance = read_sheet(
+
+    REPORTS["27G"],
+
+    "Primary_SHAP_Importance"
+
+)
+
+temporal_shift = read_sheet(
+
+    REPORTS["27G"],
+
+    "Primary_Temporal_Shift"
+
+)
+
+adversarial_validation = read_sheet(
+
+    REPORTS["27G"],
+
+    "Adversarial_Validation"
+
+)
+
+MAIN_TABLES["Table_9_SHAP_Stability"] = save_table(
+
+    shap_stability,
+
+    "Table_9_SHAP_Stability",
+
+    "Temporal stability of feature importance",
+
+    "Cell 27G / Primary_SHAP_Stability",
+
+    MAIN,
+
+    "Main candidate",
+
+    "SHAP importance is model-dependent and "
+    "does not establish causality."
+
+)
+
+# ============================================================
+# 10. MAIN TABLE FOOTNOTES
+# ============================================================
+
+table_footnotes = pd.DataFrame([
+
+    {
+
+        "Table": "Table 1",
+
+        "Footnote":
+
+            "Albuminuria was defined as UACR >=30 mg/g. "
+            "The temporal common weighted domain is a "
+            "subset of the temporal test cohort."
+
+    },
+
+    {
+
+        "Table": "Table 2",
+
+        "Footnote":
+
+            "Values are estimates with 95% percentile "
+            "survey-bootstrap confidence intervals. "
+            "AUPRC denotes average precision. "
+            "Lower Brier score, log loss, ECE and "
+            "AURC indicate better performance."
+
+    },
+
+    {
+
+        "Table": "Table 3",
+
+        "Footnote":
+
+            "Differences are calculated as M4 minus M2. "
+            "Holm correction was applied to the two "
+            "primary comparisons. Confidence intervals "
+            "are not multiplicity-adjusted."
+
+    },
+
+    {
+
+        "Table": "Table 4",
+
+        "Footnote":
+
+            "Historical-to-temporal comparisons are "
+            "exploratory. Absence of statistical "
+            "significance does not demonstrate "
+            "noninferiority or equivalence."
+
+    },
+
+    {
+
+        "Table": "Table 5",
+
+        "Footnote":
+
+            "Calibration intercept and slope were "
+            "estimated for assessment purposes only. "
+            "No temporal recalibration was performed."
+
+    },
+
+    {
+
+        "Table": "Table 6",
+
+        "Footnote":
+
+            "Prediction sets containing both classes "
+            "or neither class were deferred. "
+            "Selective risk is the error rate among "
+            "singleton predictions."
+
+    },
+
+    {
+
+        "Table": "Table 7",
+
+        "Footnote":
+
+            "Net benefit is calculated using all "
+            "eligible participants as the denominator. "
+            "Conformal referral policies include "
+            "positive singleton and deferred cases. "
+            "The threshold is illustrative."
+
+    },
+
+    {
+
+        "Table": "Table 8",
+
+        "Footnote":
+
+            "Subgroup results are descriptive. "
+            "Sparse groups and low effective sample "
+            "sizes require cautious interpretation."
+
+    },
+
+    {
+
+        "Table": "Table 9",
+
+        "Footnote":
+
+            "SHAP explains frozen base-model predictions. "
+            "Importance rankings are not causal effects "
+            "and may depend on correlated predictors."
+
+    }
+
+])
+
+MAIN_TABLES[
+    "Table_Footnotes"
+] = table_footnotes
+
+MAIN_TABLES[
+    "Model_Characteristics"
+] = model_characteristics
+
+# ============================================================
+# 11. SUPPLEMENTARY TABLES
+# ============================================================
+
+print("\n[6/12] Preparing supplementary tables...")
+
+SUPPLEMENT_TABLES = {}
+
+# Each entry specifies the source stage, worksheet,
+# and publication-oriented title.
+#
+# Large source tables remain in the verified
+# source archive instead of being duplicated
+# into an excessively large workbook.
+
+SUPPLEMENT_SPEC = [
+
+    (
+        "S01", "09", "Cohort_Summary",
+        "Cohort eligibility and outcome availability"
+    ),
+
+    (
+        "S02", "09", "UACR_Verification",
+        "Verification of urinary albumin-creatinine ratio"
+    ),
+
+    (
+        "S03", "07", "Master_Dictionary",
+        "Harmonized variable dictionary"
+    ),
+
+    (
+        "S04", "07", "Feature_Sets",
+        "Predictor feature sets"
+    ),
+
+    (
+        "S05", "08", "Cleaning_Log",
+        "Data cleaning and harmonization"
+    ),
+
+    (
+        "S06", "10", "Predictor_Missingness",
+        "Predictor missingness"
+    ),
+
+    (
+        "S07", "10", "Selection_Balance",
+        "Selection bias diagnostics"
+    ),
+
+    (
+        "S08", "10", "Selection_Model_CV",
+        "Missing outcome selection models"
+    ),
+
+    (
+        "S09", "11", "Table_1",
+        "Historical descriptive statistics"
+    ),
+
+    (
+        "S10", "11", "Statistical_Tests",
+        "Exploratory statistical associations"
+    ),
+
+    (
+        "S11", "11", "High_Correlations",
+        "Highly correlated predictors"
+    ),
+
+    (
+        "S12", "11", "VIF",
+        "Multicollinearity assessment"
+    ),
+
+    (
+        "S13", "14", "All_Model_Results",
+        "Machine learning development results"
+    ),
+
+    (
+        "S14", "14", "Best_Hyperparameters",
+        "Optimized model hyperparameters"
+    ),
+
+    (
+        "S15", "15A", "Weight_Audit",
+        "Historical survey-weight assessment"
+    ),
+
+    (
+        "S16", "15A", "Weighted_Model_Results",
+        "Survey-weighted model evaluation"
+    ),
+
+    (
+        "S17", "16A", None,
+        "Laboratory correction sensitivity analysis"
+    ),
+
+    (
+        "S18", "16B", "Paired_Comparisons",
+        "Sensitivity to laboratory harmonization"
+    ),
+
+    (
+        "S19", "17", None,
+        "Model selection and frozen protocol"
+    ),
+
+    (
+        "S20", "18", None,
+        "Probability calibration selection"
+    ),
+
+    (
+        "S21", "19", None,
+        "Historical calibration assessment"
+    ),
+
+    (
+        "S22", "20", "Conformal_Thresholds",
+        "Frozen conformal prediction thresholds"
+    ),
+
+    (
+        "S23", "21", "Primary_AURC",
+        "Historical risk-coverage performance"
+    ),
+
+    (
+        "S24", "27A2", None,
+        "Temporal survey-weight correction"
+    ),
+
+    (
+        "S25", "27H", "Survey_Design",
+        "Complex survey design characteristics"
+    ),
+
+    (
+        "S26", "27H", "Evaluation_Domains",
+        "Survey-weighted evaluation domains"
+    ),
+
+    (
+        "S27", "27H", "All_Performance_CI",
+        "Complete predictive performance intervals"
+    ),
+
+    (
+        "S28", "27H", "All_Paired_Comparisons",
+        "All paired model comparisons"
+    ),
+
+    (
+        "S29", "27H", "Primary_Temporal_Drift",
+        "Temporal performance differences"
+    ),
+
+    (
+        "S30", "27H", "All_Conformal_CI",
+        "Conformal prediction sensitivity analysis"
+    ),
+
+    (
+        "S31", "27H", "Conformal_Comparisons",
+        "Marginal versus Mondrian comparisons"
+    ),
+
+    (
+        "S32", "27H", "Coverage_Target_Assessment",
+        "Assessment of nominal coverage targets"
+    ),
+
+    (
+        "S33", "27E", "Primary_Screening_Policies",
+        "Screening policy performance"
+    ),
+
+    (
+        "S34", "27H", "All_DCA_CI",
+        "Clinical decision utility confidence intervals"
+    ),
+
+    (
+        "S35", "27H", "DCA_Paired_Comparisons",
+        "Paired clinical utility comparisons"
+    ),
+
+    (
+        "S36", "27H", "DCA_Simultaneous_Bands",
+        "Simultaneous decision curve confidence bands"
+    ),
+
+    (
+        "S37", "27F", "Primary_Performance",
+        "Subgroup predictive performance"
+    ),
+
+    (
+        "S38", "27F", "Primary_Conformal",
+        "Subgroup conformal coverage"
+    ),
+
+    (
+        "S39", "27F", "Primary_Screening",
+        "Subgroup screening outcomes"
+    ),
+
+    (
+        "S40", "27F", "Primary_Clinical_Utility",
+        "Subgroup clinical decision utility"
+    ),
+
+    (
+        "S41", "27F", "Primary_Performance_Gaps",
+        "Predictive performance disparities"
+    ),
+
+    (
+        "S42", "27F", "Primary_Conformal_Gaps",
+        "Conformal coverage disparities"
+    ),
+
+    (
+        "S43", "27G", "Distribution_Shift",
+        "Temporal distribution shift"
+    ),
+
+    (
+        "S44", "27G", "Missingness_Shift",
+        "Temporal missingness shift"
+    ),
+
+    (
+        "S45", "27G", "Adversarial_Validation",
+        "Adversarial cycle discrimination"
+    ),
+
+    (
+        "S46", "27G", "Primary_SHAP_Importance",
+        "Primary model SHAP importance"
+    ),
+
+    (
+        "S47", "27G", "SHAP_Stability",
+        "Temporal SHAP rank stability"
+    ),
+
+    (
+        "S48", "27G", "Accepted_Deferred",
+        "SHAP patterns in accepted and deferred cases"
+    ),
+
+    (
+        "S49", "27H", "Bootstrap_Stability",
+        "Bootstrap convergence diagnostics"
+    ),
+
+    (
+        "S50", "27H", "Replicate_Factor_Audit",
+        "Survey-bootstrap replicate diagnostics"
+    )
+
+]
+
+supplement_index_rows = []
+
+for table_id, stage, sheet, title in SUPPLEMENT_SPEC:
+
+    path = REPORTS[stage]
+
+    with pd.ExcelFile(path) as book:
+
+        available = book.sheet_names
+
+        if sheet is None:
+
+            # A whole-report reference is retained
+            # rather than selecting an arbitrary worksheet.
+
+            supplement_index_rows.append({
+
+                "Supplement_ID": table_id,
+
+                "Title": title,
+
+                "Stage": stage,
+
+                "Worksheet": "Complete source report",
+
+                "Status": "Archived source reference",
+
+                "Source_Path": relative(path)
+
+            })
+
+            continue
+
+        if sheet not in available:
+
+            supplement_index_rows.append({
+
+                "Supplement_ID": table_id,
+
+                "Title": title,
+
+                "Stage": stage,
+
+                "Worksheet": sheet,
+
+                "Status": "Worksheet requires manual mapping",
+
+                "Source_Path": relative(path)
+
+            })
+
+            review(
+
+                f"Supplement {table_id}",
+
+                f"Requested worksheet '{sheet}' was "
+                f"not found in Cell {stage}. "
+                "Map the appropriate source worksheet "
+                "before final publication.",
+
+                priority="Medium"
+
+            )
+
+            continue
+
+        table = pd.read_excel(
+            book,
+            sheet_name=sheet
+        )
+
+    if len(table) > 25000:
+
+        supplement_index_rows.append({
+
+            "Supplement_ID": table_id,
+
+            "Title": title,
+
+            "Stage": stage,
+
+            "Worksheet": sheet,
+
+            "Status": "Large table retained in source archive",
+
+            "Source_Path": relative(path)
+
+        })
+
+        del table
+
+        continue
+
+    SUPPLEMENT_TABLES[
+        table_id
+    ] = save_table(
+
+        table,
+
+        table_id,
+
+        title,
+
+        f"Cell {stage} / {sheet}",
+
+        SUPPLEMENT,
+
+        "Supplementary candidate",
+
+        "Source table retained without changing estimates."
+
+    )
+
+    supplement_index_rows.append({
+
+        "Supplement_ID": table_id,
+
+        "Title": title,
+
+        "Stage": stage,
+
+        "Worksheet": sheet,
+
+        "Status": "Exported",
+
+        "Source_Path": relative(path)
+
+    })
+
+supplement_index = pd.DataFrame(
+    supplement_index_rows
+)
+
+SUPPLEMENT_TABLES[
+    "Supplement_Index"
+] = supplement_index
+
+print(
+    "Supplementary tables exported:",
+    len(SUPPLEMENT_TABLES)-1
+)
+
+# ============================================================
+# 12. NUMERIC RESULTS REPRODUCTION
+# ============================================================
+
+print("\n[7/12] Reproducing selected key estimates...")
+
+# These calculations reproduce existing point estimates.
+# They do not fit models or perform new hypothesis tests.
+
+from sklearn.metrics import (
+    roc_auc_score,
+    average_precision_score
+)
+
+pred_columns = [
+
+    "Participant_ID",
+
+    "Albuminuria",
+
+    "Eligible_Common_Weighted",
+
+    "Phlebotomy_Weight"
+
+] + [
+
+    f"{mid}__{PRIMARY_SCENARIO}"
+
+    for mid in APPROVED_MODELS
+
+]
+
+prediction_data = pd.read_parquet(
+
+    temporal_path,
+
+    columns=pred_columns
+
+)
+
+prediction_data = prediction_data.loc[
+
+    prediction_data[
+        "Eligible_Common_Weighted"
+    ].astype(bool)
+
+].copy()
+
+y = prediction_data[
+    "Albuminuria"
+].to_numpy(int)
+
+w = prediction_data[
+    "Phlebotomy_Weight"
+].to_numpy(float)
+
+reproduction_rows = []
+
+for mid in APPROVED_MODELS:
+
+    p = prediction_data[
+
+        f"{mid}__{PRIMARY_SCENARIO}"
+
+    ].to_numpy(float)
+
+    metrics = {
+
+        "AUROC":
+
+            roc_auc_score(
+                y,
+                p,
+                sample_weight=w
+            ),
+
+        "AUPRC":
+
+            average_precision_score(
+                y,
+                p,
+                sample_weight=w
+            ),
+
+        "Brier_Score":
+
+            np.average(
+                (y-p)**2,
+                weights=w
+            ),
+
+        "Observed_Prevalence":
+
+            np.average(
+                y,
+                weights=w
+            )
+
+    }
+
+    for metric, actual in metrics.items():
+
+        expected = performance_row(
+
+            mid,
+
+            metric
+
+        )["Estimate"]
+
+        difference = abs(
+            actual-expected
+        )
+
+        passed = difference <= 1e-10
+
+        reproduction_rows.append({
+
+            "Model_ID": mid,
+
+            "Metric": metric,
+
+            "Reported_Estimate": expected,
+
+            "Reproduced_Estimate": actual,
+
+            "Absolute_Difference": difference,
+
+            "Passed": passed
+
+        })
+
+        check(
+
+            f"Final reproduction: {mid} {metric}",
+
+            passed,
+
+            difference
+
+        )
+
+# Reproduce primary conformal estimates.
+
+conformal_registry_path = verified_file(
+
+    BASE
+    / "06_Uncertainty"
+    / "Conformal_Prediction"
+    / "Conformal_Registry.json",
+
+    checkpoint("20")[
+        "Conformal_Registry_SHA256"
+    ]
+
+)
+
+conformal_registry = read_json(
+    conformal_registry_path
+)
+
+for config in conformal_registry[
+    "Configurations"
+]:
+
+    mid = config["Model_ID"]
+
+    method = config["Method"]
+
+    if mid not in PRIMARY_MODELS:
+
+        continue
+
+    if (
+        config["Probability_Scenario"]
+        != PRIMARY_SCENARIO
+    ):
+
+        continue
+
+    if not np.isclose(
+
+        config["Alpha"],
+
+        PRIMARY_ALPHA
+
+    ):
+
+        continue
+
+    p = prediction_data[
+
+        f"{mid}__{PRIMARY_SCENARIO}"
+
+    ].to_numpy(float)
+
+    code = (
+
+        (p <= config["Q0"]).astype(int)
+
+        + 2 * (
+            (1-p) <= config["Q1"]
+        ).astype(int)
+
+    )
+
+    covered = (
+
+        ((y == 0) & np.isin(code, [1, 3]))
+
+        | ((y == 1) & np.isin(code, [2, 3]))
+
+    )
+
+    accepted = np.isin(
+        code,
+        [1, 2]
+    )
+
+    error = (
+
+        ((y == 1) & (code == 1))
+
+        | ((y == 0) & (code == 2))
+
+    )
+
+    positive = y == 1
+
+    negative = y == 0
+
+    refer = code != 1
+
+    metrics = {
+
+        "Marginal_Coverage":
+
+            np.average(
+                covered,
+                weights=w
+            ),
+
+        "Positive_Class_Coverage":
+
+            np.average(
+                covered[positive],
+                weights=w[positive]
+            ),
+
+        "Negative_Class_Coverage":
+
+            np.average(
+                covered[negative],
+                weights=w[negative]
+            ),
+
+        "Deferral_Rate":
+
+            np.average(
+                ~accepted,
+                weights=w
+            ),
+
+        "Selective_Risk":
+
+            np.average(
+                error[accepted],
+                weights=w[accepted]
+            ),
+
+        "Positive_And_Deferred_Referral_Rate":
+
+            np.average(
+                refer,
+                weights=w
+            ),
+
+        "Positive_And_Deferred_Sensitivity":
+
+            np.average(
+                refer[positive],
+                weights=w[positive]
+            )
+
+    }
+
+    for metric, actual in metrics.items():
+
+        expected = conformal_row(
+
+            mid,
+
+            method,
+
+            metric
+
+        )["Estimate"]
+
+        difference = abs(
+            actual-expected
+        )
+
+        passed = difference <= 1e-10
+
+        reproduction_rows.append({
+
+            "Model_ID": mid,
+
+            "Metric": f"{method}__{metric}",
+
+            "Reported_Estimate": expected,
+
+            "Reproduced_Estimate": actual,
+
+            "Absolute_Difference": difference,
+
+            "Passed": passed
+
+        })
+
+        check(
+
+            f"Final conformal reproduction: "
+            f"{mid} {method} {metric}",
+
+            passed,
+
+            difference
+
+        )
+
+    # Reproduce net benefit for conformal referral.
+
+    threshold = ILLUSTRATIVE_THRESHOLD
+
+    tp = np.sum(
+        w * positive * refer
+    ) / w.sum()
+
+    fp = np.sum(
+        w * negative * refer
+    ) / w.sum()
+
+    actual = (
+
+        tp
+
+        - fp * threshold / (1-threshold)
+
+    )
+
+    expected = dca_row(
+
+        mid,
+
+        f"{method}_Positive_And_Deferred"
+
+    )["Estimate"]
+
+    difference = abs(
+        actual-expected
+    )
+
+    passed = difference <= 1e-10
+
+    reproduction_rows.append({
+
+        "Model_ID": mid,
+
+        "Metric": f"{method}__Net_Benefit",
+
+        "Reported_Estimate": expected,
+
+        "Reproduced_Estimate": actual,
+
+        "Absolute_Difference": difference,
+
+        "Passed": passed
+
+    })
+
+    check(
+
+        f"Final DCA reproduction: {mid} {method}",
+
+        passed,
+
+        difference
+
+    )
+
+for mid in PRIMARY_MODELS:
+
+    p = prediction_data[
+
+        f"{mid}__{PRIMARY_SCENARIO}"
+
+    ].to_numpy(float)
+
+    threshold = ILLUSTRATIVE_THRESHOLD
+
+    refer = p >= threshold
+
+    tp = np.sum(
+
+        w * (y == 1) * refer
+
+    ) / w.sum()
+
+    fp = np.sum(
+
+        w * (y == 0) * refer
+
+    ) / w.sum()
+
+    actual = (
+
+        tp
+
+        - fp * threshold / (1-threshold)
+
+    )
+
+    expected = dca_row(
+
+        mid,
+
+        "Probability_Threshold"
+
+    )["Estimate"]
+
+    difference = abs(
+        actual-expected
+    )
+
+    passed = difference <= 1e-10
+
+    reproduction_rows.append({
+
+        "Model_ID": mid,
+
+        "Metric": "Probability_Threshold__Net_Benefit",
+
+        "Reported_Estimate": expected,
+
+        "Reproduced_Estimate": actual,
+
+        "Absolute_Difference": difference,
+
+        "Passed": passed
+
+    })
+
+    check(
+
+        f"Final probability DCA reproduction: {mid}",
+
+        passed,
+
+        difference
+
+    )
+
+metric_reproduction = pd.DataFrame(
+    reproduction_rows
+)
+
+check(
+    "All final metric reproduction checks passed",
+    metric_reproduction["Passed"].all()
+)
+
+display(metric_reproduction)
+
+# ============================================================
+# 13. KEY RESEARCH FINDINGS
+# ============================================================
+
+print("\n[8/12] Generating research findings summary...")
+
+# All numerical statements are generated from the
+# verified reports rather than manually entered.
+
+# ------------------------------------------------------------
+# Finding 1 — Cohort
+# ------------------------------------------------------------
+
+total_unique = sum(
+
+    len(ids)
+
+    for ids in partition_ids.values()
+
+)
+
+temporal_n = len(temporal)
+
+temporal_positive = int(
+
+    temporal["Albuminuria"].eq(1).sum()
+
+)
+
+weighted_prevalence = np.average(
+
+    common["Albuminuria"],
+
+    weights=common["Phlebotomy_Weight"]
+
+)
+
+add_finding(
+
+    "F01",
+
+    "Study population",
+
+    (
+
+        f"The study included {total_unique:,} unique "
+        f"participants across the analytical partitions. "
+        f"The independent temporal cohort contained "
+        f"{temporal_n:,} participants, including "
+        f"{temporal_positive:,} with albuminuria. "
+        f"The common survey-weighted evaluation domain "
+        f"contained {len(common):,} participants, with "
+        f"a weighted albuminuria prevalence of "
+        f"{100*weighted_prevalence:.2f}%."
+
+    ),
+
+    "Verified modeling partitions and Cell 27E",
+
+    "The weighted prevalence is conditional on "
+    "observed UACR and applicable survey eligibility.",
+
+    "Descriptive"
+
+)
+
+# ------------------------------------------------------------
+# Finding 2 — Primary discrimination
+# ------------------------------------------------------------
+
+m2_auc = performance_row(
+    "M2",
+    "AUROC"
+)
+
+m4_auc = performance_row(
+    "M4",
+    "AUROC"
+)
+
+auc_test = select_one(
+
+    primary_tests,
+
+    Metric="AUROC"
+
+)
+
+add_finding(
+
+    "F02",
+
+    "Temporal discrimination",
+
+    (
+
+        f"Temporal AUROC was {row_ci(m2_auc)} "
+        f"for M2 and {row_ci(m4_auc)} for M4. "
+        f"The paired difference was "
+        f"{row_ci(auc_test)}, with a Holm-adjusted "
+        f"p-value of "
+        f"{format_p(auc_test['Holm_Adjusted_P_Value'])}."
+
+    ),
+
+    "Cell 27H / Primary_Paired_Tests",
+
+    (
+
+        "The primary AUROC comparison met the "
+        "prespecified adjusted significance criterion."
+
+        if auc_test[
+            "Primary_Significant_After_Holm"
+        ]
+
+        else
+
+        "The primary AUROC comparison did not meet "
+        "the adjusted significance criterion. "
+        "Equivalence was not established."
+
+    ),
+
+    "Primary statistical comparison"
+
+)
+
+# ------------------------------------------------------------
+# Finding 3 — Brier score
+# ------------------------------------------------------------
+
+m2_brier = performance_row(
+
+    "M2",
+
+    "Brier_Score"
+
+)
+
+m4_brier = performance_row(
+
+    "M4",
+
+    "Brier_Score"
+
+)
+
+brier_test = select_one(
+
+    primary_tests,
+
+    Metric="Brier_Score"
+
+)
+
+add_finding(
+
+    "F03",
+
+    "Probabilistic performance",
+
+    (
+
+        f"Temporal Brier scores were "
+        f"{row_ci(m2_brier)} for M2 and "
+        f"{row_ci(m4_brier)} for M4. "
+        f"The paired difference was "
+        f"{row_ci(brier_test)}, with a Holm-adjusted "
+        f"p-value of "
+        f"{format_p(brier_test['Holm_Adjusted_P_Value'])}."
+
+    ),
+
+    "Cell 27H / Primary_Paired_Tests",
+
+    (
+
+        "The primary Brier score comparison met "
+        "the adjusted significance criterion."
+
+        if brier_test[
+            "Primary_Significant_After_Holm"
+        ]
+
+        else
+
+        "The primary Brier score comparison did "
+        "not meet the adjusted significance criterion. "
+        "Brier score reflects both calibration and "
+        "discrimination and is affected by prevalence."
+
+    ),
+
+    "Primary statistical comparison"
+
+)
+
+# ------------------------------------------------------------
+# Findings 4–5 — Temporal generalizability
+# ------------------------------------------------------------
+
+for mid in PRIMARY_MODELS:
+
+    r = select_one(
+
+        primary_drift,
+
+        Model_ID=mid,
+
+        Metric="AUROC"
+
+    )
+
+    add_finding(
+
+        f"F04_{mid}",
+
+        "Temporal generalizability",
+
+        (
+
+            f"For {mid}, AUROC changed from "
+            f"{r['Historical_Estimate']:.4f} "
+            f"in historical assessment to "
+            f"{r['Temporal_Estimate']:.4f} "
+            f"in temporal validation. "
+            f"The difference was {row_ci(r)}."
+
+        ),
+
+        "Cell 27H / Primary_Temporal_Drift",
+
+        "This comparison is exploratory and "
+        "does not establish noninferiority or equivalence.",
+
+        "Exploratory inference"
+
+    )
+
+# ------------------------------------------------------------
+# Findings 6–7 — Calibration
+# ------------------------------------------------------------
+
+for mid in PRIMARY_MODELS:
+
+    intercept = performance_row(
+
+        mid,
+
+        "Calibration_Intercept"
+
+    )
+
+    slope = performance_row(
+
+        mid,
+
+        "Calibration_Slope"
+
+    )
+
+    ece = performance_row(
+
+        mid,
+
+        "ECE"
+
+    )
+
+    add_finding(
+
+        f"F05_{mid}",
+
+        "Calibration",
+
+        (
+
+            f"For {mid}, temporal calibration "
+            f"intercept was {row_ci(intercept)}, "
+            f"calibration slope was {row_ci(slope)}, "
+            f"and ECE was {row_ci(ece)}."
+
+        ),
+
+        "Cell 27H / Primary_Performance_CI",
+
+        "Discrimination and calibration should "
+        "be interpreted separately. Assessment "
+        "coefficients were not used to recalibrate "
+        "temporal predictions.",
+
+        "Survey-adjusted estimation"
+
+    )
+
+# ------------------------------------------------------------
+# Findings 8–9 — Overall versus positive coverage
+# ------------------------------------------------------------
+
+for mid in PRIMARY_MODELS:
+
+    marginal_overall = conformal_row(
+
+        mid,
+
+        "Marginal",
+
+        "Marginal_Coverage"
+
+    )
+
+    marginal_positive = conformal_row(
+
+        mid,
+
+        "Marginal",
+
+        "Positive_Class_Coverage"
+
+    )
+
+    mondrian_overall = conformal_row(
+
+        mid,
+
+        "Mondrian",
+
+        "Marginal_Coverage"
+
+    )
+
+    mondrian_positive = conformal_row(
+
+        mid,
+
+        "Mondrian",
+
+        "Positive_Class_Coverage"
+
+    )
+
+    add_finding(
+
+        f"F06_{mid}",
+
+        "Conformal prediction",
+
+        (
+
+            f"For {mid}, marginal conformal prediction "
+            f"achieved overall coverage of "
+            f"{row_ci(marginal_overall, 2, True)} "
+            f"but positive-class coverage of "
+            f"{row_ci(marginal_positive, 2, True)}. "
+            f"Mondrian conformal prediction achieved "
+            f"overall coverage of "
+            f"{row_ci(mondrian_overall, 2, True)} "
+            f"and positive-class coverage of "
+            f"{row_ci(mondrian_positive, 2, True)}."
+
+        ),
+
+        "Cell 27H / Primary_Conformal_CI",
+
+        "Aggregate coverage can conceal inadequate "
+        "coverage of clinically important positive cases.",
+
+        "Survey-adjusted estimation"
+
+    )
+
+# ------------------------------------------------------------
+# Findings 10–11 — Positive coverage improvement
+# ------------------------------------------------------------
+
+for mid in PRIMARY_MODELS:
+
+    r = select_one(
+
+        conformal_comparisons,
+
+        Partition=TEMPORAL_PARTITION,
+
+        Model_ID=mid,
+
+        Alpha=PRIMARY_ALPHA,
+
+        Metric="Positive_Class_Coverage"
+
+    )
+
+    add_finding(
+
+        f"F07_{mid}",
+
+        "Class-conditional coverage",
+
+        (
+
+            f"For {mid}, Mondrian minus marginal "
+            f"positive-class coverage was "
+            f"{100*r['Estimate']:.2f} percentage points "
+            f"(95% CI "
+            f"{100*r['CI_Lower']:.2f} to "
+            f"{100*r['CI_Upper']:.2f})."
+
+        ),
+
+        "Cell 27H / Conformal_Comparisons",
+
+        "Class-conditional coverage improvement is "
+        "an exploratory comparison and does not "
+        "establish nominal conformal validity "
+        "under distribution shift.",
+
+        "Exploratory paired inference"
+
+    )
+
+# ------------------------------------------------------------
+# Findings 12–13 — Deferral trade-off
+# ------------------------------------------------------------
+
+for mid in PRIMARY_MODELS:
+
+    marginal_deferral = conformal_row(
+
+        mid,
+
+        "Marginal",
+
+        "Deferral_Rate"
+
+    )
+
+    mondrian_deferral = conformal_row(
+
+        mid,
+
+        "Mondrian",
+
+        "Deferral_Rate"
+
+    )
+
+    marginal_risk = conformal_row(
+
+        mid,
+
+        "Marginal",
+
+        "Selective_Risk"
+
+    )
+
+    mondrian_risk = conformal_row(
+
+        mid,
+
+        "Mondrian",
+
+        "Selective_Risk"
+
+    )
+
+    add_finding(
+
+        f"F08_{mid}",
+
+        "Selective prediction",
+
+        (
+
+            f"For {mid}, deferral changed from "
+            f"{row_ci(marginal_deferral, 2, True)} "
+            f"with marginal conformal prediction to "
+            f"{row_ci(mondrian_deferral, 2, True)} "
+            f"with Mondrian prediction. "
+            f"Selective risk changed from "
+            f"{row_ci(marginal_risk, 2, True)} to "
+            f"{row_ci(mondrian_risk, 2, True)}."
+
+        ),
+
+        "Cell 27H / Primary_Conformal_CI",
+
+        "Coverage, deferral and selective risk "
+        "represent different aspects of reliability. "
+        "The composition of accepted cases also changes.",
+
+        "Survey-adjusted estimation"
+
+    )
+
+# ------------------------------------------------------------
+# Findings 14–15 — Clinical decision utility
+# ------------------------------------------------------------
+
+for mid in PRIMARY_MODELS:
+
+    probability_nb = dca_row(
+
+        mid,
+
+        "Probability_Threshold"
+
+    )
+
+    marginal_nb = dca_row(
+
+        mid,
+
+        "Marginal_Positive_And_Deferred"
+
+    )
+
+    mondrian_nb = dca_row(
+
+        mid,
+
+        "Mondrian_Positive_And_Deferred"
+
+    )
+
+    comparison = select_one(
+
+        dca_comparisons,
+
+        Partition=TEMPORAL_PARTITION,
+
+        Comparison=(
+            f"{mid}_Mondrian_"
+            "Positive_And_Deferred_vs_Probability"
+        ),
+
+        Threshold=ILLUSTRATIVE_THRESHOLD
+
+    )
+
+    add_finding(
+
+        f"F09_{mid}",
+
+        "Clinical decision utility",
+
+        (
+
+            f"At the illustrative threshold of "
+            f"{100*ILLUSTRATIVE_THRESHOLD:.0f}%, "
+            f"net benefit for {mid} was "
+            f"{row_ci(probability_nb)} for "
+            f"probability-based referral, "
+            f"{row_ci(marginal_nb)} for marginal "
+            f"conformal referral, and "
+            f"{row_ci(mondrian_nb)} for Mondrian "
+            f"conformal referral. "
+            f"The Mondrian-minus-probability "
+            f"difference was {row_ci(comparison)}."
+
+        ),
+
+        "Cell 27H / DCA_Paired_Comparisons",
+
+        "Improved uncertainty coverage does not "
+        "necessarily imply improved clinical net benefit. "
+        "The threshold and comparison are exploratory "
+        "and require clinical justification.",
+
+        "Exploratory paired inference"
+
+    )
+
+# ------------------------------------------------------------
+# Findings 16–17 — Fairness and explainability
+# ------------------------------------------------------------
+
+add_finding(
+
+    "F10",
+
+    "Subgroup fairness",
+
+    "Temporal subgroup analyses evaluated predictive "
+    "performance, calibration, conformal coverage, "
+    "referral decisions and clinical utility across "
+    "demographic and clinical groups.",
+
+    "Cell 27F / Primary_Performance, "
+    "Primary_Conformal and Primary_Clinical_Utility",
+
+    "Subgroup disparities should be interpreted "
+    "descriptively, considering effective sample sizes, "
+    "event counts and the absence of formal subgroup "
+    "equivalence testing.",
+
+    "Descriptive"
+
+)
+
+add_finding(
+
+    "F11",
+
+    "Explainability and distribution shift",
+
+    "Temporal SHAP importance, feature-rank stability "
+    "and distribution-shift diagnostics were evaluated "
+    "using the frozen base models.",
+
+    "Cell 27G / Primary_SHAP_Stability, "
+    "Primary_SHAP_Importance and Adversarial_Validation",
+
+    "Feature-rank stability is not evidence of "
+    "causality, individual-level explanation stability "
+    "or immunity to future distribution shift.",
+
+    "Descriptive"
+
+)
+
+findings_table = pd.DataFrame(
+    FINDINGS
+)
+
+findings_table.to_csv(
+
+    SUMMARY_DIR
+    / "Key_Research_Findings.csv",
+
+    index=False
+
+)
+
+# ============================================================
+# 14. RESEARCH FINDINGS NARRATIVE
+# ============================================================
+
+narrative = [
+
+    "# Research Findings Summary",
+
+    "",
+
+    "## Working research title",
+
+    "",
+
+    "Uncertainty-Aware Machine Learning for "
+    "Albuminuria Screening: Temporal Generalizability, "
+    "Probability Calibration, and Clinical Decision Utility",
+
+    "",
+
+    f"Target journal: {TARGET_JOURNAL}",
+
+    "",
+
+    "Status: Internal manuscript-development draft. "
+    "Not yet approved for submission.",
+
+    "",
+
+    "## Scope",
+
+    "",
+
+    "The outcome is prevalent albuminuria defined "
+    "using a single UACR measurement. The study "
+    "does not establish chronic kidney disease "
+    "or predict future disease onset.",
+
+    "",
+
+    "## Key findings",
+
+    ""
+
+]
+
+for r in findings_table.itertuples(
+    index=False
+):
+
+    narrative.extend([
+
+        f"### {r.Finding_ID}: {r.Domain}",
+
+        "",
+
+        r.Statement,
+
+        "",
+
+        f"Interpretation: {r.Interpretation}",
+
+        "",
+
+        f"Evidence classification: {r.Evidence_Type}",
+
+        "",
+
+        f"Source: {r.Source}",
+
+        ""
+
+    ])
+
+narrative.extend([
+
+    "## Candidate central research message",
+
+    "",
+
+    "Temporal predictive performance, aggregate "
+    "conformal coverage, class-specific reliability "
+    "and clinical decision utility should not be "
+    "treated as interchangeable measures of model quality. "
+    "The results motivate joint evaluation of these "
+    "dimensions when assessing screening models.",
+
+    "",
+
+    "## Important restrictions",
+
+    "",
+
+    "- Do not claim superiority unless supported "
+    "by the prespecified adjusted hypothesis tests.",
+
+    "- Do not claim equivalence or noninferiority "
+    "from non-significant differences.",
+
+    "- Do not interpret SHAP as a causal effect.",
+
+    "- Do not claim guaranteed conformal coverage "
+    "under temporal distribution shift.",
+
+    "- Do not present estimated net benefit as "
+    "observed clinical effectiveness.",
+
+    "- Do not present a single UACR measurement "
+    "as a confirmed CKD diagnosis.",
+
+    "- Do not claim novelty until the literature "
+    "review has been completed.",
+
+    ""
+
+])
+
+narrative_path = (
+
+    SUMMARY_DIR
+
+    / "Research_Findings_Summary.md"
+
+)
+
+narrative_path.write_text(
+
+    "\n".join(narrative),
+
+    encoding="utf-8"
+
+)
+
+# ============================================================
+# 15. FIGURE CONSOLIDATION
+# ============================================================
+
+print("\n[9/12] Organizing publication figures...")
+
+# Original figures are copied without modifying
+# plotted values or replacing their underlying data.
+#
+# Candidate figures are not yet final publication figures.
+
+FIGURE_EXTENSIONS = {
+
+    ".png",
+
+    ".pdf",
+
+    ".svg",
+
+    ".tiff",
+
+    ".tif",
+
+    ".jpg",
+
+    ".jpeg"
+
+}
+
+TEMPORAL_FIGURES_ROOT = (
+
+    FIGURES_ROOT
+
+    / "Temporal_Validation"
+
+)
+
+check(
+    "Temporal figures directory exists",
+    TEMPORAL_FIGURES_ROOT.exists()
+)
+
+MAIN_CANDIDATE_PATTERNS = [
+
+    (
+        "Predictive performance",
+
+        r"27H.*Fig01_Temporal_AUROC"
+    ),
+
+    (
+        "Probabilistic performance",
+
+        r"27H.*Fig02_Temporal_Brier"
+    ),
+
+    (
+        "Temporal generalizability",
+
+        r"27H.*Temporal_Drift_AUROC"
+    ),
+
+    (
+        "Temporal generalizability",
+
+        r"27H.*Temporal_Drift_Brier"
+    ),
+
+    (
+        "Conformal reliability",
+
+        r"27H.*Conformal_Marginal_Coverage"
+    ),
+
+    (
+        "Conformal reliability",
+
+        r"27H.*Conformal_Positive_Class_Coverage"
+    ),
+
+    (
+        "Selective prediction",
+
+        r"27H.*Fig10_Deferral_Rates"
+    ),
+
+    (
+        "Selective prediction",
+
+        r"27H.*Fig11_Selective_Risk"
+    ),
+
+    (
+        "Clinical decision utility",
+
+        r"27H.*DCA_Pointwise_CI_M2"
+    ),
+
+    (
+        "Clinical decision utility",
+
+        r"27H.*DCA_Pointwise_CI_M4"
+    ),
+
+    (
+        "Probability calibration",
+
+        r"27C.*(Reliability|Calibration_Curve)"
+    ),
+
+    (
+        "Explainability",
+
+        r"27G.*(SHAP_Stability|SHAP_Importance)"
+    )
+
+]
+
+figure_files = sorted([
+
+    p
+
+    for p in TEMPORAL_FIGURES_ROOT.rglob("*")
+
+    if p.is_file()
+
+    and p.suffix.lower()
+    in FIGURE_EXTENSIONS
+
+])
+
+check(
+    "Temporal figures available",
+    len(figure_files) > 0
+)
+
+for path in figure_files:
+
+    source_relative = str(
+
+        path.relative_to(
+            TEMPORAL_FIGURES_ROOT
+        )
+
+    )
+
+    category = "Supplementary candidate"
+
+    theme = "Supporting analysis"
+
+    for label, pattern in MAIN_CANDIDATE_PATTERNS:
+
+        if re.search(
+
+            pattern,
+
+            source_relative,
+
+            flags=re.IGNORECASE
+
+        ):
+
+            category = "Main candidate"
+
+            theme = label
+
+            break
+
+    destination_root = (
+
+        MAIN_FIGURES
+
+        if category == "Main candidate"
+
+        else SUPPLEMENT_FIGURES
+
+    )
+
+    destination = (
+
+        destination_root
+
+        / path.relative_to(
+            TEMPORAL_FIGURES_ROOT
+        )
+
+    )
+
+    destination.parent.mkdir(
+
+        parents=True,
+
+        exist_ok=True
+
+    )
+
+    source_hash = sha256(path)
+
+    if (
+
+        not destination.exists()
+
+        or sha256(destination)
+        != source_hash
+
+    ):
+
+        shutil.copy2(
+
+            path,
+
+            destination
+
+        )
+
+    check(
+
+        f"Figure copy verified: {source_relative}",
+
+        sha256(destination)
+        == source_hash
+
+    )
+
+    figure_id = str(
+
+        path.relative_to(
+            TEMPORAL_FIGURES_ROOT
+        ).with_suffix("")
+
+    )
+
+    figure_rows = {
+
+        "Figure_ID": figure_id,
+
+        "Theme": theme,
+
+        "Category": category,
+
+        "Format": path.suffix.lower(),
+
+        "Original_Path": relative(path),
+
+        "Publication_Candidate_Path": relative(
+            destination
+        ),
+
+        "SHA256": source_hash,
+
+        "Final_Selection_Approved": False
+
+    }
+
+    FIGURE_ROWS.append(
+        figure_rows
+    )
+
+figure_registry = pd.DataFrame(
+    FIGURE_ROWS
+)
+
+figure_registry.to_csv(
+
+    FIGURES / "Figure_Registry.csv",
+
+    index=False
+
+)
+
+unique_figures = figure_registry.drop_duplicates(
+
+    subset=["Figure_ID"]
+
+)
+
+main_figure_candidates = unique_figures.loc[
+
+    unique_figures["Category"].eq(
+        "Main candidate"
+    )
+
+]
+
+# ============================================================
+# 16. PROPOSED MANUSCRIPT STRUCTURE
+# ============================================================
+
+manuscript_plan = pd.DataFrame([
+
+    {
+
+        "Section": "Abstract",
+
+        "Suggested_Words": 150,
+
+        "Content":
+
+            "Research objective, temporal validation, "
+            "primary predictive performance, "
+            "class-specific coverage and clinical "
+            "utility trade-offs.",
+
+        "Primary_Evidence":
+
+            "Cell 27H and verified cohort counts"
+
+    },
+
+    {
+
+        "Section": "Introduction",
+
+        "Suggested_Words": 650,
+
+        "Content":
+
+            "Clinical relevance of albuminuria, "
+            "limitations of discrimination-only "
+            "evaluation, temporal generalizability "
+            "and uncertainty-aware screening.",
+
+        "Primary_Evidence":
+
+            "Literature review pending"
+
+    },
+
+    {
+
+        "Section": "Results: Study population",
+
+        "Suggested_Words": 200,
+
+        "Content":
+
+            "Cohort construction, missing outcomes, "
+            "analytical partitions and survey domains.",
+
+        "Primary_Evidence":
+
+            "Table 1 and Supplementary Tables S01-S08"
+
+    },
+
+    {
+
+        "Section": "Results: Temporal performance",
+
+        "Suggested_Words": 350,
+
+        "Content":
+
+            "Discrimination, probabilistic performance, "
+            "paired comparisons and temporal changes.",
+
+        "Primary_Evidence":
+
+            "Tables 2-4"
+
+    },
+
+    {
+
+        "Section": "Results: Calibration",
+
+        "Suggested_Words": 250,
+
+        "Content":
+
+            "Calibration intercept, slope, ECE "
+            "and sensitivity to calibration strategy.",
+
+        "Primary_Evidence":
+
+            "Table 5"
+
+    },
+
+    {
+
+        "Section": "Results: Uncertainty",
+
+        "Suggested_Words": 400,
+
+        "Content":
+
+            "Overall versus positive-class coverage, "
+            "deferral, selective risk and coverage "
+            "target shortfalls.",
+
+        "Primary_Evidence":
+
+            "Table 6"
+
+    },
+
+    {
+
+        "Section": "Results: Clinical utility",
+
+        "Suggested_Words": 350,
+
+        "Content":
+
+            "Net benefit across threshold probabilities "
+            "and referral-policy trade-offs.",
+
+        "Primary_Evidence":
+
+            "Table 7 and DCA figures"
+
+    },
+
+    {
+
+        "Section": "Results: Fairness and robustness",
+
+        "Suggested_Words": 300,
+
+        "Content":
+
+            "Key subgroup disparities, temporal "
+            "distribution shift and SHAP stability.",
+
+        "Primary_Evidence":
+
+            "Tables 8-9 and supporting figures"
+
+    },
+
+    {
+
+        "Section": "Discussion",
+
+        "Suggested_Words": 1250,
+
+        "Content":
+
+            "Principal findings, comparison with "
+            "literature, clinical implications, "
+            "methodological implications, limitations "
+            "and future validation.",
+
+        "Primary_Evidence":
+
+            "Integrated findings and literature review"
+
+    },
+
+    {
+
+        "Section": "Methods",
+
+        "Suggested_Words": 2200,
+
+        "Content":
+
+            "Study design, population, outcome, "
+            "predictors, survey design, preprocessing, "
+            "model selection, calibration, conformal "
+            "prediction, selective prediction, DCA, "
+            "fairness, SHAP and statistical inference.",
+
+        "Primary_Evidence":
+
+            "Locked protocol and source reports"
+
+    }
+
+])
+
+manuscript_plan.to_csv(
+
+    MAIN / "Proposed_Manuscript_Structure.csv",
+
+    index=False
+
+)
+
+# Candidate final display items.
+# These are proposed composites, not automatically
+# generated multi-panel figures.
+
+display_plan = pd.DataFrame([
+
+    {
+
+        "Proposed_Item": "Main Table 1",
+
+        "Title": "Study cohorts and participant characteristics",
+
+        "Candidate_Sources":
+
+            "Table 1 plus selected baseline "
+            "characteristics from source data",
+
+        "Status": "Requires editorial assembly"
+
+    },
+
+    {
+
+        "Proposed_Item": "Main Table 2",
+
+        "Title": "Temporal predictive performance and inference",
+
+        "Candidate_Sources":
+
+            "Candidate Tables 2-5",
+
+        "Status": "Requires editorial consolidation"
+
+    },
+
+    {
+
+        "Proposed_Item": "Main Table 3",
+
+        "Title": "Uncertainty-aware screening and clinical utility",
+
+        "Candidate_Sources":
+
+            "Candidate Tables 6-7",
+
+        "Status": "Requires editorial consolidation"
+
+    },
+
+    {
+
+        "Proposed_Item": "Figure 1",
+
+        "Title": "Study design and analytical framework",
+
+        "Candidate_Sources":
+
+            "Frozen protocol and cohort flow",
+
+        "Status": "New schematic required"
+
+    },
+
+    {
+
+        "Proposed_Item": "Figure 2",
+
+        "Title": "Temporal performance and calibration",
+
+        "Candidate_Sources":
+
+            "Cell 27C and Cell 27H figures",
+
+        "Status": "Multi-panel assembly required"
+
+    },
+
+    {
+
+        "Proposed_Item": "Figure 3",
+
+        "Title": "Overall and class-specific conformal coverage",
+
+        "Candidate_Sources":
+
+            "Cell 27D and Cell 27H figures",
+
+        "Status": "Multi-panel assembly required"
+
+    },
+
+    {
+
+        "Proposed_Item": "Figure 4",
+
+        "Title": "Coverage, deferral and selective risk",
+
+        "Candidate_Sources":
+
+            "Cell 27E and Cell 27H figures",
+
+        "Status": "Multi-panel assembly required"
+
+    },
+
+    {
+
+        "Proposed_Item": "Figure 5",
+
+        "Title": "Clinical decision utility",
+
+        "Candidate_Sources":
+
+            "Cell 27E and Cell 27H DCA figures",
+
+        "Status": "Multi-panel assembly required"
+
+    },
+
+    {
+
+        "Proposed_Item": "Figure 6",
+
+        "Title": "Subgroup reliability and temporal robustness",
+
+        "Candidate_Sources":
+
+            "Cell 27F and Cell 27G figures",
+
+        "Status": "Editorial selection required"
+
+    }
+
+])
+
+display_plan.to_csv(
+
+    MAIN / "Proposed_Display_Item_Plan.csv",
+
+    index=False
+
+)
+
+# ============================================================
+# 17. FINAL METHODOLOGICAL AUDIT
+# ============================================================
+
+print("\n[10/12] Preparing final methodological audit...")
+
+review(
+
+    "Research novelty",
+
+    "Complete a focused literature review covering "
+    "albuminuria screening, temporal validation, "
+    "clinical conformal prediction, class-conditional "
+    "coverage, selective prediction and decision "
+    "curve analysis. Establish the actual research "
+    "gap before claiming novelty.",
+
+    priority="Critical"
+
+)
+
+review(
+
+    "Survey-bootstrap validity",
+
+    "Review Rao-Wu rescaled PSU bootstrap suitability "
+    "for NHANES masked variance units, the available "
+    "design degrees of freedom and the analytical "
+    "domains. Compare against an appropriate "
+    "design-based variance method where feasible.",
+
+    priority="Critical"
+
+)
+
+review(
+
+    "Temporal full survey design frame",
+
+    "Verify that all required masked strata and PSUs "
+    "from the full NHANES 2021-2023 cycle are "
+    "retained in the variance estimation frame, "
+    "including PSUs without eligible analytical "
+    "participants. Investigate any discrepancy "
+    "between full-cycle and adult-frame counts.",
+
+    priority="Critical"
+
+)
+
+review(
+
+    "Survey-weight interpretation",
+
+    "Verify official CDC recommendations for MEC "
+    "and phlebotomy weights, the common-domain "
+    "comparison and the handling of missing UACR. "
+    "Do not claim unconditional national "
+    "representativeness without justification.",
+
+    priority="High"
+
+)
+
+review(
+
+    "Historical partition-adjusted weights",
+
+    "Confirm the rationale and variance implications "
+    "of outcome-stratified partition-adjusted weights "
+    "used for historical assessment.",
+
+    priority="High"
+
+)
+
+review(
+
+    "Conditional inference",
+
+    "State explicitly that confidence intervals "
+    "condition on frozen models, preprocessing, "
+    "calibrators and conformal thresholds. "
+    "Training and calibration estimation uncertainty "
+    "were not propagated through model refitting.",
+
+    priority="High"
+
+)
+
+review(
+
+    "Bootstrap interval interpretation",
+
+    "Review percentile interval behavior and "
+    "centered-bootstrap p-values given the small "
+    "number of masked PSUs. A high fraction of "
+    "finite replicates does not by itself establish "
+    "valid interval coverage.",
+
+    priority="High"
+
+)
+
+review(
+
+    "Primary multiplicity correction",
+
+    "Report Holm-adjusted p-values for the two "
+    "primary hypotheses. Clarify that the reported "
+    "95% confidence intervals are unadjusted.",
+
+    priority="High"
+
+)
+
+review(
+
+    "Outcome definition",
+
+    "Use prevalent albuminuria or albuminuria "
+    "screening terminology. A single UACR "
+    "measurement does not establish chronicity "
+    "or a confirmed CKD diagnosis.",
+
+    priority="Critical"
+
+)
+
+review(
+
+    "Cross-sectional study design",
+
+    "Distinguish temporal validation across "
+    "independent cross-sectional survey cycles "
+    "from longitudinal patient follow-up or "
+    "prediction of future disease incidence.",
+
+    priority="Critical"
+
+)
+
+review(
+
+    "Clinical predictor availability",
+
+    "Define the intended screening pathway and "
+    "confirm that each predictor is available "
+    "before the proposed UACR referral decision. "
+    "Discuss whether laboratory-based models "
+    "are practical in the intended setting.",
+
+    priority="High"
+
+)
+
+review(
+
+    "Laboratory harmonization",
+
+    "Review official CDC laboratory documentation "
+    "and confirm the direction, units and applicability "
+    "of sensitivity correction equations. "
+    "Primary models retain original measurements. "
+    "M5 remains excluded from temporal testing.",
+
+    priority="High"
+
+)
+
+review(
+
+    "Missing outcome selection",
+
+    "Discuss differences between participants "
+    "with and without observed UACR and the "
+    "limitations of the analytical selection process. "
+    "Do not claim missing-at-random mechanisms "
+    "have been established.",
+
+    priority="High"
+
+)
+
+review(
+
+    "Conformal exchangeability",
+
+    "Distinguish empirical weighted coverage from "
+    "finite-sample conformal guarantees. "
+    "Temporal distribution shift and survey weighting "
+    "may violate assumptions underlying standard "
+    "split conformal validity.",
+
+    priority="Critical"
+
+)
+
+review(
+
+    "Historical conformal assessment",
+
+    "State that historical conformal coverage "
+    "was assessed on the same partition used "
+    "to estimate conformal thresholds. "
+    "Only temporal coverage represents an "
+    "independent evaluation of frozen thresholds.",
+
+    priority="High"
+
+)
+
+review(
+
+    "Clinical decision thresholds",
+
+    "Provide independent clinical justification "
+    "for the 5-30% decision threshold range. "
+    "Treat the 10% threshold as illustrative "
+    "unless clinical evidence supports it.",
+
+    priority="Critical"
+
+)
+
+review(
+
+    "Clinical effectiveness",
+
+    "Distinguish estimated decision-analytic net "
+    "benefit from prospective clinical effectiveness. "
+    "No clinical implementation trial was performed.",
+
+    priority="High"
+
+)
+
+review(
+
+    "Subgroup fairness",
+
+    "Preserve sample-size, event-count and "
+    "effective-sample-size reliability flags. "
+    "Verify subgroup definitions across cycles. "
+    "Do not infer statistical fairness from "
+    "descriptive comparisons alone.",
+
+    priority="High"
+
+)
+
+review(
+
+    "SHAP interpretation",
+
+    "Clarify that SHAP explains the frozen base "
+    "models and does not directly explain calibrated "
+    "probabilities or conformal uncertainty. "
+    "Discuss correlated predictors and "
+    "reference-distribution dependence.",
+
+    priority="Medium"
+
+)
+
+review(
+
+    "Adversarial validation",
+
+    "Interpret cycle discrimination as a diagnostic "
+    "of distribution differences, not as proof "
+    "of measurement-induced shift or causation. "
+    "The diagnostic classifiers are distinct "
+    "from frozen clinical prediction models.",
+
+    priority="Medium"
+
+)
+
+review(
+
+    "Protocol timing",
+
+    "Document when the final protocol was locked "
+    "relative to temporal test access. "
+    "Distinguish internal protocol locking from "
+    "public prospective preregistration.",
+
+    priority="High"
+
+)
+
+review(
+
+    "Reporting guideline",
+
+    "Complete a TRIPOD+AI checklist and evaluate "
+    "risk of bias and applicability using "
+    "the relevant prediction-model assessment "
+    "framework before submission.",
+
+    priority="High"
+
+)
+
+review(
+
+    "Ethics and data availability",
+
+    "Verify the applicable institutional "
+    "requirements for secondary analysis of "
+    "publicly available de-identified NHANES data. "
+    "Prepare accurate ethics and data availability "
+    "statements.",
+
+    priority="High"
+
+)
+
+review(
+
+    "Code availability",
+
+    "Prepare a clean reproducible notebook or "
+    "script package, record dependency versions, "
+    "verify execution order and remove private "
+    "paths or credentials before public release.",
+
+    priority="High"
+
+)
+
+review(
+
+    "Journal requirements",
+
+    "Recheck current npj Digital Medicine "
+    "article-type, abstract, reporting, figure, "
+    "supplementary and code availability requirements "
+    "immediately before submission.",
+
+    priority="Medium"
+
+)
+
+review(
+
+    "Manuscript length",
+
+    "Reduce candidate tables and figures to a "
+    "focused main manuscript. The current package "
+    "contains candidate outputs, not the final "
+    "publication layout.",
+
+    priority="Medium"
+
+)
+
+# ------------------------------------------------------------
+# Survey frame audit using recorded results
+# ------------------------------------------------------------
+
+survey_frame_review = survey_design.copy()
+
+if "Full_Design_N" in survey_frame_review.columns:
+
+    expected_full_counts = {
+
+        HISTORICAL_PARTITION: 15560,
+
+        TEMPORAL_PARTITION: 11933
+
+    }
+
+    survey_frame_review[
+
+        "Expected_Full_Cycle_N"
+
+    ] = survey_frame_review[
+        "Partition"
+    ].map(
+        expected_full_counts
+    )
+
+    survey_frame_review[
+
+        "Frame_Count_Difference"
+
+    ] = (
+
+        survey_frame_review["Full_Design_N"]
+
+        - survey_frame_review[
+            "Expected_Full_Cycle_N"
+        ]
+
+    )
+
+    survey_frame_review[
+
+        "Full_Frame_Count_Matches"
+
+    ] = survey_frame_review[
+        "Frame_Count_Difference"
+    ].eq(0)
+
+    survey_frame_review[
+
+        "Interpretation"
+
+    ] = np.where(
+
+        survey_frame_review[
+            "Full_Frame_Count_Matches"
+        ],
+
+        "Recorded count matches expected full-cycle count; "
+        "PSU completeness still requires verification.",
+
+        "Recorded count differs from full-cycle count; "
+        "investigate eligibility filtering and "
+        "masked survey design availability."
+
+    )
+
+    if not survey_frame_review[
+        "Full_Frame_Count_Matches"
+    ].all():
+
+        review(
+
+            "Observed survey frame discrepancy",
+
+            "The recorded survey design frame count "
+            "differs from the expected full-cycle count "
+            "for at least one survey cycle. "
+            "Resolve or justify this discrepancy "
+            "before final statistical sign-off.",
+
+            priority="Critical"
+
+        )
+
+methodological_audit = pd.DataFrame(
+    METHODOLOGICAL_REVIEW
+)
+
+priority_order = {
+
+    "Critical": 0,
+
+    "High": 1,
+
+    "Medium": 2,
+
+    "Low": 3
+
+}
+
+methodological_audit[
+
+    "Priority_Order"
+
+] = methodological_audit[
+    "Priority"
+].map(
+    priority_order
+)
+
+methodological_audit = (
+
+    methodological_audit
+
+    .sort_values(
+        "Priority_Order"
+    )
+
+    .drop(
+        columns="Priority_Order"
+    )
+
+    .reset_index(
+        drop=True
+    )
+
+)
+
+methodological_audit.insert(
+
+    0,
+
+    "Review_ID",
+
+    [
+
+        f"R{i:02d}"
+
+        for i in range(
+
+            1,
+
+            len(methodological_audit)+1
+
+        )
+
+    ]
+
+)
+
+critical_open = methodological_audit.loc[
+
+    methodological_audit["Priority"].eq(
+        "Critical"
+    )
+
+    & methodological_audit["Status"].eq(
+        "Open"
+    )
+
+]
+
+# ============================================================
+# 18. REPRODUCIBILITY PACKAGE
+# ============================================================
+
+for path in [
+
+    protocol_path,
+
+    manifest_path,
+
+    authorization_path
+
+]:
+
+    destination = REPRO / path.name
+
+    shutil.copy2(
+        path,
+        destination
+    )
+
+    check(
+
+        f"Protocol copy verified: {path.name}",
+
+        sha256(destination)
+        == sha256(path)
+
+    )
+
+environment = {
+
+    "Python": platform.python_version(),
+
+    "Platform": platform.platform(),
+
+    "Execution_Date_UTC":
+
+        datetime.now(
+            timezone.utc
+        ).isoformat(),
+
+    "Packages": {}
+
+}
+
+for package in [
+
+    "numpy",
+
+    "pandas",
+
+    "scipy",
+
+    "scikit-learn",
+
+    "xgboost",
+
+    "lightgbm",
+
+    "shap",
+
+    "matplotlib",
+
+    "pyarrow",
+
+    "openpyxl",
+
+    "joblib",
+
+    "pyreadstat"
+
+]:
+
+    try:
+
+        environment["Packages"][
+            package
+        ] = importlib.metadata.version(
+            package
+        )
+
+    except importlib.metadata.PackageNotFoundError:
+
+        environment["Packages"][
+            package
+        ] = "Not installed"
+
+write_json(
+
+    environment,
+
+    REPRO / "Consolidation_Environment.json"
+
+)
+
+# Record environment versions from previous
+# registries/checkpoints where available.
+# Current versions alone do not prove the versions
+# used for earlier training.
+
+historical_environment_rows = []
+
+for stage, cp in CPS.items():
+
+    for key, value in cp.items():
+
+        if any(
+
+            token in key.lower()
+
+            for token in [
+
+                "version",
+
+                "environment",
+
+                "signature"
+
+            ]
+
+        ):
+
+            historical_environment_rows.append({
+
+                "Stage": stage,
+
+                "Field": key,
+
+                "Recorded_Value": str(value)
+
+            })
+
+historical_environment = pd.DataFrame(
+    historical_environment_rows
+)
+
+historical_environment.to_csv(
+
+    REPRO / "Historical_Environment_Records.csv",
+
+    index=False
+
+)
+
+# Register existing source code without
+# claiming that every analytical cell has
+# an independently saved script.
+
+source_code_rows = []
+
+source_code_dir = (
+
+    CHECKPOINTS
+
+    / "Source_Code"
+
+)
+
+if source_code_dir.exists():
+
+    for path in sorted(
+
+        source_code_dir.rglob("*")
+
+    ):
+
+        if (
+
+            path.is_file()
+
+            and path.suffix.lower()
+            in {".py", ".ipynb", ".r", ".sas"}
+
+        ):
+
+            destination = (
+
+                REPRO
+
+                / "Source_Code"
+
+                / path.relative_to(
+                    source_code_dir
+                )
+
+            )
+
+            destination.parent.mkdir(
+
+                parents=True,
+
+                exist_ok=True
+
+            )
+
+            shutil.copy2(
+                path,
+                destination
+            )
+
+            source_code_rows.append({
+
+                "Source_Path": relative(path),
+
+                "Copied_Path": relative(destination),
+
+                "SHA256": sha256(path)
+
+            })
+
+source_code_registry = pd.DataFrame(
+
+    source_code_rows,
+
+    columns=[
+
+        "Source_Path",
+
+        "Copied_Path",
+
+        "SHA256"
+
+    ]
+
+)
+
+source_code_registry.to_csv(
+
+    REPRO / "Source_Code_Registry.csv",
+
+    index=False
+
+)
+
+# ============================================================
+# 19. FINAL SOURCE INTEGRITY VERIFICATION
+# ============================================================
+
+for artifact in frozen_manifest["Artifacts"]:
+
+    check(
+
+        f"Final frozen artifact verification: "
+        f"{artifact['Path']}",
+
+        sha256(
+
+            resolve(
+                artifact["Path"]
+            )
+
+        ) == artifact["SHA256"]
+
+    )
+
+for row in source_registry.itertuples(
+    index=False
+):
+
+    check(
+
+        f"Source report unchanged: {row.Stage}",
+
+        sha256(
+
+            resolve(
+                row.Original_Path
+            )
+
+        ) == row.SHA256
+
+    )
+
+check(
+
+    "Final protocol unchanged",
+
+    sha256(protocol_path)
+    == c26["Protocol_SHA256"]
+
+)
+
+check(
+
+    "Frozen manifest unchanged",
+
+    sha256(manifest_path)
+    == c26["Manifest_SHA256"]
+
+)
+
+check(
+
+    "All reproduced metrics match",
+
+    metric_reproduction["Passed"].all()
+
+)
+
+# ============================================================
+# 20. EXPORT PUBLICATION WORKBOOKS
+# ============================================================
+
+print("\n[11/12] Exporting publication workbooks...")
+
+table_registry = pd.DataFrame(
+    TABLE_ROWS
+)
+
+table_registry.to_csv(
+
+    MASTER / "Table_Registry.csv",
+
+    index=False
+
+)
+
+source_registry.to_csv(
+
+    REPRO / "Source_Report_Registry.csv",
+
+    index=False
+
+)
+
+worksheet_registry.to_csv(
+
+    REPRO / "Source_Worksheet_Registry.csv",
+
+    index=False
+
+)
+
+metric_reproduction.to_csv(
+
+    AUDIT_DIR / "Final_Metric_Reproduction.csv",
+
+    index=False
+
+)
+
+methodological_audit.to_csv(
+
+    AUDIT_DIR / "Final_Methodological_Audit.csv",
+
+    index=False
+
+)
+
+survey_frame_review.to_csv(
+
+    AUDIT_DIR / "Survey_Frame_Review.csv",
+
+    index=False
+
+)
+
+# ------------------------------------------------------------
+# Workbook 1 — Main manuscript candidate tables
+# ------------------------------------------------------------
+
+main_path = (
+
+    MAIN
+
+    / "Main_Manuscript_Candidate_Tables.xlsx"
+
+)
+
+write_excel(
+
+    MAIN_TABLES,
+
+    main_path
+
+)
+
+# ------------------------------------------------------------
+# Workbook 2 — Supplementary candidate tables
+# ------------------------------------------------------------
+
+supplement_path = (
+
+    SUPPLEMENT
+
+    / "Supplementary_Candidate_Tables.xlsx"
+
+)
+
+write_excel(
+
+    SUPPLEMENT_TABLES,
+
+    supplement_path
+
+)
+
+# ------------------------------------------------------------
+# Workbook 3 — Methodological audit
+# ------------------------------------------------------------
+
+audit_path = (
+
+    AUDIT_DIR
+
+    / "Final_Methodological_Audit.xlsx"
+
+)
+
+write_excel({
+
+    "Methodological_Review":
+        methodological_audit,
+
+    "Critical_Open_Items":
+        critical_open,
+
+    "Survey_Frame_Review":
+        survey_frame_review,
+
+    "Metric_Reproduction":
+        metric_reproduction,
+
+    "Frozen_Artifact_Audit":
+        frozen_audit,
+
+    "Previous_Checkpoints":
+        checkpoint_summary,
+
+    "Inference_Methodological_Notes":
+        inference_notes
+
+}, audit_path)
+
+# ------------------------------------------------------------
+# Workbook 4 — Reproducibility index
+# ------------------------------------------------------------
+
+repro_path = (
+
+    REPRO
+
+    / "Reproducibility_Index.xlsx"
+
+)
+
+write_excel({
+
+    "Source_Reports":
+        source_registry,
+
+    "Source_Worksheets":
+        worksheet_registry,
+
+    "Frozen_Artifacts":
+        frozen_audit,
+
+    "Checkpoint_Registry":
+        checkpoint_summary,
+
+    "Source_Code":
+        source_code_registry,
+
+    "Historical_Environment":
+        historical_environment,
+
+    "Figure_Registry":
+        figure_registry,
+
+    "Table_Registry":
+        table_registry
+
+}, repro_path)
+
+# ------------------------------------------------------------
+# Workbook 5 — Key findings
+# ------------------------------------------------------------
+
+findings_path = (
+
+    SUMMARY_DIR
+
+    / "Key_Research_Findings.xlsx"
+
+)
+
+write_excel({
+
+    "Key_Findings":
+        findings_table,
+
+    "Manuscript_Plan":
+        manuscript_plan,
+
+    "Display_Item_Plan":
+        display_plan,
+
+    "Primary_Hypotheses":
+        primary_tests,
+
+    "Critical_Review_Items":
+        critical_open
+
+}, findings_path)
+
+# ============================================================
+# 21. MASTER RESULTS WORKBOOK
+# ============================================================
+
+summary = pd.DataFrame([
+
+    {
+
+        "Metric": "Unique analytical participants",
+
+        "Value": total_unique
+
+    },
+
+    {
+
+        "Metric": "Independent temporal cohort",
+
+        "Value": len(temporal)
+
+    },
+
+    {
+
+        "Metric": "Temporal common weighted domain",
+
+        "Value": len(common)
+
+    },
+
+    {
+
+        "Metric": "Temporal weighted prevalence",
+
+        "Value": weighted_prevalence
+
+    },
+
+    {
+
+        "Metric": "Approved temporal models",
+
+        "Value": len(APPROVED_MODELS)
+
+    },
+
+    {
+
+        "Metric": "Primary models",
+
+        "Value": len(PRIMARY_MODELS)
+
+    },
+
+    {
+
+        "Metric": "Primary statistical hypotheses",
+
+        "Value": len(primary_tests)
+
+    },
+
+    {
+
+        "Metric": "Significant primary hypotheses after Holm",
+
+        "Value": int(
+
+            primary_tests[
+
+                "Primary_Significant_After_Holm"
+
+            ].sum()
+
+        )
+
+    },
+
+    {
+
+        "Metric": "Bootstrap replications per cycle",
+
+        "Value": c27h["Bootstrap_Replications"]
+
+    },
+
+    {
+
+        "Metric": "Frozen artifacts verified",
+
+        "Value": len(frozen_audit)
+
+    },
+
+    {
+
+        "Metric": "Source reports archived",
+
+        "Value": len(source_registry)
+
+    },
+
+    {
+
+        "Metric": "Source worksheets indexed",
+
+        "Value": len(worksheet_registry)
+
+    },
+
+    {
+
+        "Metric": "Main candidate tables",
+
+        "Value": 9
+
+    },
+
+    {
+
+        "Metric": "Supplementary candidate tables exported",
+
+        "Value": len(SUPPLEMENT_TABLES)-1
+
+    },
+
+    {
+
+        "Metric": "Unique temporal figures",
+
+        "Value": len(unique_figures)
+
+    },
+
+    {
+
+        "Metric": "Main figure candidates",
+
+        "Value": len(main_figure_candidates)
+
+    },
+
+    {
+
+        "Metric": "Figure files copied",
+
+        "Value": len(figure_registry)
+
+    },
+
+    {
+
+        "Metric": "Key findings recorded",
+
+        "Value": len(findings_table)
+
+    },
+
+    {
+
+        "Metric": "Final metric reproduction checks",
+
+        "Value": len(metric_reproduction)
+
+    },
+
+    {
+
+        "Metric": "Metric reproduction checks passed",
+
+        "Value": int(
+
+            metric_reproduction["Passed"].sum()
+
+        )
+
+    },
+
+    {
+
+        "Metric": "Open methodological review items",
+
+        "Value": int(
+
+            methodological_audit[
+                "Status"
+            ].eq("Open").sum()
+
+        )
+
+    },
+
+    {
+
+        "Metric": "Critical review items",
+
+        "Value": len(critical_open)
+
+    },
+
+    {
+
+        "Metric": "Proposed manuscript word count",
+
+        "Value": int(
+
+            manuscript_plan[
+                "Suggested_Words"
+            ].sum()
+
+        )
+
+    },
+
+    {
+
+        "Metric": "Target journal",
+
+        "Value": TARGET_JOURNAL
+
+    },
+
+    {
+
+        "Metric": "Planned analytical pipeline completed",
+
+        "Value": True
+
+    },
+
+    {
+
+        "Metric": "Ready for manuscript development",
+
+        "Value": True
+
+    },
+
+    {
+
+        "Metric": "Ready for journal submission",
+
+        "Value": False
+
+    }
+
+])
+
+MASTER_TABLES = {
+
+    "Executive_Summary":
+        summary,
+
+    "Cohort_Numeric":
+        cohort_numeric,
+
+    "Original_Cohort_Report":
+        cohort_report,
+
+    "Original_Partition_Report":
+        partition_report,
+
+    "Model_Characteristics":
+        model_characteristics,
+
+    "Primary_Performance":
+        primary_performance,
+
+    "Primary_Hypotheses":
+        primary_tests,
+
+    "Temporal_Drift":
+        primary_drift,
+
+    "Primary_Conformal":
+        primary_conformal,
+
+    "Conformal_Comparisons":
+        conformal_comparisons,
+
+    "Coverage_Target":
+        coverage_target,
+
+    "Primary_DCA":
+
+        all_dca.loc[
+
+            all_dca["Partition"].eq(
+                TEMPORAL_PARTITION
+            )
+
+            & np.isclose(
+
+                pd.to_numeric(
+
+                    all_dca["Threshold"],
+
+                    errors="coerce"
+
+                ),
+
+                ILLUSTRATIVE_THRESHOLD
+
+            )
+
+        ].copy(),
+
+    "DCA_Comparisons":
+        dca_comparisons,
+
+    "Subgroup_Performance":
+        fairness_performance,
+
+    "Subgroup_Conformal":
+        fairness_conformal,
+
+    "Subgroup_Screening":
+        fairness_screening,
+
+    "Subgroup_Gaps":
+        fairness_gaps,
+
+    "SHAP_Stability":
+        shap_stability,
+
+    "SHAP_Importance":
+        shap_importance,
+
+    "Temporal_Shift":
+        temporal_shift,
+
+    "Adversarial_Validation":
+        adversarial_validation,
+
+    "Survey_Design":
+        survey_design,
+
+    "Survey_Frame_Review":
+        survey_frame_review,
+
+    "Evaluation_Domains":
+        evaluation_domains,
+
+    "Bootstrap_Stability":
+        bootstrap_stability,
+
+    "Key_Findings":
+        findings_table,
+
+    "Manuscript_Plan":
+        manuscript_plan,
+
+    "Display_Item_Plan":
+        display_plan,
+
+    "Table_Registry":
+        table_registry,
+
+    "Supplement_Index":
+        supplement_index,
+
+    "Figure_Registry":
+        figure_registry,
+
+    "Source_Reports":
+        source_registry,
+
+    "Source_Worksheets":
+        worksheet_registry,
+
+    "Methodological_Audit":
+        methodological_audit,
+
+    "Metric_Reproduction":
+        metric_reproduction,
+
+    "Frozen_Artifact_Audit":
+        frozen_audit,
+
+    "Checkpoint_Summary":
+        checkpoint_summary
+
+}
+
+for name, table in MAIN_TABLES.items():
+
+    MASTER_TABLES[name] = table
+
+master_path = (
+
+    MASTER
+
+    / "27I_Master_Research_Results.xlsx"
+
+)
+
+write_excel(
+
+    MASTER_TABLES,
+
+    master_path
+
+)
+
+# ============================================================
+# 22. PUBLICATION PACKAGE README
+# ============================================================
+
+readme = f"""
+# NHANES Research Publication Package
+
+Version: {VERSION}
+
+Target journal: {TARGET_JOURNAL}
+
+## Status
+
+The planned analytical pipeline has been consolidated.
+
+The package is ready for manuscript development,
+subject to the documented methodological review.
+
+It is NOT approved for journal submission.
+
+## Study scope
+
+The outcome is prevalent albuminuria, defined by
+UACR >=30 mg/g.
+
+This study does not establish chronic kidney disease,
+longitudinal disease progression or prospective
+clinical effectiveness.
+
+## Main directories
+
+01_Main_Manuscript
+    Candidate main tables and manuscript structure.
+
+02_Supplementary_Materials
+    Candidate supplementary tables and source index.
+
+03_Publication_Figures
+    Verified copies of existing temporal figures.
+
+04_Methodological_Audit
+    Open methodological review items and
+    numerical reproduction checks.
+
+05_Reproducibility
+    Frozen protocol, source registries,
+    checkpoint copies and environment records.
+
+06_Research_Findings
+    Evidence-linked findings and narrative summary.
+
+07_Master_Results
+    Integrated master results workbook.
+
+08_Source_Reports
+    Verified copies of the original analysis reports.
+
+## Key sample sizes
+
+Unique analytical participants: {total_unique:,}
+
+Independent temporal cohort: {len(temporal):,}
+
+Common temporal weighted domain: {len(common):,}
+
+## Primary analysis
+
+Primary models: M2 and M4.
+
+Primary probability scenario:
+{PRIMARY_SCENARIO}
+
+Primary evaluation:
+{PRIMARY_EVALUATION}
+
+Primary conformal alpha:
+{PRIMARY_ALPHA}
+
+Illustrative decision threshold:
+{ILLUSTRATIVE_THRESHOLD}
+
+## Statistical inference
+
+Bootstrap replications per cycle:
+{c27h["Bootstrap_Replications"]}
+
+Primary hypothesis family:
+AUROC and Brier score.
+
+Multiplicity adjustment:
+Holm.
+
+Confidence intervals:
+Conditional on the frozen prediction pipeline.
+
+## Outstanding review
+
+Critical methodological review items:
+{len(critical_open)}
+
+The survey variance method, full PSU frame,
+clinical threshold justification, research novelty
+and reporting requirements must be reviewed
+before journal submission.
+
+## Publication outputs
+
+The main and supplementary tables are candidates.
+They are not the final journal-formatted tables.
+
+Existing figures are copied without changing
+their values. Multi-panel publication figures
+must be assembled during manuscript preparation.
+
+The package contains no new model training,
+recalibration, conformal fitting or threshold
+optimization.
+
+## Main file
+
+07_Master_Results/27I_Master_Research_Results.xlsx
+"""
+
+readme_path = OUTPUT / "README.md"
+
+readme_path.write_text(
+
+    readme.strip(),
+
+    encoding="utf-8"
+
+)
+
+# ============================================================
+# 23. VERIFY EXPORTED WORKBOOKS
+# ============================================================
+
+for path, expected_tables in [
+
+    (
+        main_path,
+        len(MAIN_TABLES)
+    ),
+
+    (
+        supplement_path,
+        len(SUPPLEMENT_TABLES)
+    ),
+
+    (
+        master_path,
+        len(MASTER_TABLES)
+    )
+
+]:
+
+    check(
+
+        f"Exported workbook exists: {path.name}",
+
+        path.exists()
+
+        and path.stat().st_size > 0
+
+    )
+
+    with pd.ExcelFile(path) as book:
+
+        check(
+
+            f"Worksheet count verified: {path.name}",
+
+            len(book.sheet_names)
+            == expected_tables
+
+        )
+
+validation = pd.DataFrame(
+    AUDIT
+)
+
+validation.to_csv(
+
+    AUDIT_DIR
+
+    / "Final_Automated_Validation.csv",
+
+    index=False
+
+)
+
+all_passed = bool(
+
+    validation["Passed"].all()
+
+)
+
+check(
+    "All automated consolidation checks passed",
+    all_passed
+)
+
+# Refresh validation after the final check.
+
+validation = pd.DataFrame(
+    AUDIT
+)
+
+validation.to_csv(
+
+    AUDIT_DIR
+
+    / "Final_Automated_Validation.csv",
+
+    index=False
+
+)
+
+# ============================================================
+# 24. FINAL PUBLICATION PACKAGE MANIFEST
+# ============================================================
+
+print("\n[12/12] Creating reproducibility manifest...")
+
+package_manifest_path = (
+
+    REPRO
+
+    / "Final_Publication_Package_Manifest.json"
+
+)
+
+package_manifest_csv = (
+
+    REPRO
+
+    / "Final_Publication_Package_Manifest.csv"
+
+)
+
+excluded_paths = {
+
+    package_manifest_path,
+
+    package_manifest_csv
+
+}
+
+package_artifacts = []
+
+for path in sorted(
+
+    OUTPUT.rglob("*")
+
+):
+
+    if not path.is_file():
+
+        continue
+
+    if path in excluded_paths:
+
+        continue
+
+    if ".tmp." in path.name:
+
+        continue
+
+    package_artifacts.append({
+
+        "Path": relative(path),
+
+        "Package_Relative_Path": str(
+
+            path.relative_to(OUTPUT)
+
+        ),
+
+        "SHA256": sha256(path),
+
+        "Size_Bytes": path.stat().st_size
+
+    })
+
+package_manifest = {
+
+    "Version": VERSION,
+
+    "Created_UTC":
+
+        datetime.now(
+            timezone.utc
+        ).isoformat(),
+
+    "Target_Journal": TARGET_JOURNAL,
+
+    "Final_Protocol_SHA256":
+
+        sha256(protocol_path),
+
+    "Frozen_Manifest_SHA256":
+
+        sha256(manifest_path),
+
+    "Frozen_Artifacts_Verified":
+
+        len(frozen_audit),
+
+    "Source_Reports":
+
+        len(source_registry),
+
+    "Primary_Models":
+
+        PRIMARY_MODELS,
+
+    "Approved_Models":
+
+        APPROVED_MODELS,
+
+    "Primary_Probability_Scenario":
+
+        PRIMARY_SCENARIO,
+
+    "Primary_Evaluation":
+
+        PRIMARY_EVALUATION,
+
+    "Primary_Alpha":
+
+        PRIMARY_ALPHA,
+
+    "Illustrative_Threshold":
+
+        ILLUSTRATIVE_THRESHOLD,
+
+    "Package_Artifact_Count":
+
+        len(package_artifacts),
+
+    "Package_Artifacts":
+
+        package_artifacts,
+
+    "Manifest_Files_Excluded_From_Self_Hashing":
+
+        True,
+
+    "Analytical_Pipeline_Completed":
+
+        True,
+
+    "Manuscript_Development_Ready":
+
+        True,
+
+    "Journal_Submission_Ready":
+
+        False
+
+}
+
+write_json(
+
+    package_manifest,
+
+    package_manifest_path
+
+)
+
+pd.DataFrame(
+
+    package_artifacts
+
+).to_csv(
+
+    package_manifest_csv,
+
+    index=False
+
+)
+
+# ============================================================
+# 25. FINAL CHECKPOINT
+# ============================================================
+
+final_checkpoint = {
+
+    "Stage": "27I",
+
+    "Version": VERSION,
+
+    "Execution_Date_UTC":
+
+        datetime.now(
+            timezone.utc
+        ).isoformat(),
+
+    "Status":
+
+        "Consolidation_Completed_Review_Required",
+
+    "All_Integrity_Checks_Passed":
+
+        all_passed,
+
+    "All_Automated_Validation_Checks_Passed":
+
+        all_passed,
+
+    "All_Final_Metric_Reproduction_Checks_Passed":
+
+        bool(
+            metric_reproduction["Passed"].all()
+        ),
+
+    "Analytical_Pipeline_Completed":
+
+        True,
+
+    "Publication_Package_Created":
+
+        True,
+
+    "Final_Protocol_Locked":
+
+        True,
+
+    "Frozen_Protocol_Modified":
+
+        False,
+
+    "Original_Data_Modified":
+
+        False,
+
+    "Base_Models_Retrained":
+
+        False,
+
+    "Preprocessing_Refitted":
+
+        False,
+
+    "Calibrators_Refitted":
+
+        False,
+
+    "Conformal_Thresholds_Refitted":
+
+        False,
+
+    "Model_Selection_Changed":
+
+        False,
+
+    "Feature_Selection_Changed":
+
+        False,
+
+    "Threshold_Optimization_Performed":
+
+        False,
+
+    "New_Hypothesis_Testing_Performed":
+
+        False,
+
+    "Existing_Metrics_Reproduced":
+
+        True,
+
+    "Monetary_Costs_Included":
+
+        False,
+
+    "Temporal_Cohort_N":
+
+        len(temporal),
+
+    "Common_Weighted_Comparison_N":
+
+        len(common),
+
+    "Unique_Analytical_Participants":
+
+        total_unique,
+
+    "Models_Evaluated":
+
+        APPROVED_MODELS,
+
+    "Primary_Models":
+
+        PRIMARY_MODELS,
+
+    "Frozen_Artifacts_Verified":
+
+        len(frozen_audit),
+
+    "Source_Reports_Archived":
+
+        len(source_registry),
+
+    "Source_Worksheets_Indexed":
+
+        len(worksheet_registry),
+
+    "Main_Candidate_Tables":
+
+        9,
+
+    "Supplementary_Tables_Exported":
+
+        len(SUPPLEMENT_TABLES)-1,
+
+    "Unique_Temporal_Figures":
+
+        len(unique_figures),
+
+    "Main_Figure_Candidates":
+
+        len(main_figure_candidates),
+
+    "Figure_Files_Copied":
+
+        len(figure_registry),
+
+    "Key_Findings":
+
+        len(findings_table),
+
+    "Metric_Reproduction_Checks":
+
+        len(metric_reproduction),
+
+    "Metric_Reproduction_Checks_Passed":
+
+        int(
+            metric_reproduction["Passed"].sum()
+        ),
+
+    "Automated_Checks":
+
+        len(validation),
+
+    "Automated_Checks_Passed":
+
+        int(validation["Passed"].sum()),
+
+    "Critical_Methodological_Review_Items":
+
+        len(critical_open),
+
+    "Open_Methodological_Review_Items":
+
+        int(
+
+            methodological_audit[
+                "Status"
+            ].eq("Open").sum()
+
+        ),
+
+    "Survey_Methodology_Final_Approval":
+
+        False,
+
+    "Literature_Review_Completed":
+
+        False,
+
+    "Research_Novelty_Confirmed":
+
+        False,
+
+    "Clinical_Threshold_Justification_Completed":
+
+        False,
+
+    "TRIPOD_AI_Checklist_Completed":
+
+        False,
+
+    "Final_Manuscript_Completed":
+
+        False,
+
+    "Manuscript_Development_Ready":
+
+        True,
+
+    "Journal_Submission_Ready":
+
+        False,
+
+    "Target_Journal":
+
+        TARGET_JOURNAL,
+
+    "Final_Protocol_SHA256":
+
+        sha256(protocol_path),
+
+    "Frozen_Manifest_SHA256":
+
+        sha256(manifest_path),
+
+    "Master_Results_Path":
+
+        relative(master_path),
+
+    "Master_Results_SHA256":
+
+        sha256(master_path),
+
+    "Main_Tables_Path":
+
+        relative(main_path),
+
+    "Main_Tables_SHA256":
+
+        sha256(main_path),
+
+    "Supplementary_Tables_Path":
+
+        relative(supplement_path),
+
+    "Supplementary_Tables_SHA256":
+
+        sha256(supplement_path),
+
+    "Methodological_Audit_Path":
+
+        relative(audit_path),
+
+    "Methodological_Audit_SHA256":
+
+        sha256(audit_path),
+
+    "Findings_Path":
+
+        relative(findings_path),
+
+    "Findings_SHA256":
+
+        sha256(findings_path),
+
+    "Narrative_Path":
+
+        relative(narrative_path),
+
+    "Narrative_SHA256":
+
+        sha256(narrative_path),
+
+    "Publication_Package_Path":
+
+        relative(OUTPUT),
+
+    "Publication_Package_Manifest_Path":
+
+        relative(package_manifest_path),
+
+    "Publication_Package_Manifest_SHA256":
+
+        sha256(package_manifest_path),
+
+    "Publication_Package_Artifacts":
+
+        len(package_artifacts),
+
+    "Master_Excel_Worksheets":
+
+        len(MASTER_TABLES),
+
+    "Execution_Minutes":
+
+        (time.time()-START)/60
+
+}
+
+write_json(
+
+    final_checkpoint,
+
+    CHECKPOINTS
+
+    / "Cell_27I_Checkpoint.json"
+
+)
+
+# ============================================================
+# 26. FINAL OUTPUT
+# ============================================================
+
+print("\n" + "="*80)
+
+print(
+    "CELL 27I COMPLETED SUCCESSFULLY"
+)
+
+print("="*80)
+
+print("\nFINAL RESEARCH SUMMARY")
+
+display(summary)
+
+print("\nPRIMARY STATISTICAL HYPOTHESES")
+
+display(
+
+    primary_tests[
+
+        [
+
+            "Metric",
+
+            "M2_Estimate",
+
+            "M4_Estimate",
+
+            "Estimate",
+
+            "CI_Lower",
+
+            "CI_Upper",
+
+            "Holm_Adjusted_P_Value",
+
+            "Primary_Significant_After_Holm"
+
+        ]
+
+    ]
+
+)
+
+print("\nTEMPORAL PREDICTIVE PERFORMANCE")
+
+display(table2)
+
+print("\nCONFORMAL PREDICTION")
+
+display(table6)
+
+print("\nCLINICAL DECISION UTILITY")
+
+display(table7)
+
+print("\nFINAL METRIC REPRODUCTION")
+
+display(
+
+    metric_reproduction.groupby(
+
+        "Model_ID"
+
+    ).agg(
+
+        Checks=("Passed", "size"),
+
+        Passed=("Passed", "sum"),
+
+        Maximum_Absolute_Difference=(
+
+            "Absolute_Difference",
+
+            "max"
+
+        )
+
+    ).reset_index()
+
+)
+
+print("\nCRITICAL METHODOLOGICAL REVIEW ITEMS")
+
+display(
+
+    critical_open[
+
+        [
+
+            "Review_ID",
+
+            "Topic",
+
+            "Required_Action"
+
+        ]
+
+    ]
+
+)
+
+print("\nPROPOSED MANUSCRIPT STRUCTURE")
+
+display(manuscript_plan)
+
+print("\nMAIN PUBLICATION FILES")
+
+for label, path in [
+
+    (
+        "Master research results",
+        master_path
+    ),
+
+    (
+        "Main manuscript tables",
+        main_path
+    ),
+
+    (
+        "Supplementary tables",
+        supplement_path
+    ),
+
+    (
+        "Research findings",
+        findings_path
+    ),
+
+    (
+        "Findings narrative",
+        narrative_path
+    ),
+
+    (
+        "Methodological audit",
+        audit_path
+    ),
+
+    (
+        "Reproducibility index",
+        repro_path
+    ),
+
+    (
+        "Publication package manifest",
+        package_manifest_path
+    )
+
+]:
+
+    print(
+
+        f"\n{label}:\n{path}"
+
+    )
+
+print("\n" + "="*80)
+
+print(
+    "PLANNED ANALYTICAL PIPELINE: COMPLETED"
+)
+
+print(
+    "MANUSCRIPT DEVELOPMENT: READY"
+)
+
+print(
+    "JOURNAL SUBMISSION: NOT YET APPROVED"
+)
+
+print(
+
+    "Critical methodological review items:",
+
+    len(critical_open)
+
+)
+
+print(
+
+    "Execution time:",
+
+    round(
+
+        (time.time()-START)/60,
+
+        2
+
+    ),
+
+    "minutes"
+
+)
+
+print("="*80)
+
+gc.collect()

@@ -1,0 +1,6968 @@
+
+# ============================================================
+# CELL 27D — INDEPENDENT TEMPORAL CONFORMAL PREDICTION
+# Version 27D.1.0
+#
+# Historical reference: NHANES 2017-2020
+# Independent temporal test: NHANES 2021-2023
+#
+# Frozen models
+# Frozen probability calibrators
+# Frozen conformal thresholds
+#
+# NO model retraining
+# NO probability recalibration
+# NO conformal threshold refitting
+# NO test-set optimization
+# ============================================================
+
+import json
+import hashlib
+import os
+import time
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from pathlib import Path
+from datetime import datetime, timezone
+from IPython.display import display
+
+START_TIME = time.time()
+VERSION = '27D.1.0'
+
+MODEL_IDS = ['M1', 'M2', 'M3', 'M4', 'M6']
+PRIMARY_MODELS = ['M2', 'M4']
+
+PRIMARY_SCENARIO = 'Unweighted_Calibration'
+PRIMARY_ALPHA = 0.10
+PRIMARY_METHOD = 'Marginal'
+
+SCENARIOS = [
+    'Original',
+    'Unweighted_Calibration',
+    'Weighted_Calibration'
+]
+
+METHODS = [
+    'Marginal',
+    'Mondrian'
+]
+
+EVALUATIONS = [
+    'Unweighted',
+    'Model_Specific_Weighted',
+    'Common_Domain_Weighted'
+]
+
+EXPECTED_TEMPORAL_N = 5910
+EXPECTED_COMMON_N = 5680
+EXPECTED_HISTORICAL_N = 2496
+
+MODEL_LABELS = {
+    'M1': 'Random Forest - Set A',
+    'M2': 'Random Forest - Set B',
+    'M3': 'XGBoost - Set C',
+    'M4': 'LightGBM - Shift Reduced',
+    'M6': 'Logistic Regression - Set B'
+}
+
+MODEL_COLORS = {
+    'M1': '#7F7F7F',
+    'M2': '#0072B2',
+    'M3': '#D55E00',
+    'M4': '#009E73',
+    'M6': '#CC79A7'
+}
+
+# ============================================================
+# 1. GOOGLE DRIVE AND DIRECTORIES
+# ============================================================
+
+BASE_DIR = Path(
+    '/content/drive/MyDrive/NHANES_Research'
+)
+
+if not BASE_DIR.exists():
+
+    from google.colab import drive
+
+    drive.mount('/content/drive')
+
+assert BASE_DIR.exists(), (
+    'NHANES_Research directory was not found.'
+)
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+PROTOCOL_DIR = (
+    BASE_DIR
+    / '06_Uncertainty'
+    / 'Final_Research_Protocol'
+)
+
+REPORT_DIR = (
+    BASE_DIR
+    / '07_Results'
+    / 'Temporal_Validation'
+    / '27D_Conformal_Prediction'
+)
+
+FIGURE_DIR = (
+    BASE_DIR
+    / '08_Figures'
+    / 'Temporal_Validation'
+    / '27D_Conformal_Prediction'
+)
+
+ARTIFACT_DIR = (
+    REPORT_DIR
+    / 'Conformal_Artifacts'
+)
+
+UNCERTAINTY_DIR = (
+    BASE_DIR
+    / '06_Uncertainty'
+    / 'Temporal_Conformal_Prediction'
+)
+
+for directory in [
+    REPORT_DIR,
+    FIGURE_DIR,
+    ARTIFACT_DIR,
+    UNCERTAINTY_DIR
+]:
+
+    directory.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+print('=' * 75)
+print('CELL 27D — TEMPORAL CONFORMAL PREDICTION')
+print('VERSION:', VERSION)
+print('=' * 75)
+
+# ============================================================
+# 2. UTILITY FUNCTIONS
+# ============================================================
+
+def load_json(path):
+
+    with open(path, encoding='utf-8') as f:
+        return json.load(f)
+
+
+def file_hash(path):
+
+    digest = hashlib.sha256()
+
+    with open(path, 'rb') as f:
+
+        for block in iter(
+            lambda: f.read(1024 * 1024),
+            b''
+        ):
+
+            digest.update(block)
+
+    return digest.hexdigest()
+
+
+def resolve_path(path):
+
+    path = Path(path)
+
+    if not path.is_absolute():
+        path = BASE_DIR / path
+
+    return path
+
+
+def relative_path(path):
+
+    return str(
+        Path(path).relative_to(BASE_DIR)
+    )
+
+
+def assert_hash(path, expected):
+
+    path = Path(path)
+
+    assert path.exists(), (
+        f'Missing artifact: {path}'
+    )
+
+    actual = file_hash(path)
+
+    assert actual == expected, (
+        f'Hash mismatch: {path}\n'
+        f'Expected: {expected}\n'
+        f'Actual: {actual}'
+    )
+
+    return actual
+
+
+def save_json(data, path):
+
+    temporary = path.with_suffix('.tmp')
+
+    with open(
+        temporary,
+        'w',
+        encoding='utf-8'
+    ) as f:
+
+        json.dump(
+            data,
+            f,
+            indent=4,
+            default=str,
+            allow_nan=False
+        )
+
+    os.replace(temporary, path)
+
+
+def save_parquet(df, path):
+
+    temporary = path.with_suffix(
+        '.tmp.parquet'
+    )
+
+    df.to_parquet(
+        temporary,
+        index=False
+    )
+
+    os.replace(temporary, path)
+
+
+def utc_now():
+
+    return datetime.now(
+        timezone.utc
+    ).isoformat()
+
+
+def require_true(data, key):
+
+    assert data.get(key) is True, (
+        f'Required checkpoint flag failed: {key}'
+    )
+
+
+def require_false(data, key):
+
+    assert data.get(key) is False, (
+        f'Required checkpoint flag failed: {key}'
+    )
+
+
+def validate_probability(p):
+
+    p = np.asarray(p, dtype=float)
+
+    assert np.isfinite(p).all()
+    assert (p >= 0).all()
+    assert (p <= 1).all()
+
+    return p
+
+
+def validate_binary(y):
+
+    y = np.asarray(y, dtype=float)
+
+    assert np.isfinite(y).all()
+    assert set(np.unique(y)) == {0, 1}
+
+    return y.astype(int)
+
+
+def validate_weights(w):
+
+    w = np.asarray(w, dtype=float)
+
+    assert np.isfinite(w).all()
+    assert (w > 0).all()
+
+    return w
+
+
+def weighted_mean(x, w):
+
+    x = np.asarray(x, dtype=float)
+    w = np.asarray(w, dtype=float)
+
+    if len(x) == 0:
+        return np.nan
+
+    if w.sum() <= 0:
+        return np.nan
+
+    return float(
+        np.average(x, weights=w)
+    )
+
+
+def kish_ess(w):
+
+    w = np.asarray(w, dtype=float)
+
+    if len(w) == 0:
+        return 0.0
+
+    if np.sum(w ** 2) == 0:
+        return 0.0
+
+    return float(
+        w.sum() ** 2 / np.sum(w ** 2)
+    )
+
+
+def safe_ratio(a, b):
+
+    if not np.isfinite(b) or b <= 0:
+        return np.nan
+
+    return float(a / b)
+
+
+def conditional_rate(event, condition, w):
+
+    event = np.asarray(event, dtype=bool)
+    condition = np.asarray(condition, dtype=bool)
+
+    denominator = w[condition].sum()
+
+    if denominator <= 0:
+        return np.nan
+
+    return float(
+        w[event & condition].sum()
+        / denominator
+    )
+
+
+# ============================================================
+# 3. VERIFY PREVIOUS CHECKPOINTS
+# ============================================================
+
+checkpoint_paths = {
+
+    '20':
+        CHECKPOINT_DIR
+        / 'Cell_20_Checkpoint.json',
+
+    '26':
+        CHECKPOINT_DIR
+        / 'Cell_26_Checkpoint.json',
+
+    '27B':
+        CHECKPOINT_DIR
+        / 'Cell_27B_Checkpoint.json',
+
+    '27C':
+        CHECKPOINT_DIR
+        / 'Cell_27C_Checkpoint.json'
+}
+
+checkpoints = {
+
+    key: load_json(path)
+
+    for key, path
+    in checkpoint_paths.items()
+}
+
+checkpoint20 = checkpoints['20']
+checkpoint26 = checkpoints['26']
+checkpoint27b = checkpoints['27B']
+checkpoint27c = checkpoints['27C']
+
+for key in [
+
+    'All_Unit_Tests_Passed',
+
+    'All_Integrity_Checks_Passed',
+
+    'All_Calibration_Properties_Passed',
+
+    'All_Nesting_Checks_Passed',
+
+    'Conformal_Calibration_Performed'
+]:
+
+    require_true(checkpoint20, key)
+
+require_true(
+    checkpoint26,
+    'Final_Protocol_Locked'
+)
+
+for key in [
+
+    'All_Integrity_Checks_Passed',
+
+    'All_Unit_Tests_Passed',
+
+    'All_Automated_Validation_Checks_Passed',
+
+    'All_Historical_Metric_Reproduction_Checks_Passed',
+
+    'Independent_Performance_Evaluated',
+
+    'Final_Protocol_Locked',
+
+    'Cell27D_Authorized'
+]:
+
+    require_true(checkpoint27c, key)
+
+for key in [
+
+    'Base_Models_Retrained',
+
+    'Calibrators_Refitted',
+
+    'Conformal_Thresholds_Refitted',
+
+    'Model_Selection_Changed',
+
+    'Calibration_Selection_Changed',
+
+    'Feature_Selection_Changed',
+
+    'Threshold_Optimization_Performed'
+]:
+
+    require_false(checkpoint27c, key)
+
+assert set(
+    checkpoint27c['Models_Evaluated']
+) == set(MODEL_IDS)
+
+allowed_checkpoints = {
+
+    'Cell_27A_Checkpoint.json',
+
+    'Cell_27A1_Checkpoint.json',
+
+    'Cell_27A2_Checkpoint.json',
+
+    'Cell_27B_Checkpoint.json',
+
+    'Cell_27C_Checkpoint.json',
+
+    'Cell_27D_Checkpoint.json'
+}
+
+later_checkpoints = [
+
+    path.name
+
+    for path in CHECKPOINT_DIR.glob(
+        'Cell_27*_Checkpoint.json'
+    )
+
+    if path.name not in allowed_checkpoints
+]
+
+assert not later_checkpoints, (
+    f'Later stages already exist: '
+    f'{later_checkpoints}'
+)
+
+checkpoint_hashes = {
+
+    key: file_hash(path)
+
+    for key, path
+    in checkpoint_paths.items()
+}
+
+print('[OK] Previous checkpoints verified.')
+
+# ============================================================
+# 4. VERIFY FINAL PROTOCOL AND FROZEN ARTIFACTS
+# ============================================================
+
+protocol_path = (
+    PROTOCOL_DIR
+    / 'Final_Research_Protocol.json'
+)
+
+manifest_path = (
+    PROTOCOL_DIR
+    / 'Frozen_Artifact_Manifest.json'
+)
+
+assert_hash(
+    protocol_path,
+    checkpoint26['Protocol_SHA256']
+)
+
+assert_hash(
+    manifest_path,
+    checkpoint26['Manifest_SHA256']
+)
+
+protocol = load_json(protocol_path)
+manifest = load_json(manifest_path)
+
+assert set(
+    protocol['Approved_Models']
+) == set(MODEL_IDS)
+
+assert set(
+    protocol['Primary_Models']
+) == set(PRIMARY_MODELS)
+
+integrity_records = []
+
+for record in manifest['Artifacts']:
+
+    path = resolve_path(
+        record['Path']
+    )
+
+    actual_hash = assert_hash(
+
+        path,
+
+        record['SHA256']
+    )
+
+    assert path.stat().st_size == (
+        record['Size_Bytes']
+    )
+
+    integrity_records.append({
+
+        'Artifact':
+            record['Path'],
+
+        'SHA256':
+            actual_hash,
+
+        'Passed':
+            True
+    })
+
+integrity_df = pd.DataFrame(
+    integrity_records
+)
+
+assert len(integrity_df) == 39
+
+print(
+    '[OK] Frozen artifacts verified:',
+    len(integrity_df)
+)
+
+# ============================================================
+# 5. VERIFY FROZEN CONFORMAL REGISTRY
+# ============================================================
+
+conformal_registry_path = (
+
+    BASE_DIR
+
+    / '06_Uncertainty'
+
+    / 'Conformal_Prediction'
+
+    / 'Conformal_Registry.json'
+)
+
+assert_hash(
+
+    conformal_registry_path,
+
+    checkpoint20[
+        'Conformal_Registry_SHA256'
+    ]
+)
+
+conformal_registry = load_json(
+    conformal_registry_path
+)
+
+assert set(
+    conformal_registry['Primary_Models']
+) == set(PRIMARY_MODELS)
+
+assert conformal_registry[
+    'Primary_Probability_Scenario'
+] == PRIMARY_SCENARIO
+
+assert np.isclose(
+
+    conformal_registry['Primary_Alpha'],
+
+    PRIMARY_ALPHA
+)
+
+ALPHA_LEVELS = sorted(
+
+    float(a)
+
+    for a in conformal_registry[
+        'Alpha_Levels'
+    ]
+)
+
+assert any(
+
+    np.isclose(a, PRIMARY_ALPHA)
+
+    for a in ALPHA_LEVELS
+)
+
+all_configurations = pd.DataFrame(
+
+    conformal_registry['Configurations']
+)
+
+required_registry_columns = {
+
+    'Configuration_ID',
+
+    'Model_ID',
+
+    'Probability_Scenario',
+
+    'Method',
+
+    'Alpha',
+
+    'Q0',
+
+    'Q1',
+
+    'Temporal_Test_Approval'
+}
+
+assert required_registry_columns.issubset(
+
+    all_configurations.columns
+
+), (
+
+    'Unexpected conformal registry schema: '
+
+    f'{all_configurations.columns.tolist()}'
+)
+
+assert not all_configurations[
+    'Configuration_ID'
+].duplicated().any()
+
+configurations = all_configurations.loc[
+
+    all_configurations['Model_ID'].isin(
+        MODEL_IDS
+    )
+
+    & all_configurations[
+        'Temporal_Test_Approval'
+    ].eq(True)
+
+].copy()
+
+configurations['Alpha'] = (
+
+    configurations['Alpha'].astype(float)
+)
+
+configurations['Q0'] = (
+
+    configurations['Q0'].astype(float)
+)
+
+configurations['Q1'] = (
+
+    configurations['Q1'].astype(float)
+)
+
+assert configurations['Q0'].between(
+    0, 1
+).all()
+
+assert configurations['Q1'].between(
+    0, 1
+).all()
+
+assert configurations['Alpha'].between(
+    0, 1,
+    inclusive='neither'
+).all()
+
+assert set(
+    configurations['Model_ID']
+) == set(MODEL_IDS)
+
+assert set(
+    configurations['Probability_Scenario']
+) == set(SCENARIOS)
+
+assert set(
+    configurations['Method']
+) == set(METHODS)
+
+expected_configurations = (
+
+    len(MODEL_IDS)
+
+    * len(SCENARIOS)
+
+    * len(METHODS)
+
+    * len(ALPHA_LEVELS)
+)
+
+assert len(configurations) == (
+    expected_configurations
+)
+
+assert not configurations.duplicated(
+
+    subset=[
+
+        'Model_ID',
+
+        'Probability_Scenario',
+
+        'Method',
+
+        'Alpha'
+    ]
+).any()
+
+marginal_configurations = (
+
+    configurations.loc[
+
+        configurations['Method'].eq(
+            'Marginal'
+        )
+    ]
+)
+
+assert np.allclose(
+
+    marginal_configurations['Q0'],
+
+    marginal_configurations['Q1'],
+
+    atol=1e-12,
+
+    rtol=0
+)
+
+print('[OK] Frozen conformal registry verified.')
+
+print(
+    'Approved configurations:',
+    len(configurations)
+)
+
+print(
+    'Alpha levels:',
+    ALPHA_LEVELS
+)
+
+# ============================================================
+# 6. VERIFY SOURCE PREDICTION ARTIFACTS
+# ============================================================
+
+temporal_path = resolve_path(
+
+    checkpoint27c[
+        'Temporal_Evaluation_Data_Path'
+    ]
+)
+
+temporal_predictions_path = resolve_path(
+
+    checkpoint27c['Predictions_Path']
+)
+
+historical_path = (
+
+    BASE_DIR
+
+    / '07_Results'
+
+    / 'Conformal_Prediction'
+
+    / 'Conformal_Predictions'
+
+    / 'Cell20_Conformal_Predictions.parquet'
+)
+
+historical_report_path = (
+
+    BASE_DIR
+
+    / '07_Results'
+
+    / 'Conformal_Prediction'
+
+    / '20_Conformal_Prediction.xlsx'
+)
+
+source_artifacts = [
+
+    (
+
+        temporal_path,
+
+        checkpoint27c[
+            'Temporal_Evaluation_Data_SHA256'
+        ]
+    ),
+
+    (
+
+        temporal_predictions_path,
+
+        checkpoint27c[
+            'Predictions_SHA256'
+        ]
+    ),
+
+    (
+
+        historical_path,
+
+        checkpoint20[
+            'Conformal_Predictions_SHA256'
+        ]
+    ),
+
+    (
+
+        conformal_registry_path,
+
+        checkpoint20[
+            'Conformal_Registry_SHA256'
+        ]
+    )
+]
+
+for path, expected_hash in source_artifacts:
+
+    assert_hash(
+        path,
+        expected_hash
+    )
+
+assert historical_report_path.exists()
+
+historical_report_hash = file_hash(
+    historical_report_path
+)
+
+if 'Report_SHA256' in checkpoint20:
+
+    assert_hash(
+
+        historical_report_path,
+
+        checkpoint20['Report_SHA256']
+    )
+
+print('[OK] Source prediction artifacts verified.')
+
+# ============================================================
+# 7. LOAD HISTORICAL AND TEMPORAL DATA
+# ============================================================
+
+temporal = pd.read_parquet(
+    temporal_path
+)
+
+historical = pd.read_parquet(
+    historical_path
+)
+
+frozen_temporal_probabilities = pd.read_parquet(
+    temporal_predictions_path
+)
+
+assert len(temporal) == (
+    EXPECTED_TEMPORAL_N
+)
+
+assert len(historical) == (
+    EXPECTED_HISTORICAL_N
+)
+
+for data in [
+    temporal,
+    historical,
+    frozen_temporal_probabilities
+]:
+
+    assert data[
+        'Participant_ID'
+    ].notna().all()
+
+    assert not data[
+        'Participant_ID'
+    ].duplicated().any()
+
+assert set(
+    temporal['Participant_ID']
+).isdisjoint(
+
+    set(historical['Participant_ID'])
+)
+
+assert set(
+    temporal['Participant_ID']
+) == set(
+
+    frozen_temporal_probabilities[
+        'Participant_ID'
+    ]
+)
+
+temporal['Albuminuria'] = validate_binary(
+
+    temporal['Albuminuria']
+)
+
+historical['Albuminuria'] = validate_binary(
+
+    historical['Albuminuria']
+)
+
+assert np.array_equal(
+
+    temporal['Albuminuria'].to_numpy(),
+
+    temporal['UACR'].ge(30).astype(int).to_numpy()
+)
+
+probability_columns = [
+
+    f'{model_id}__{scenario}'
+
+    for model_id in MODEL_IDS
+
+    for scenario in SCENARIOS
+]
+
+aligned_frozen = (
+
+    frozen_temporal_probabilities
+
+    .set_index('Participant_ID')
+
+    .loc[temporal['Participant_ID']]
+)
+
+for column in probability_columns:
+
+    validate_probability(
+        temporal[column]
+    )
+
+    validate_probability(
+        historical[column]
+    )
+
+    assert np.array_equal(
+
+        temporal[column].to_numpy(),
+
+        aligned_frozen[column].to_numpy()
+    ), (
+
+        f'Frozen probability mismatch: {column}'
+    )
+
+eligibility_columns = [
+
+    'Eligible_Unweighted',
+
+    'Eligible_MEC_Weighted',
+
+    'Eligible_Phlebotomy_Weighted',
+
+    'Eligible_Common_Weighted'
+]
+
+for column in eligibility_columns:
+
+    assert temporal[column].notna().all()
+
+    assert temporal[column].isin(
+
+        [True, False, 0, 1]
+
+    ).all()
+
+    temporal[column] = (
+
+        temporal[column].astype(bool)
+    )
+
+assert temporal[
+    'Eligible_Unweighted'
+].all()
+
+assert temporal[
+    'Eligible_MEC_Weighted'
+].sum() == EXPECTED_TEMPORAL_N
+
+assert temporal[
+    'Eligible_Phlebotomy_Weighted'
+].sum() == EXPECTED_COMMON_N
+
+assert temporal[
+    'Eligible_Common_Weighted'
+].sum() == EXPECTED_COMMON_N
+
+assert temporal[
+    'Eligible_Common_Weighted'
+].equals(
+
+    temporal['Eligible_MEC_Weighted']
+
+    & temporal['Eligible_Phlebotomy_Weighted']
+)
+
+validate_weights(
+
+    historical[
+        'Partition_Adjusted_Weight'
+    ]
+)
+
+DATASETS = {
+
+    '2017-2020':
+        historical,
+
+    '2021-2023':
+        temporal
+}
+
+print('[OK] Historical and temporal data loaded.')
+
+print(
+    'Historical N:',
+    len(historical)
+)
+
+print(
+    'Temporal N:',
+    len(temporal)
+)
+
+# ============================================================
+# 8. CONFORMAL PREDICTION SET FUNCTION
+# ============================================================
+
+# Nonconformity scores:
+#
+# Candidate class 0: p
+# Candidate class 1: 1 - p
+#
+# Include class 0 if p <= Q0.
+# Include class 1 if 1 - p <= Q1.
+#
+# Set encoding:
+#
+# 0 = Empty set
+# 1 = Negative singleton {0}
+# 2 = Positive singleton {1}
+# 3 = Ambiguous set {0, 1}
+#
+# Q0 and Q1 are read from the frozen registry.
+# They are NEVER estimated in this cell.
+
+def generate_prediction_sets(p, q0, q1):
+
+    p = validate_probability(p)
+
+    q0 = float(q0)
+    q1 = float(q1)
+
+    assert 0 <= q0 <= 1
+    assert 0 <= q1 <= 1
+
+    include_zero = p <= q0
+
+    include_one = (1.0 - p) <= q1
+
+    codes = (
+
+        include_zero.astype(np.uint8)
+
+        + 2 * include_one.astype(np.uint8)
+    )
+
+    assert np.isin(
+
+        codes,
+
+        [0, 1, 2, 3]
+
+    ).all()
+
+    return codes
+
+
+def decode_prediction_sets(codes):
+
+    codes = np.asarray(
+        codes,
+        dtype=np.uint8
+    )
+
+    include_zero = (
+
+        (codes & 1) > 0
+    )
+
+    include_one = (
+
+        (codes & 2) > 0
+    )
+
+    set_size = (
+
+        include_zero.astype(int)
+
+        + include_one.astype(int)
+    )
+
+    return (
+        include_zero,
+        include_one,
+        set_size
+    )
+
+
+def conformal_decision(codes):
+
+    codes = np.asarray(codes)
+
+    decisions = np.full(
+
+        len(codes),
+
+        -1,
+
+        dtype=np.int8
+    )
+
+    decisions[codes == 1] = 0
+    decisions[codes == 2] = 1
+
+    return decisions
+
+
+# ============================================================
+# 9. EVALUATION DOMAINS
+# ============================================================
+
+def get_domain(
+
+    data,
+
+    cycle,
+
+    model_id,
+
+    evaluation
+):
+
+    if evaluation == 'Unweighted':
+
+        mask = np.ones(
+
+            len(data),
+
+            dtype=bool
+        )
+
+        weights = np.ones(
+
+            len(data),
+
+            dtype=float
+        )
+
+        weight_name = 'None'
+
+    elif cycle == '2017-2020':
+
+        mask = data[
+
+            'Partition_Adjusted_Weight'
+
+        ].gt(0).to_numpy()
+
+        weights = data[
+
+            'Partition_Adjusted_Weight'
+
+        ].to_numpy(dtype=float)
+
+        weight_name = (
+
+            'Partition_Adjusted_MEC_Weight'
+        )
+
+    elif evaluation == (
+
+        'Model_Specific_Weighted'
+    ):
+
+        if model_id == 'M1':
+
+            mask = data[
+
+                'Eligible_MEC_Weighted'
+
+            ].to_numpy(dtype=bool)
+
+            weight_name = 'MEC_Weight'
+
+        else:
+
+            mask = data[
+
+                'Eligible_Phlebotomy_Weighted'
+
+            ].to_numpy(dtype=bool)
+
+            weight_name = (
+
+                'Phlebotomy_Weight'
+            )
+
+        weights = data[
+
+            weight_name
+
+        ].to_numpy(dtype=float)
+
+    elif evaluation == (
+
+        'Common_Domain_Weighted'
+    ):
+
+        mask = data[
+
+            'Eligible_Common_Weighted'
+
+        ].to_numpy(dtype=bool)
+
+        weight_name = 'Phlebotomy_Weight'
+
+        weights = data[
+
+            weight_name
+
+        ].to_numpy(dtype=float)
+
+    else:
+
+        raise ValueError(evaluation)
+
+    weights = validate_weights(
+
+        weights[mask]
+    )
+
+    return mask, weights, weight_name
+
+
+# ============================================================
+# 10. CONFORMAL PERFORMANCE METRICS
+# ============================================================
+
+def calculate_conformal_metrics(
+
+    y,
+
+    codes,
+
+    w,
+
+    alpha
+):
+
+    y = validate_binary(y)
+
+    codes = np.asarray(
+        codes,
+        dtype=np.uint8
+    )
+
+    w = validate_weights(w)
+
+    assert len(y) == len(codes) == len(w)
+
+    assert np.isin(
+
+        codes,
+
+        [0, 1, 2, 3]
+
+    ).all()
+
+    include_zero, include_one, set_size = (
+
+        decode_prediction_sets(codes)
+    )
+
+    negative = y == 0
+    positive = y == 1
+
+    covered = (
+
+        (negative & include_zero)
+
+        | (positive & include_one)
+    )
+
+    empty = codes == 0
+
+    negative_singleton = codes == 1
+
+    positive_singleton = codes == 2
+
+    ambiguous = codes == 3
+
+    singleton = (
+
+        negative_singleton
+
+        | positive_singleton
+    )
+
+    deferred = ~singleton
+
+    false_negative = (
+
+        positive & negative_singleton
+    )
+
+    false_positive = (
+
+        negative & positive_singleton
+    )
+
+    incorrect_singleton = (
+
+        false_negative
+
+        | false_positive
+    )
+
+    correct_singleton = (
+
+        (negative & negative_singleton)
+
+        | (positive & positive_singleton)
+    )
+
+    empirical_coverage = weighted_mean(
+
+        covered,
+
+        w
+    )
+
+    negative_coverage = conditional_rate(
+
+        covered,
+
+        negative,
+
+        w
+    )
+
+    positive_coverage = conditional_rate(
+
+        covered,
+
+        positive,
+
+        w
+    )
+
+    singleton_rate = weighted_mean(
+
+        singleton,
+
+        w
+    )
+
+    selective_risk = conditional_rate(
+
+        incorrect_singleton,
+
+        singleton,
+
+        w
+    )
+
+    selective_accuracy = conditional_rate(
+
+        correct_singleton,
+
+        singleton,
+
+        w
+    )
+
+    target = 1.0 - alpha
+
+    return {
+
+        'N':
+            len(y),
+
+        'Positive_N':
+            int(positive.sum()),
+
+        'Negative_N':
+            int(negative.sum()),
+
+        'Observed_Prevalence':
+            weighted_mean(y, w),
+
+        'Sum_Weights':
+            float(w.sum()),
+
+        'Kish_ESS':
+            kish_ess(w),
+
+        'Target_Coverage':
+            target,
+
+        'Empirical_Coverage':
+            empirical_coverage,
+
+        'Coverage_Gap':
+            empirical_coverage - target,
+
+        'Coverage_Shortfall':
+
+            max(
+                0.0,
+                target - empirical_coverage
+            ),
+
+        'Target_Met_Descriptively':
+
+            bool(
+                empirical_coverage >= target
+            ),
+
+        'Negative_Class_Coverage':
+            negative_coverage,
+
+        'Positive_Class_Coverage':
+            positive_coverage,
+
+        'Worst_Class_Coverage':
+
+            min(
+                negative_coverage,
+                positive_coverage
+            ),
+
+        'Class_Coverage_Gap':
+
+            negative_coverage
+            - positive_coverage,
+
+        'Absolute_Class_Coverage_Gap':
+
+            abs(
+                negative_coverage
+                - positive_coverage
+            ),
+
+        'Both_Class_Targets_Met':
+
+            bool(
+
+                negative_coverage >= target
+
+                and positive_coverage >= target
+            ),
+
+        'Miscoverage_Rate':
+
+            1.0 - empirical_coverage,
+
+        'Average_Set_Size':
+
+            weighted_mean(set_size, w),
+
+        'Singleton_Rate':
+            singleton_rate,
+
+        'Ambiguous_Set_Rate':
+
+            weighted_mean(ambiguous, w),
+
+        'Empty_Set_Rate':
+
+            weighted_mean(empty, w),
+
+        'Deferral_Rate':
+
+            weighted_mean(deferred, w),
+
+        'Negative_Singleton_Rate':
+
+            weighted_mean(
+                negative_singleton,
+                w
+            ),
+
+        'Positive_Singleton_Rate':
+
+            weighted_mean(
+                positive_singleton,
+                w
+            ),
+
+        'Selective_Risk':
+            selective_risk,
+
+        'Selective_Accuracy':
+            selective_accuracy,
+
+        'False_Negative_Rate_All_Positive':
+
+            conditional_rate(
+
+                false_negative,
+
+                positive,
+
+                w
+            ),
+
+        'False_Positive_Rate_All_Negative':
+
+            conditional_rate(
+
+                false_positive,
+
+                negative,
+
+                w
+            ),
+
+        'NPV_Among_Negative_Singletons':
+
+            conditional_rate(
+
+                negative,
+
+                negative_singleton,
+
+                w
+            ),
+
+        'PPV_Among_Positive_Singletons':
+
+            conditional_rate(
+
+                positive,
+
+                positive_singleton,
+
+                w
+            ),
+
+        'Positive_Class_Deferral_Rate':
+
+            conditional_rate(
+
+                deferred,
+
+                positive,
+
+                w
+            ),
+
+        'Negative_Class_Deferral_Rate':
+
+            conditional_rate(
+
+                deferred,
+
+                negative,
+
+                w
+            ),
+
+        'Covered_N':
+            int(covered.sum()),
+
+        'Singleton_N':
+            int(singleton.sum()),
+
+        'Ambiguous_N':
+            int(ambiguous.sum()),
+
+        'Empty_N':
+            int(empty.sum()),
+
+        'Deferred_N':
+            int(deferred.sum()),
+
+        'Negative_Singleton_N':
+
+            int(
+                negative_singleton.sum()
+            ),
+
+        'Positive_Singleton_N':
+
+            int(
+                positive_singleton.sum()
+            ),
+
+        'False_Negative_Singleton_N':
+
+            int(false_negative.sum()),
+
+        'False_Positive_Singleton_N':
+
+            int(false_positive.sum()),
+
+        'Singleton_Kish_ESS':
+
+            kish_ess(w[singleton]),
+
+        'Positive_Class_Kish_ESS':
+
+            kish_ess(w[positive]),
+
+        'Negative_Class_Kish_ESS':
+
+            kish_ess(w[negative])
+    }
+
+
+# ============================================================
+# 11. UNIT TESTS
+# ============================================================
+
+test_p = np.array([
+
+    0.1, 0.5, 0.9
+])
+
+test_codes = generate_prediction_sets(
+
+    test_p,
+
+    q0=0.6,
+
+    q1=0.6
+)
+
+assert np.array_equal(
+
+    test_codes,
+
+    np.array([1, 3, 2])
+)
+
+test_empty = generate_prediction_sets(
+
+    test_p,
+
+    q0=0.4,
+
+    q1=0.4
+)
+
+assert np.array_equal(
+
+    test_empty,
+
+    np.array([1, 0, 2])
+)
+
+boundary_codes = generate_prediction_sets(
+
+    np.array([0.0, 0.5, 1.0]),
+
+    q0=0.5,
+
+    q1=0.5
+)
+
+assert np.array_equal(
+
+    boundary_codes,
+
+    np.array([1, 3, 2])
+)
+
+test_y = np.array([
+
+    0, 0, 1, 1
+])
+
+test_codes = np.array([
+
+    1, 3, 2, 1
+])
+
+test_w = np.ones(4)
+
+test_metrics = calculate_conformal_metrics(
+
+    test_y,
+
+    test_codes,
+
+    test_w,
+
+    alpha=0.10
+)
+
+assert np.isclose(
+
+    test_metrics['Empirical_Coverage'],
+
+    0.75
+)
+
+assert np.isclose(
+
+    test_metrics['Negative_Class_Coverage'],
+
+    1.0
+)
+
+assert np.isclose(
+
+    test_metrics['Positive_Class_Coverage'],
+
+    0.50
+)
+
+assert np.isclose(
+
+    test_metrics['Average_Set_Size'],
+
+    1.25
+)
+
+assert np.isclose(
+
+    test_metrics['Singleton_Rate'],
+
+    0.75
+)
+
+assert np.isclose(
+
+    test_metrics['Deferral_Rate'],
+
+    0.25
+)
+
+assert np.isclose(
+
+    test_metrics['Selective_Risk'],
+
+    1 / 3
+)
+
+assert np.isclose(
+
+    test_metrics['Selective_Accuracy'],
+
+    2 / 3
+)
+
+assert np.isclose(
+
+    test_metrics[
+        'False_Negative_Rate_All_Positive'
+    ],
+
+    0.50
+)
+
+scaled_metrics = calculate_conformal_metrics(
+
+    test_y,
+
+    test_codes,
+
+    test_w * 100,
+
+    alpha=0.10
+)
+
+for metric in [
+
+    'Empirical_Coverage',
+
+    'Negative_Class_Coverage',
+
+    'Positive_Class_Coverage',
+
+    'Singleton_Rate',
+
+    'Deferral_Rate',
+
+    'Selective_Risk',
+
+    'Average_Set_Size',
+
+    'Kish_ESS'
+]:
+
+    assert np.isclose(
+
+        test_metrics[metric],
+
+        scaled_metrics[metric]
+    )
+
+all_deferred_metrics = (
+
+    calculate_conformal_metrics(
+
+        test_y,
+
+        np.full(4, 3),
+
+        test_w,
+
+        alpha=0.10
+    )
+)
+
+assert all_deferred_metrics[
+
+    'Empirical_Coverage'
+
+] == 1.0
+
+assert all_deferred_metrics[
+
+    'Deferral_Rate'
+
+] == 1.0
+
+assert np.isnan(
+
+    all_deferred_metrics[
+        'Selective_Risk'
+    ]
+)
+
+assert np.array_equal(
+
+    conformal_decision(
+
+        np.array([0, 1, 2, 3])
+    ),
+
+    np.array([-1, 0, 1, -1])
+)
+
+print('[OK] All conformal unit tests passed.')
+
+# ============================================================
+# 12. GENERATE FROZEN PREDICTION SETS
+# ============================================================
+
+set_records = {
+
+    cycle: {}
+
+    for cycle in DATASETS
+}
+
+historical_reproduction_records = []
+
+for _, configuration in configurations.iterrows():
+
+    config_id = configuration[
+        'Configuration_ID'
+    ]
+
+    model_id = configuration[
+        'Model_ID'
+    ]
+
+    scenario = configuration[
+        'Probability_Scenario'
+    ]
+
+    probability_column = (
+
+        f'{model_id}__{scenario}'
+    )
+
+    q0 = float(configuration['Q0'])
+    q1 = float(configuration['Q1'])
+
+    for cycle, data in DATASETS.items():
+
+        codes = generate_prediction_sets(
+
+            data[probability_column],
+
+            q0,
+
+            q1
+        )
+
+        set_records[cycle][config_id] = codes
+
+        if cycle == '2017-2020':
+
+            original_column = (
+
+                f'{config_id}__Set_Code'
+            )
+
+            assert original_column in data.columns
+
+            original_codes = data[
+
+                original_column
+
+            ].to_numpy(dtype=np.uint8)
+
+            disagreement_n = int(
+
+                (codes != original_codes).sum()
+            )
+
+            historical_reproduction_records.append({
+
+                'Configuration_ID':
+                    config_id,
+
+                'Model_ID':
+                    model_id,
+
+                'Probability_Scenario':
+                    scenario,
+
+                'Method':
+                    configuration['Method'],
+
+                'Alpha':
+                    float(configuration['Alpha']),
+
+                'Historical_N':
+                    len(codes),
+
+                'Disagreement_N':
+                    disagreement_n,
+
+                'Passed':
+
+                    disagreement_n == 0
+            })
+
+set_reproduction_df = pd.DataFrame(
+
+    historical_reproduction_records
+)
+
+set_reproduction_df.to_csv(
+
+    REPORT_DIR
+
+    / 'Cell27D_Historical_Set_Reproduction.csv',
+
+    index=False
+)
+
+assert len(set_reproduction_df) == (
+
+    expected_configurations
+)
+
+assert set_reproduction_df['Passed'].all(), (
+
+    set_reproduction_df.loc[
+
+        ~set_reproduction_df['Passed']
+
+    ].to_string(index=False)
+)
+
+print(
+
+    '[OK] Historical prediction sets reproduced:',
+
+    f'{len(set_reproduction_df)}/'
+
+    f'{expected_configurations}'
+)
+
+print(
+
+    '[OK] Independent temporal prediction sets generated:',
+
+    len(set_records['2021-2023'])
+)
+
+# ============================================================
+# 13. EVALUATE ALL CONFIGURATIONS
+# ============================================================
+
+performance_records = []
+
+composition_records = []
+
+domain_records = []
+
+for cycle, data in DATASETS.items():
+
+    print('\n' + '=' * 70)
+    print('EVALUATING:', cycle)
+    print('=' * 70)
+
+    for _, configuration in configurations.iterrows():
+
+        config_id = configuration[
+            'Configuration_ID'
+        ]
+
+        model_id = configuration[
+            'Model_ID'
+        ]
+
+        scenario = configuration[
+            'Probability_Scenario'
+        ]
+
+        method = configuration[
+            'Method'
+        ]
+
+        alpha = float(
+            configuration['Alpha']
+        )
+
+        codes_all = set_records[cycle][config_id]
+
+        for evaluation in EVALUATIONS:
+
+            mask, w, weight_name = get_domain(
+
+                data,
+
+                cycle,
+
+                model_id,
+
+                evaluation
+            )
+
+            y = validate_binary(
+
+                data.loc[mask, 'Albuminuria']
+            )
+
+            codes = codes_all[mask]
+
+            ids = data.loc[
+
+                mask,
+
+                'Participant_ID'
+
+            ].to_numpy()
+
+            metadata = {
+
+                'Cycle':
+                    cycle,
+
+                'Configuration_ID':
+                    config_id,
+
+                'Model_ID':
+                    model_id,
+
+                'Model_Label':
+                    MODEL_LABELS[model_id],
+
+                'Probability_Scenario':
+                    scenario,
+
+                'Conformal_Method':
+                    method,
+
+                'Alpha':
+                    alpha,
+
+                'Evaluation':
+                    evaluation,
+
+                'Applicable_Weight':
+                    weight_name,
+
+                'Q0':
+                    float(configuration['Q0']),
+
+                'Q1':
+                    float(configuration['Q1']),
+
+                'Primary_Model':
+
+                    model_id in PRIMARY_MODELS,
+
+                'Primary_Probability_Scenario':
+
+                    scenario == PRIMARY_SCENARIO,
+
+                'Primary_Alpha':
+
+                    bool(
+                        np.isclose(
+                            alpha,
+                            PRIMARY_ALPHA
+                        )
+                    ),
+
+                'Primary_Method':
+
+                    method == PRIMARY_METHOD,
+
+                'Assessment_Type':
+
+                    'Independent_Temporal_Test'
+
+                    if cycle == '2021-2023'
+
+                    else 'Historical_In_Sample_Diagnostic'
+            }
+
+            metrics = calculate_conformal_metrics(
+
+                y,
+
+                codes,
+
+                w,
+
+                alpha
+            )
+
+            performance_records.append({
+
+                **metadata,
+
+                **metrics
+            })
+
+            domain_records.append({
+
+                **metadata,
+
+                'Eligible_N':
+                    len(ids),
+
+                'Kish_ESS':
+                    kish_ess(w),
+
+                'All_Weights_Positive':
+
+                    bool((w > 0).all()),
+
+                'Participant_ID_SHA256':
+
+                    hashlib.sha256(
+
+                        np.sort(ids)
+
+                        .astype(np.int64)
+
+                        .tobytes()
+
+                    ).hexdigest()
+            })
+
+            for true_class in [0, 1]:
+
+                class_mask = y == true_class
+
+                class_n = int(
+                    class_mask.sum()
+                )
+
+                for set_code, set_label in [
+
+                    (0, 'Empty'),
+
+                    (1, 'Negative_Singleton'),
+
+                    (2, 'Positive_Singleton'),
+
+                    (3, 'Ambiguous')
+                ]:
+
+                    event = codes == set_code
+
+                    composition_records.append({
+
+                        **metadata,
+
+                        'True_Class':
+                            true_class,
+
+                        'Set_Code':
+                            set_code,
+
+                        'Set_Label':
+                            set_label,
+
+                        'Class_N':
+                            class_n,
+
+                        'Count':
+
+                            int(
+
+                                (
+                                    class_mask
+                                    & event
+                                ).sum()
+                            ),
+
+                        'Within_Class_Rate':
+
+                            conditional_rate(
+
+                                event,
+
+                                class_mask,
+
+                                w
+                            )
+                    })
+
+    print(
+
+        '[OK] Completed configurations for',
+
+        cycle
+    )
+
+performance_df = pd.DataFrame(
+
+    performance_records
+)
+
+composition_df = pd.DataFrame(
+
+    composition_records
+)
+
+domain_df = pd.DataFrame(
+
+    domain_records
+)
+
+expected_performance_rows = (
+
+    expected_configurations
+
+    * len(DATASETS)
+
+    * len(EVALUATIONS)
+)
+
+assert len(performance_df) == (
+
+    expected_performance_rows
+)
+
+assert len(composition_df) == (
+
+    expected_performance_rows * 8
+)
+
+assert not performance_df.duplicated(
+
+    subset=[
+
+        'Cycle',
+
+        'Configuration_ID',
+
+        'Evaluation'
+    ]
+).any()
+
+print(
+
+    '[OK] Performance configurations:',
+
+    len(performance_df)
+)
+
+# ============================================================
+# 14. RESULT SELECTION
+# ============================================================
+
+def select_results(
+
+    frame,
+
+    cycle=None,
+
+    model_id=None,
+
+    scenario=None,
+
+    method=None,
+
+    alpha=None,
+
+    evaluation=None
+):
+
+    mask = pd.Series(
+
+        True,
+
+        index=frame.index
+    )
+
+    conditions = {
+
+        'Cycle':
+            cycle,
+
+        'Model_ID':
+            model_id,
+
+        'Probability_Scenario':
+            scenario,
+
+        'Conformal_Method':
+            method,
+
+        'Evaluation':
+            evaluation
+    }
+
+    for column, value in conditions.items():
+
+        if value is not None:
+
+            mask &= frame[column].eq(value)
+
+    if alpha is not None:
+
+        mask &= np.isclose(
+
+            frame['Alpha'].astype(float),
+
+            alpha
+        )
+
+    return frame.loc[mask].copy()
+
+
+def get_result(
+
+    cycle,
+
+    model_id,
+
+    scenario,
+
+    method,
+
+    alpha,
+
+    evaluation
+):
+
+    result = select_results(
+
+        performance_df,
+
+        cycle,
+
+        model_id,
+
+        scenario,
+
+        method,
+
+        alpha,
+
+        evaluation
+    )
+
+    assert len(result) == 1
+
+    return result.iloc[0]
+
+
+temporal_results = select_results(
+
+    performance_df,
+
+    cycle='2021-2023'
+)
+
+historical_results = select_results(
+
+    performance_df,
+
+    cycle='2017-2020'
+)
+
+primary_df = performance_df.loc[
+
+    performance_df['Model_ID'].isin(
+
+        PRIMARY_MODELS
+    )
+
+    & performance_df[
+
+        'Probability_Scenario'
+
+    ].eq(PRIMARY_SCENARIO)
+
+    & np.isclose(
+
+        performance_df['Alpha'],
+
+        PRIMARY_ALPHA
+    )
+
+].copy()
+
+primary_temporal_df = select_results(
+
+    primary_df,
+
+    cycle='2021-2023'
+)
+
+primary_common_df = select_results(
+
+    primary_temporal_df,
+
+    evaluation='Common_Domain_Weighted'
+)
+
+primary_endpoint_df = select_results(
+
+    primary_common_df,
+
+    method=PRIMARY_METHOD
+)
+
+DISPLAY_COLUMNS = [
+
+    'Cycle',
+
+    'Model_ID',
+
+    'Conformal_Method',
+
+    'Evaluation',
+
+    'Alpha',
+
+    'N',
+
+    'Target_Coverage',
+
+    'Empirical_Coverage',
+
+    'Negative_Class_Coverage',
+
+    'Positive_Class_Coverage',
+
+    'Average_Set_Size',
+
+    'Singleton_Rate',
+
+    'Deferral_Rate',
+
+    'Selective_Risk'
+]
+
+print('\nPRIMARY TEMPORAL CONFORMAL RESULTS')
+
+display(
+
+    primary_common_df[
+
+        DISPLAY_COLUMNS
+
+    ].round(6)
+)
+
+# ============================================================
+# 15. REPRODUCE HISTORICAL CELL 20 METRICS
+# ============================================================
+
+previous_metrics = pd.read_excel(
+
+    historical_report_path,
+
+    sheet_name='All_Conformal_Results'
+)
+
+if 'Conformal_Method' not in previous_metrics:
+
+    if 'Method' in previous_metrics:
+
+        previous_metrics = (
+
+            previous_metrics.rename(
+
+                columns={
+
+                    'Method':
+                        'Conformal_Method'
+                }
+            )
+        )
+
+if 'Evaluation' not in previous_metrics:
+
+    for alias in [
+
+        'Evaluation_Strategy',
+
+        'Evaluation_Type'
+    ]:
+
+        if alias in previous_metrics:
+
+            previous_metrics = (
+
+                previous_metrics.rename(
+
+                    columns={
+
+                        alias: 'Evaluation'
+                    }
+                )
+            )
+
+            break
+
+REPRODUCTION_METRICS = [
+
+    'Empirical_Coverage',
+
+    'Negative_Class_Coverage',
+
+    'Positive_Class_Coverage',
+
+    'Average_Set_Size',
+
+    'Singleton_Rate',
+
+    'Ambiguous_Set_Rate',
+
+    'Empty_Set_Rate',
+
+    'Deferral_Rate',
+
+    'Selective_Risk',
+
+    'Selective_Accuracy',
+
+    'False_Negative_Rate_All_Positive',
+
+    'False_Positive_Rate_All_Negative'
+]
+
+required_previous_columns = {
+
+    'Configuration_ID',
+
+    'Evaluation',
+
+    *REPRODUCTION_METRICS
+}
+
+assert required_previous_columns.issubset(
+
+    previous_metrics.columns
+
+), (
+
+    'Unexpected Cell 20 report schema: '
+
+    f'{previous_metrics.columns.tolist()}'
+)
+
+metric_reproduction_records = []
+
+for _, row in historical_results.iterrows():
+
+    if row['Evaluation'] == (
+
+        'Common_Domain_Weighted'
+    ):
+
+        continue
+
+    previous_evaluation = (
+
+        'Unweighted'
+
+        if row['Evaluation'] == 'Unweighted'
+
+        else 'Survey_Weighted'
+    )
+
+    old = previous_metrics.loc[
+
+        previous_metrics[
+
+            'Configuration_ID'
+
+        ].eq(row['Configuration_ID'])
+
+        & previous_metrics[
+
+            'Evaluation'
+
+        ].eq(previous_evaluation)
+    ]
+
+    assert len(old) == 1, (
+
+        f'Historical configuration not found: '
+
+        f'{row["Configuration_ID"]}, '
+
+        f'{previous_evaluation}'
+    )
+
+    old = old.iloc[0]
+
+    for metric in REPRODUCTION_METRICS:
+
+        previous_value = float(old[metric])
+
+        reproduced_value = float(row[metric])
+
+        if (
+
+            np.isnan(previous_value)
+
+            and np.isnan(reproduced_value)
+        ):
+
+            error = 0.0
+
+            passed = True
+
+        elif not np.isfinite(
+
+            [previous_value, reproduced_value]
+
+        ).all():
+
+            error = np.inf
+
+            passed = False
+
+        else:
+
+            error = abs(
+
+                reproduced_value
+
+                - previous_value
+            )
+
+            passed = error <= 1e-8
+
+        metric_reproduction_records.append({
+
+            'Configuration_ID':
+                row['Configuration_ID'],
+
+            'Evaluation':
+                row['Evaluation'],
+
+            'Metric':
+                metric,
+
+            'Previous_Value':
+                previous_value,
+
+            'Reproduced_Value':
+                reproduced_value,
+
+            'Absolute_Error':
+                error,
+
+            'Tolerance':
+                1e-8,
+
+            'Passed':
+                bool(passed)
+        })
+
+metric_reproduction_df = pd.DataFrame(
+
+    metric_reproduction_records
+)
+
+metric_reproduction_df.to_csv(
+
+    REPORT_DIR
+
+    / 'Cell27D_Historical_Metric_Reproduction.csv',
+
+    index=False
+)
+
+expected_metric_checks = (
+
+    expected_configurations
+
+    * 2
+
+    * len(REPRODUCTION_METRICS)
+)
+
+assert len(metric_reproduction_df) == (
+
+    expected_metric_checks
+)
+
+assert metric_reproduction_df['Passed'].all(), (
+
+    metric_reproduction_df.loc[
+
+        ~metric_reproduction_df['Passed']
+
+    ].head(30).to_string(index=False)
+)
+
+print(
+
+    '[OK] Historical metric reproduction:',
+
+    f'{metric_reproduction_df.Passed.sum()}/'
+
+    f'{len(metric_reproduction_df)}'
+)
+
+# ============================================================
+# 16. TEMPORAL COVERAGE AND EFFICIENCY DRIFT
+# ============================================================
+
+DRIFT_METRICS = [
+
+    'Empirical_Coverage',
+
+    'Coverage_Gap',
+
+    'Coverage_Shortfall',
+
+    'Negative_Class_Coverage',
+
+    'Positive_Class_Coverage',
+
+    'Worst_Class_Coverage',
+
+    'Absolute_Class_Coverage_Gap',
+
+    'Average_Set_Size',
+
+    'Singleton_Rate',
+
+    'Ambiguous_Set_Rate',
+
+    'Empty_Set_Rate',
+
+    'Deferral_Rate',
+
+    'Selective_Risk',
+
+    'Selective_Accuracy',
+
+    'False_Negative_Rate_All_Positive',
+
+    'False_Positive_Rate_All_Negative',
+
+    'NPV_Among_Negative_Singletons',
+
+    'PPV_Among_Positive_Singletons',
+
+    'Positive_Class_Deferral_Rate',
+
+    'Negative_Class_Deferral_Rate'
+]
+
+drift_records = []
+
+for _, configuration in configurations.iterrows():
+
+    model_id = configuration['Model_ID']
+
+    scenario = configuration[
+        'Probability_Scenario'
+    ]
+
+    method = configuration['Method']
+
+    alpha = float(configuration['Alpha'])
+
+    for evaluation in EVALUATIONS:
+
+        old = get_result(
+
+            '2017-2020',
+
+            model_id,
+
+            scenario,
+
+            method,
+
+            alpha,
+
+            evaluation
+        )
+
+        new = get_result(
+
+            '2021-2023',
+
+            model_id,
+
+            scenario,
+
+            method,
+
+            alpha,
+
+            evaluation
+        )
+
+        for metric in DRIFT_METRICS:
+
+            historical_value = float(old[metric])
+
+            temporal_value = float(new[metric])
+
+            drift_records.append({
+
+                'Configuration_ID':
+
+                    configuration[
+                        'Configuration_ID'
+                    ],
+
+                'Model_ID':
+                    model_id,
+
+                'Probability_Scenario':
+                    scenario,
+
+                'Conformal_Method':
+                    method,
+
+                'Alpha':
+                    alpha,
+
+                'Evaluation':
+                    evaluation,
+
+                'Metric':
+                    metric,
+
+                'Historical_Value':
+                    historical_value,
+
+                'Temporal_Value':
+                    temporal_value,
+
+                'Temporal_Minus_Historical':
+
+                    temporal_value
+                    - historical_value,
+
+                'Historical_N':
+                    int(old['N']),
+
+                'Temporal_N':
+                    int(new['N']),
+
+                'Formal_Inference_Performed':
+                    False
+            })
+
+drift_df = pd.DataFrame(
+
+    drift_records
+)
+
+primary_drift_df = drift_df.loc[
+
+    drift_df['Model_ID'].isin(
+        PRIMARY_MODELS
+    )
+
+    & drift_df[
+        'Probability_Scenario'
+    ].eq(PRIMARY_SCENARIO)
+
+    & np.isclose(
+
+        drift_df['Alpha'],
+
+        PRIMARY_ALPHA
+    )
+
+].copy()
+
+# ============================================================
+# 17. MARGINAL VS MONDRIAN COMPARISON
+# ============================================================
+
+METHOD_COMPARISON_METRICS = [
+
+    'Empirical_Coverage',
+
+    'Coverage_Shortfall',
+
+    'Negative_Class_Coverage',
+
+    'Positive_Class_Coverage',
+
+    'Worst_Class_Coverage',
+
+    'Absolute_Class_Coverage_Gap',
+
+    'Average_Set_Size',
+
+    'Singleton_Rate',
+
+    'Deferral_Rate',
+
+    'Empty_Set_Rate',
+
+    'Selective_Risk',
+
+    'False_Negative_Rate_All_Positive',
+
+    'False_Positive_Rate_All_Negative'
+]
+
+method_comparison_records = []
+
+for cycle in DATASETS:
+
+    for model_id in MODEL_IDS:
+
+        for scenario in SCENARIOS:
+
+            for alpha in ALPHA_LEVELS:
+
+                for evaluation in EVALUATIONS:
+
+                    marginal = get_result(
+
+                        cycle,
+
+                        model_id,
+
+                        scenario,
+
+                        'Marginal',
+
+                        alpha,
+
+                        evaluation
+                    )
+
+                    mondrian = get_result(
+
+                        cycle,
+
+                        model_id,
+
+                        scenario,
+
+                        'Mondrian',
+
+                        alpha,
+
+                        evaluation
+                    )
+
+                    for metric in (
+
+                        METHOD_COMPARISON_METRICS
+                    ):
+
+                        a = float(marginal[metric])
+
+                        b = float(mondrian[metric])
+
+                        method_comparison_records.append({
+
+                            'Cycle':
+                                cycle,
+
+                            'Model_ID':
+                                model_id,
+
+                            'Probability_Scenario':
+                                scenario,
+
+                            'Alpha':
+                                alpha,
+
+                            'Evaluation':
+                                evaluation,
+
+                            'Metric':
+                                metric,
+
+                            'Marginal_Value':
+                                a,
+
+                            'Mondrian_Value':
+                                b,
+
+                            'Mondrian_Minus_Marginal':
+                                b - a,
+
+                            'Formal_Inference_Performed':
+                                False
+                        })
+
+method_comparison_df = pd.DataFrame(
+
+    method_comparison_records
+)
+
+primary_method_comparison_df = (
+
+    method_comparison_df.loc[
+
+        method_comparison_df[
+            'Cycle'
+        ].eq('2021-2023')
+
+        & method_comparison_df[
+            'Model_ID'
+        ].isin(PRIMARY_MODELS)
+
+        & method_comparison_df[
+            'Probability_Scenario'
+        ].eq(PRIMARY_SCENARIO)
+
+        & method_comparison_df[
+            'Evaluation'
+        ].eq('Common_Domain_Weighted')
+
+        & np.isclose(
+
+            method_comparison_df['Alpha'],
+
+            PRIMARY_ALPHA
+        )
+    ].copy()
+)
+
+# ============================================================
+# 18. EFFECT OF PROBABILITY CALIBRATION
+# ============================================================
+
+calibration_effect_records = []
+
+for cycle in DATASETS:
+
+    for model_id in MODEL_IDS:
+
+        for method in METHODS:
+
+            for alpha in ALPHA_LEVELS:
+
+                for evaluation in EVALUATIONS:
+
+                    original = get_result(
+
+                        cycle,
+
+                        model_id,
+
+                        'Original',
+
+                        method,
+
+                        alpha,
+
+                        evaluation
+                    )
+
+                    for scenario in [
+
+                        'Unweighted_Calibration',
+
+                        'Weighted_Calibration'
+                    ]:
+
+                        calibrated = get_result(
+
+                            cycle,
+
+                            model_id,
+
+                            scenario,
+
+                            method,
+
+                            alpha,
+
+                            evaluation
+                        )
+
+                        for metric in [
+
+                            'Empirical_Coverage',
+
+                            'Coverage_Shortfall',
+
+                            'Positive_Class_Coverage',
+
+                            'Negative_Class_Coverage',
+
+                            'Average_Set_Size',
+
+                            'Singleton_Rate',
+
+                            'Deferral_Rate',
+
+                            'Selective_Risk'
+                        ]:
+
+                            before = float(
+
+                                original[metric]
+                            )
+
+                            after = float(
+
+                                calibrated[metric]
+                            )
+
+                            calibration_effect_records.append({
+
+                                'Cycle':
+                                    cycle,
+
+                                'Model_ID':
+                                    model_id,
+
+                                'Conformal_Method':
+                                    method,
+
+                                'Alpha':
+                                    alpha,
+
+                                'Evaluation':
+                                    evaluation,
+
+                                'Calibration_Scenario':
+                                    scenario,
+
+                                'Metric':
+                                    metric,
+
+                                'Original_Value':
+                                    before,
+
+                                'Calibrated_Value':
+                                    after,
+
+                                'Calibrated_Minus_Original':
+
+                                    after - before
+                            })
+
+calibration_effect_df = pd.DataFrame(
+
+    calibration_effect_records
+)
+
+# ============================================================
+# 19. PRIMARY MODEL COMPARISON: M4 VS M2
+# ============================================================
+
+model_comparison_records = []
+
+for cycle, data in DATASETS.items():
+
+    for scenario in SCENARIOS:
+
+        for method in METHODS:
+
+            for alpha in ALPHA_LEVELS:
+
+                for evaluation in EVALUATIONS:
+
+                    mask2, w2, _ = get_domain(
+
+                        data,
+
+                        cycle,
+
+                        'M2',
+
+                        evaluation
+                    )
+
+                    mask4, w4, _ = get_domain(
+
+                        data,
+
+                        cycle,
+
+                        'M4',
+
+                        evaluation
+                    )
+
+                    assert np.array_equal(
+
+                        mask2,
+
+                        mask4
+                    )
+
+                    assert np.array_equal(
+
+                        w2,
+
+                        w4
+                    )
+
+                    m2 = get_result(
+
+                        cycle,
+
+                        'M2',
+
+                        scenario,
+
+                        method,
+
+                        alpha,
+
+                        evaluation
+                    )
+
+                    m4 = get_result(
+
+                        cycle,
+
+                        'M4',
+
+                        scenario,
+
+                        method,
+
+                        alpha,
+
+                        evaluation
+                    )
+
+                    for metric in [
+
+                        'Empirical_Coverage',
+
+                        'Positive_Class_Coverage',
+
+                        'Negative_Class_Coverage',
+
+                        'Worst_Class_Coverage',
+
+                        'Average_Set_Size',
+
+                        'Singleton_Rate',
+
+                        'Deferral_Rate',
+
+                        'Selective_Risk',
+
+                        'False_Negative_Rate_All_Positive'
+                    ]:
+
+                        a = float(m2[metric])
+
+                        b = float(m4[metric])
+
+                        model_comparison_records.append({
+
+                            'Cycle':
+                                cycle,
+
+                            'Probability_Scenario':
+                                scenario,
+
+                            'Conformal_Method':
+                                method,
+
+                            'Alpha':
+                                alpha,
+
+                            'Evaluation':
+                                evaluation,
+
+                            'Metric':
+                                metric,
+
+                            'M2_Value':
+                                a,
+
+                            'M4_Value':
+                                b,
+
+                            'M4_Minus_M2':
+                                b - a,
+
+                            'Paired_N':
+                                int(mask2.sum()),
+
+                            'Identical_Participants':
+                                True,
+
+                            'Identical_Weights':
+                                True,
+
+                            'Formal_Inference_Performed':
+                                False
+                        })
+
+model_comparison_df = pd.DataFrame(
+
+    model_comparison_records
+)
+
+primary_model_comparison_df = (
+
+    model_comparison_df.loc[
+
+        model_comparison_df[
+            'Cycle'
+        ].eq('2021-2023')
+
+        & model_comparison_df[
+            'Probability_Scenario'
+        ].eq(PRIMARY_SCENARIO)
+
+        & model_comparison_df[
+            'Evaluation'
+        ].eq('Common_Domain_Weighted')
+
+        & np.isclose(
+
+            model_comparison_df['Alpha'],
+
+            PRIMARY_ALPHA
+        )
+    ].copy()
+)
+
+# ============================================================
+# 20. COVERAGE AND SET COMPOSITION AUDIT
+# ============================================================
+
+coverage_audit_records = []
+
+for _, row in performance_df.iterrows():
+
+    prevalence = row[
+        'Observed_Prevalence'
+    ]
+
+    expected_coverage = (
+
+        (1 - prevalence)
+
+        * row['Negative_Class_Coverage']
+
+        + prevalence
+
+        * row['Positive_Class_Coverage']
+    )
+
+    expected_size = (
+
+        row['Singleton_Rate']
+
+        + 2 * row['Ambiguous_Set_Rate']
+    )
+
+    composition_total = (
+
+        row['Singleton_Rate']
+
+        + row['Ambiguous_Set_Rate']
+
+        + row['Empty_Set_Rate']
+    )
+
+    coverage_passed = np.isclose(
+
+        row['Empirical_Coverage'],
+
+        expected_coverage,
+
+        atol=1e-10
+    )
+
+    size_passed = np.isclose(
+
+        row['Average_Set_Size'],
+
+        expected_size,
+
+        atol=1e-10
+    )
+
+    composition_passed = np.isclose(
+
+        composition_total,
+
+        1.0,
+
+        atol=1e-10
+    )
+
+    deferral_passed = np.isclose(
+
+        row['Deferral_Rate'],
+
+        row['Ambiguous_Set_Rate']
+
+        + row['Empty_Set_Rate'],
+
+        atol=1e-10
+    )
+
+    count_passed = (
+
+        row['Singleton_N']
+
+        + row['Ambiguous_N']
+
+        + row['Empty_N']
+
+        == row['N']
+    )
+
+    if row['Singleton_N'] > 0:
+
+        selective_passed = np.isclose(
+
+            row['Selective_Risk']
+
+            + row['Selective_Accuracy'],
+
+            1.0,
+
+            atol=1e-10
+        )
+
+    else:
+
+        selective_passed = (
+
+            np.isnan(row['Selective_Risk'])
+
+            and np.isnan(
+                row['Selective_Accuracy']
+            )
+        )
+
+    coverage_audit_records.append({
+
+        'Cycle':
+            row['Cycle'],
+
+        'Configuration_ID':
+            row['Configuration_ID'],
+
+        'Evaluation':
+            row['Evaluation'],
+
+        'Coverage_Identity_Passed':
+            bool(coverage_passed),
+
+        'Set_Size_Identity_Passed':
+            bool(size_passed),
+
+        'Composition_Identity_Passed':
+            bool(composition_passed),
+
+        'Deferral_Identity_Passed':
+            bool(deferral_passed),
+
+        'Count_Identity_Passed':
+            bool(count_passed),
+
+        'Selective_Identity_Passed':
+            bool(selective_passed),
+
+        'Passed':
+
+            bool(
+
+                coverage_passed
+
+                and size_passed
+
+                and composition_passed
+
+                and deferral_passed
+
+                and count_passed
+
+                and selective_passed
+            )
+    })
+
+coverage_audit_df = pd.DataFrame(
+
+    coverage_audit_records
+)
+
+assert coverage_audit_df['Passed'].all()
+
+print('[OK] Coverage and composition identities verified.')
+
+# ============================================================
+# 21. NESTING AUDIT ACROSS ALPHA LEVELS
+# ============================================================
+
+# Smaller alpha means higher target coverage.
+# Its prediction sets should contain the sets
+# obtained using larger alpha.
+
+nesting_records = []
+
+for cycle in DATASETS:
+
+    for model_id in MODEL_IDS:
+
+        for scenario in SCENARIOS:
+
+            for method in METHODS:
+
+                subset = configurations.loc[
+
+                    configurations[
+                        'Model_ID'
+                    ].eq(model_id)
+
+                    & configurations[
+                        'Probability_Scenario'
+                    ].eq(scenario)
+
+                    & configurations[
+                        'Method'
+                    ].eq(method)
+
+                ].sort_values('Alpha')
+
+                rows = list(
+
+                    subset.to_dict(
+                        orient='records'
+                    )
+                )
+
+                for i in range(len(rows) - 1):
+
+                    lower_alpha = rows[i]
+
+                    higher_alpha = rows[i + 1]
+
+                    code_lower = set_records[cycle][
+
+                        lower_alpha[
+                            'Configuration_ID'
+                        ]
+                    ]
+
+                    code_higher = set_records[cycle][
+
+                        higher_alpha[
+                            'Configuration_ID'
+                        ]
+                    ]
+
+                    violations = (
+
+                        (code_lower & code_higher)
+
+                        != code_higher
+                    )
+
+                    violation_n = int(
+
+                        violations.sum()
+                    )
+
+                    nesting_records.append({
+
+                        'Cycle':
+                            cycle,
+
+                        'Model_ID':
+                            model_id,
+
+                        'Probability_Scenario':
+                            scenario,
+
+                        'Conformal_Method':
+                            method,
+
+                        'Lower_Alpha':
+
+                            lower_alpha['Alpha'],
+
+                        'Higher_Alpha':
+
+                            higher_alpha['Alpha'],
+
+                        'Q0_Nested':
+
+                            lower_alpha['Q0']
+
+                            >= higher_alpha['Q0'],
+
+                        'Q1_Nested':
+
+                            lower_alpha['Q1']
+
+                            >= higher_alpha['Q1'],
+
+                        'Violation_N':
+                            violation_n,
+
+                        'Passed':
+
+                            bool(
+
+                                violation_n == 0
+
+                                and lower_alpha['Q0']
+
+                                >= higher_alpha['Q0']
+
+                                and lower_alpha['Q1']
+
+                                >= higher_alpha['Q1']
+                            )
+                    })
+
+nesting_df = pd.DataFrame(
+
+    nesting_records
+)
+
+assert nesting_df['Passed'].all()
+
+print(
+
+    '[OK] Nesting checks passed:',
+
+    len(nesting_df)
+)
+
+# ============================================================
+# 22. COVERAGE TARGET SUMMARY
+# ============================================================
+
+target_summary_df = (
+
+    performance_df.groupby(
+
+        [
+
+            'Cycle',
+
+            'Probability_Scenario',
+
+            'Conformal_Method',
+
+            'Alpha',
+
+            'Evaluation'
+        ],
+
+        as_index=False
+    )
+
+    .agg(
+
+        Models_Evaluated=(
+
+            'Model_ID',
+
+            'nunique'
+        ),
+
+        Models_Meeting_Marginal_Target=(
+
+            'Target_Met_Descriptively',
+
+            'sum'
+        ),
+
+        Models_Meeting_Both_Class_Targets=(
+
+            'Both_Class_Targets_Met',
+
+            'sum'
+        ),
+
+        Mean_Empirical_Coverage=(
+
+            'Empirical_Coverage',
+
+            'mean'
+        ),
+
+        Mean_Positive_Class_Coverage=(
+
+            'Positive_Class_Coverage',
+
+            'mean'
+        ),
+
+        Mean_Negative_Class_Coverage=(
+
+            'Negative_Class_Coverage',
+
+            'mean'
+        ),
+
+        Mean_Singleton_Rate=(
+
+            'Singleton_Rate',
+
+            'mean'
+        ),
+
+        Mean_Average_Set_Size=(
+
+            'Average_Set_Size',
+
+            'mean'
+        )
+    )
+)
+
+# ============================================================
+# 23. CLASS-SPECIFIC SCREENING SAFETY
+# ============================================================
+
+# This section describes prediction-set behavior.
+# Formal screening policy and decision-curve
+# evaluation will be performed in Cell 27E.
+
+safety_columns = [
+
+    'Cycle',
+
+    'Model_ID',
+
+    'Probability_Scenario',
+
+    'Conformal_Method',
+
+    'Alpha',
+
+    'Evaluation',
+
+    'N',
+
+    'Positive_N',
+
+    'Negative_N',
+
+    'Positive_Class_Coverage',
+
+    'Negative_Class_Coverage',
+
+    'False_Negative_Rate_All_Positive',
+
+    'False_Positive_Rate_All_Negative',
+
+    'False_Negative_Singleton_N',
+
+    'False_Positive_Singleton_N',
+
+    'NPV_Among_Negative_Singletons',
+
+    'PPV_Among_Positive_Singletons',
+
+    'Positive_Class_Deferral_Rate',
+
+    'Negative_Class_Deferral_Rate',
+
+    'Negative_Singleton_Rate',
+
+    'Positive_Singleton_Rate',
+
+    'Deferral_Rate'
+]
+
+safety_df = performance_df[
+
+    safety_columns
+
+].copy()
+
+primary_safety_df = safety_df.loc[
+
+    safety_df['Cycle'].eq('2021-2023')
+
+    & safety_df['Model_ID'].isin(
+
+        PRIMARY_MODELS
+    )
+
+    & safety_df[
+
+        'Probability_Scenario'
+
+    ].eq(PRIMARY_SCENARIO)
+
+    & safety_df[
+
+        'Evaluation'
+
+    ].eq('Common_Domain_Weighted')
+
+    & np.isclose(
+
+        safety_df['Alpha'],
+
+        PRIMARY_ALPHA
+    )
+
+].copy()
+
+# ============================================================
+# 24. PUBLICATION FIGURE SETTINGS
+# ============================================================
+
+plt.rcParams.update({
+
+    'font.family':
+        'serif',
+
+    'font.serif': [
+
+        'Times New Roman',
+
+        'Liberation Serif',
+
+        'DejaVu Serif'
+    ],
+
+    'font.size':
+        11,
+
+    'axes.labelsize':
+        12,
+
+    'axes.titlesize':
+        13,
+
+    'legend.fontsize':
+        9,
+
+    'axes.spines.top':
+        False,
+
+    'axes.spines.right':
+        False,
+
+    'pdf.fonttype':
+        42,
+
+    'ps.fonttype':
+        42,
+
+    'savefig.dpi':
+        600
+})
+
+figure_records = []
+
+PLOT_EVALUATION = (
+
+    'Common_Domain_Weighted'
+)
+
+METHOD_COLORS = {
+
+    'Marginal':
+        '#0072B2',
+
+    'Mondrian':
+        '#D55E00'
+}
+
+
+def save_figure(fig, name):
+
+    png_path = FIGURE_DIR / f'{name}.png'
+
+    pdf_path = FIGURE_DIR / f'{name}.pdf'
+
+    fig.savefig(
+
+        png_path,
+
+        dpi=600,
+
+        bbox_inches='tight',
+
+        facecolor='white'
+    )
+
+    fig.savefig(
+
+        pdf_path,
+
+        bbox_inches='tight',
+
+        facecolor='white'
+    )
+
+    figure_records.append({
+
+        'Figure':
+            name,
+
+        'PNG_Path':
+            relative_path(png_path),
+
+        'PDF_Path':
+            relative_path(pdf_path),
+
+        'PNG_SHA256':
+            file_hash(png_path),
+
+        'PDF_SHA256':
+            file_hash(pdf_path)
+    })
+
+    plt.show()
+
+    plt.close(fig)
+
+
+# ============================================================
+# 25. FIGURE 1 — TEMPORAL MARGINAL COVERAGE
+# ============================================================
+
+fig, ax = plt.subplots(
+
+    figsize=(7.5, 6.0)
+)
+
+for model_id in MODEL_IDS:
+
+    subset = select_results(
+
+        performance_df,
+
+        cycle='2021-2023',
+
+        model_id=model_id,
+
+        scenario=PRIMARY_SCENARIO,
+
+        method='Marginal',
+
+        evaluation=PLOT_EVALUATION
+
+    ).sort_values('Target_Coverage')
+
+    ax.plot(
+
+        subset['Target_Coverage'],
+
+        subset['Empirical_Coverage'],
+
+        marker='o',
+
+        linewidth=1.8,
+
+        color=MODEL_COLORS[model_id],
+
+        label=model_id
+    )
+
+ax.plot(
+
+    [0.75, 1.0],
+
+    [0.75, 1.0],
+
+    color='black',
+
+    linestyle='--',
+
+    linewidth=1,
+
+    label='Target coverage'
+)
+
+ax.set(
+
+    xlabel='Target Coverage',
+
+    ylabel='Empirical Coverage',
+
+    title='Independent Temporal Marginal Coverage',
+
+    xlim=(0.78, 1.005),
+
+    ylim=(0, 1.02)
+)
+
+ax.legend(frameon=False)
+
+ax.grid(alpha=0.15)
+
+save_figure(
+
+    fig,
+
+    'Figure_27D_01_Marginal_Coverage'
+)
+
+# ============================================================
+# 26. FIGURE 2 — TEMPORAL MONDRIAN COVERAGE
+# ============================================================
+
+fig, ax = plt.subplots(
+
+    figsize=(7.5, 6.0)
+)
+
+for model_id in MODEL_IDS:
+
+    subset = select_results(
+
+        performance_df,
+
+        cycle='2021-2023',
+
+        model_id=model_id,
+
+        scenario=PRIMARY_SCENARIO,
+
+        method='Mondrian',
+
+        evaluation=PLOT_EVALUATION
+
+    ).sort_values('Target_Coverage')
+
+    ax.plot(
+
+        subset['Target_Coverage'],
+
+        subset['Empirical_Coverage'],
+
+        marker='s',
+
+        linewidth=1.8,
+
+        color=MODEL_COLORS[model_id],
+
+        label=model_id
+    )
+
+ax.plot(
+
+    [0.75, 1.0],
+
+    [0.75, 1.0],
+
+    color='black',
+
+    linestyle='--',
+
+    linewidth=1,
+
+    label='Target coverage'
+)
+
+ax.set(
+
+    xlabel='Target Coverage',
+
+    ylabel='Empirical Coverage',
+
+    title='Independent Temporal Mondrian Coverage',
+
+    xlim=(0.78, 1.005),
+
+    ylim=(0, 1.02)
+)
+
+ax.legend(frameon=False)
+
+ax.grid(alpha=0.15)
+
+save_figure(
+
+    fig,
+
+    'Figure_27D_02_Mondrian_Coverage'
+)
+
+# ============================================================
+# 27. FIGURES 3-4 — CLASS-SPECIFIC COVERAGE
+# ============================================================
+
+for model_id in PRIMARY_MODELS:
+
+    fig, ax = plt.subplots(
+
+        figsize=(7.5, 5.5)
+    )
+
+    x = np.arange(2)
+
+    width = 0.35
+
+    for method, offset in [
+
+        ('Marginal', -width / 2),
+
+        ('Mondrian', width / 2)
+    ]:
+
+        row = get_result(
+
+            '2021-2023',
+
+            model_id,
+
+            PRIMARY_SCENARIO,
+
+            method,
+
+            PRIMARY_ALPHA,
+
+            PLOT_EVALUATION
+        )
+
+        values = [
+
+            row['Negative_Class_Coverage'],
+
+            row['Positive_Class_Coverage']
+        ]
+
+        bars = ax.bar(
+
+            x + offset,
+
+            values,
+
+            width,
+
+            color=METHOD_COLORS[method],
+
+            label=method
+        )
+
+        ax.bar_label(
+
+            bars,
+
+            fmt='%.3f',
+
+            padding=3,
+
+            fontsize=9
+        )
+
+    ax.axhline(
+
+        1 - PRIMARY_ALPHA,
+
+        color='black',
+
+        linestyle='--',
+
+        linewidth=1,
+
+        label='90% reference target'
+    )
+
+    ax.set_xticks(
+
+        x,
+
+        [
+
+            'No Albuminuria',
+
+            'Albuminuria'
+        ]
+    )
+
+    ax.set(
+
+        ylabel='Class-Specific Coverage',
+
+        ylim=(0, 1.10),
+
+        title=f'{model_id}: Class-Specific Coverage'
+    )
+
+    ax.legend(frameon=False)
+
+    ax.grid(
+
+        axis='y',
+
+        alpha=0.15
+    )
+
+    save_figure(
+
+        fig,
+
+        f'Figure_27D_Class_Coverage_{model_id}'
+    )
+
+# ============================================================
+# 28. FIGURES 5-6 — COVERAGE DRIFT
+# ============================================================
+
+for model_id in PRIMARY_MODELS:
+
+    fig, ax = plt.subplots(
+
+        figsize=(7.5, 6.0)
+    )
+
+    for cycle, marker in [
+
+        ('2017-2020', 'o'),
+
+        ('2021-2023', 's')
+    ]:
+
+        for method, linestyle in [
+
+            ('Marginal', '-'),
+
+            ('Mondrian', '--')
+        ]:
+
+            subset = select_results(
+
+                performance_df,
+
+                cycle=cycle,
+
+                model_id=model_id,
+
+                scenario=PRIMARY_SCENARIO,
+
+                method=method,
+
+                evaluation=PLOT_EVALUATION
+
+            ).sort_values('Target_Coverage')
+
+            ax.plot(
+
+                subset['Target_Coverage'],
+
+                subset['Empirical_Coverage'],
+
+                marker=marker,
+
+                linestyle=linestyle,
+
+                linewidth=1.6,
+
+                label=f'{cycle}: {method}'
+            )
+
+    ax.plot(
+
+        [0.75, 1],
+
+        [0.75, 1],
+
+        color='black',
+
+        linestyle=':',
+
+        linewidth=1,
+
+        label='Target coverage'
+    )
+
+    ax.set(
+
+        xlabel='Target Coverage',
+
+        ylabel='Empirical Coverage',
+
+        xlim=(0.78, 1.005),
+
+        ylim=(0, 1.02),
+
+        title=f'{model_id}: Temporal Coverage Drift'
+    )
+
+    ax.legend(frameon=False)
+
+    ax.grid(alpha=0.15)
+
+    save_figure(
+
+        fig,
+
+        f'Figure_27D_Coverage_Drift_{model_id}'
+    )
+
+# ============================================================
+# 29. FIGURE 7 — PREDICTION SET COMPOSITION
+# ============================================================
+
+fig, ax = plt.subplots(
+
+    figsize=(10, 6)
+)
+
+plot_rows = []
+
+for model_id in MODEL_IDS:
+
+    for method in METHODS:
+
+        row = get_result(
+
+            '2021-2023',
+
+            model_id,
+
+            PRIMARY_SCENARIO,
+
+            method,
+
+            PRIMARY_ALPHA,
+
+            PLOT_EVALUATION
+        )
+
+        plot_rows.append(row)
+
+plot_df = pd.DataFrame(plot_rows)
+
+x = np.arange(len(plot_df))
+
+bottom = np.zeros(len(plot_df))
+
+for column, label, color in [
+
+    (
+
+        'Negative_Singleton_Rate',
+
+        'Negative singleton',
+
+        '#56B4E9'
+    ),
+
+    (
+
+        'Positive_Singleton_Rate',
+
+        'Positive singleton',
+
+        '#009E73'
+    ),
+
+    (
+
+        'Ambiguous_Set_Rate',
+
+        'Ambiguous',
+
+        '#E69F00'
+    ),
+
+    (
+
+        'Empty_Set_Rate',
+
+        'Empty',
+
+        '#999999'
+    )
+]:
+
+    values = plot_df[column].to_numpy()
+
+    ax.bar(
+
+        x,
+
+        values,
+
+        bottom=bottom,
+
+        color=color,
+
+        label=label
+    )
+
+    bottom += values
+
+ax.set_xticks(
+
+    x,
+
+    [
+
+        f'{row.Model_ID}\n{row.Conformal_Method}'
+
+        for row in plot_df.itertuples()
+    ],
+
+    rotation=30,
+
+    ha='right'
+)
+
+ax.set(
+
+    ylabel='Weighted Proportion',
+
+    ylim=(0, 1.02),
+
+    title='Temporal Prediction Set Composition'
+)
+
+ax.legend(
+
+    frameon=False,
+
+    ncol=2,
+
+    loc='upper center',
+
+    bbox_to_anchor=(0.5, -0.20)
+)
+
+save_figure(
+
+    fig,
+
+    'Figure_27D_07_Set_Composition'
+)
+
+# ============================================================
+# 30. FIGURE 8 — COVERAGE-EFFICIENCY TRADE-OFF
+# ============================================================
+
+fig, ax = plt.subplots(
+
+    figsize=(7.5, 6.0)
+)
+
+for model_id in PRIMARY_MODELS:
+
+    for method, marker in [
+
+        ('Marginal', 'o'),
+
+        ('Mondrian', 's')
+    ]:
+
+        subset = select_results(
+
+            performance_df,
+
+            cycle='2021-2023',
+
+            model_id=model_id,
+
+            scenario=PRIMARY_SCENARIO,
+
+            method=method,
+
+            evaluation=PLOT_EVALUATION
+
+        ).sort_values('Alpha')
+
+        ax.plot(
+
+            subset['Average_Set_Size'],
+
+            subset['Empirical_Coverage'],
+
+            marker=marker,
+
+            color=MODEL_COLORS[model_id],
+
+            linestyle=(
+
+                '-'
+
+                if method == 'Marginal'
+
+                else '--'
+            ),
+
+            linewidth=1.8,
+
+            label=f'{model_id}: {method}'
+        )
+
+        primary_point = subset.loc[
+
+            np.isclose(
+
+                subset['Alpha'],
+
+                PRIMARY_ALPHA
+            )
+        ]
+
+        ax.scatter(
+
+            primary_point['Average_Set_Size'],
+
+            primary_point['Empirical_Coverage'],
+
+            s=100,
+
+            facecolors='none',
+
+            edgecolors='black'
+        )
+
+ax.axhline(
+
+    0.90,
+
+    color='black',
+
+    linestyle=':',
+
+    linewidth=1
+)
+
+ax.set(
+
+    xlabel='Average Prediction Set Size',
+
+    ylabel='Empirical Coverage',
+
+    title='Coverage-Efficiency Trade-Off',
+
+    xlim=(0, 2.05),
+
+    ylim=(0, 1.02)
+)
+
+ax.legend(frameon=False)
+
+ax.grid(alpha=0.15)
+
+save_figure(
+
+    fig,
+
+    'Figure_27D_08_Coverage_Efficiency'
+)
+
+# ============================================================
+# 31. FIGURE 9 — SINGLETON RATE ACROSS TARGETS
+# ============================================================
+
+fig, ax = plt.subplots(
+
+    figsize=(7.5, 6.0)
+)
+
+for model_id in PRIMARY_MODELS:
+
+    for method in METHODS:
+
+        subset = select_results(
+
+            performance_df,
+
+            cycle='2021-2023',
+
+            model_id=model_id,
+
+            scenario=PRIMARY_SCENARIO,
+
+            method=method,
+
+            evaluation=PLOT_EVALUATION
+
+        ).sort_values('Target_Coverage')
+
+        ax.plot(
+
+            subset['Target_Coverage'],
+
+            subset['Singleton_Rate'],
+
+            marker=(
+
+                'o'
+
+                if method == 'Marginal'
+
+                else 's'
+            ),
+
+            color=MODEL_COLORS[model_id],
+
+            linestyle=(
+
+                '-'
+
+                if method == 'Marginal'
+
+                else '--'
+            ),
+
+            label=f'{model_id}: {method}'
+        )
+
+ax.set(
+
+    xlabel='Target Coverage',
+
+    ylabel='Singleton Rate',
+
+    ylim=(0, 1.02),
+
+    title='Temporal Prediction Set Efficiency'
+)
+
+ax.legend(frameon=False)
+
+ax.grid(alpha=0.15)
+
+save_figure(
+
+    fig,
+
+    'Figure_27D_09_Singleton_Rate'
+)
+
+# ============================================================
+# 32. FIGURE 10 — SELECTIVE RISK
+# ============================================================
+
+fig, ax = plt.subplots(
+
+    figsize=(7.5, 6.0)
+)
+
+for model_id in PRIMARY_MODELS:
+
+    for method in METHODS:
+
+        subset = select_results(
+
+            performance_df,
+
+            cycle='2021-2023',
+
+            model_id=model_id,
+
+            scenario=PRIMARY_SCENARIO,
+
+            method=method,
+
+            evaluation=PLOT_EVALUATION
+
+        ).sort_values('Singleton_Rate')
+
+        ax.plot(
+
+            subset['Singleton_Rate'],
+
+            subset['Selective_Risk'],
+
+            marker=(
+
+                'o'
+
+                if method == 'Marginal'
+
+                else 's'
+            ),
+
+            color=MODEL_COLORS[model_id],
+
+            linestyle=(
+
+                '-'
+
+                if method == 'Marginal'
+
+                else '--'
+            ),
+
+            label=f'{model_id}: {method}'
+        )
+
+ax.set(
+
+    xlabel='Decision Coverage (Singleton Rate)',
+
+    ylabel='Selective Risk',
+
+    xlim=(0, 1.02),
+
+    title='Conformal Selective Risk'
+)
+
+ax.set_ylim(bottom=0)
+
+ax.legend(frameon=False)
+
+ax.grid(alpha=0.15)
+
+save_figure(
+
+    fig,
+
+    'Figure_27D_10_Selective_Risk'
+)
+
+# ============================================================
+# 33. FIGURES 11-12 — CALIBRATION EFFECT
+# ============================================================
+
+for model_id in PRIMARY_MODELS:
+
+    fig, ax = plt.subplots(
+
+        figsize=(8.0, 5.5)
+    )
+
+    x = np.arange(len(SCENARIOS))
+
+    width = 0.35
+
+    for method, offset in [
+
+        ('Marginal', -width / 2),
+
+        ('Mondrian', width / 2)
+    ]:
+
+        values = []
+
+        for scenario in SCENARIOS:
+
+            row = get_result(
+
+                '2021-2023',
+
+                model_id,
+
+                scenario,
+
+                method,
+
+                PRIMARY_ALPHA,
+
+                PLOT_EVALUATION
+            )
+
+            values.append(
+
+                row['Average_Set_Size']
+            )
+
+        bars = ax.bar(
+
+            x + offset,
+
+            values,
+
+            width,
+
+            color=METHOD_COLORS[method],
+
+            label=method
+        )
+
+        ax.bar_label(
+
+            bars,
+
+            fmt='%.3f',
+
+            fontsize=9,
+
+            padding=3
+        )
+
+    ax.set_xticks(
+
+        x,
+
+        [
+
+            'Original',
+
+            'Unweighted\nCalibration',
+
+            'Weighted\nCalibration'
+        ]
+    )
+
+    ax.set(
+
+        ylabel='Average Prediction Set Size',
+
+        ylim=(0, 2.15),
+
+        title=f'{model_id}: Calibration and Set Efficiency'
+    )
+
+    ax.legend(frameon=False)
+
+    ax.grid(
+
+        axis='y',
+
+        alpha=0.15
+    )
+
+    save_figure(
+
+        fig,
+
+        f'Figure_27D_Calibration_Effect_{model_id}'
+    )
+
+# ============================================================
+# 34. FIGURE 13 — FALSE NEGATIVE SINGLETON RATE
+# ============================================================
+
+fig, ax = plt.subplots(
+
+    figsize=(8.0, 5.5)
+)
+
+x = np.arange(len(MODEL_IDS))
+
+width = 0.35
+
+for method, offset in [
+
+    ('Marginal', -width / 2),
+
+    ('Mondrian', width / 2)
+]:
+
+    values = []
+
+    for model_id in MODEL_IDS:
+
+        row = get_result(
+
+            '2021-2023',
+
+            model_id,
+
+            PRIMARY_SCENARIO,
+
+            method,
+
+            PRIMARY_ALPHA,
+
+            PLOT_EVALUATION
+        )
+
+        values.append(
+
+            100 * row[
+
+                'False_Negative_Rate_All_Positive'
+            ]
+        )
+
+    bars = ax.bar(
+
+        x + offset,
+
+        values,
+
+        width,
+
+        color=METHOD_COLORS[method],
+
+        label=method
+    )
+
+    ax.bar_label(
+
+        bars,
+
+        fmt='%.1f%%',
+
+        padding=3,
+
+        fontsize=9
+    )
+
+ax.set_xticks(
+
+    x,
+
+    MODEL_IDS
+)
+
+ax.set(
+
+    ylabel='Positive Cases Assigned Negative Singleton (%)',
+
+    title='False Negative Singleton Rate'
+)
+
+ax.set_ylim(bottom=0)
+
+ax.margins(y=0.15)
+
+ax.legend(frameon=False)
+
+ax.grid(
+
+    axis='y',
+
+    alpha=0.15
+)
+
+save_figure(
+
+    fig,
+
+    'Figure_27D_13_False_Negative_Singletons'
+)
+
+figure_df = pd.DataFrame(
+
+    figure_records
+)
+
+assert len(figure_df) == 13
+
+# ============================================================
+# 35. SAVE PARTICIPANT-LEVEL TEMPORAL ARTIFACTS
+# ============================================================
+
+# Preserve the probabilities and eligibility flags
+# required by Cells 27E, 27F and 27H.
+
+base_columns = [
+
+    'Participant_ID',
+
+    'Albuminuria',
+
+    'UACR',
+
+    'MEC_Weight',
+
+    'Phlebotomy_Weight',
+
+    'Survey_Stratum',
+
+    'Survey_PSU',
+
+    *eligibility_columns,
+
+    *probability_columns
+]
+
+assert set(base_columns).issubset(
+
+    temporal.columns
+)
+
+temporal_output = temporal[
+
+    base_columns
+
+].copy()
+
+new_columns = {}
+
+for config_id, codes in (
+
+    set_records['2021-2023'].items()
+):
+
+    new_columns[
+
+        f'{config_id}__Set_Code'
+
+    ] = codes.astype(np.uint8)
+
+    new_columns[
+
+        f'{config_id}__Decision'
+
+    ] = conformal_decision(codes)
+
+    _, _, sizes = decode_prediction_sets(codes)
+
+    new_columns[
+
+        f'{config_id}__Set_Size'
+
+    ] = sizes.astype(np.uint8)
+
+temporal_output = pd.concat(
+
+    [
+
+        temporal_output.reset_index(drop=True),
+
+        pd.DataFrame(new_columns)
+    ],
+
+    axis=1
+)
+
+assert len(temporal_output) == (
+
+    EXPECTED_TEMPORAL_N
+)
+
+assert not temporal_output.columns.duplicated().any()
+
+temporal_conformal_path = (
+
+    ARTIFACT_DIR
+
+    / 'Cell27D_Temporal_Conformal_Predictions.parquet'
+)
+
+performance_path = (
+
+    ARTIFACT_DIR
+
+    / 'Cell27D_All_Conformal_Results.parquet'
+)
+
+composition_path = (
+
+    ARTIFACT_DIR
+
+    / 'Cell27D_Class_Set_Composition.parquet'
+)
+
+thresholds_path = (
+
+    ARTIFACT_DIR
+
+    / 'Cell27D_Frozen_Thresholds.parquet'
+)
+
+save_parquet(
+
+    temporal_output,
+
+    temporal_conformal_path
+)
+
+save_parquet(
+
+    performance_df,
+
+    performance_path
+)
+
+save_parquet(
+
+    composition_df,
+
+    composition_path
+)
+
+save_parquet(
+
+    configurations,
+
+    thresholds_path
+)
+
+pd.testing.assert_frame_equal(
+
+    temporal_output,
+
+    pd.read_parquet(
+
+        temporal_conformal_path
+    ),
+
+    check_exact=True
+)
+
+print('[OK] Participant-level conformal artifacts saved.')
+
+# ============================================================
+# 36. AUTOMATED VALIDATION
+# ============================================================
+
+rate_columns = [
+
+    'Empirical_Coverage',
+
+    'Negative_Class_Coverage',
+
+    'Positive_Class_Coverage',
+
+    'Singleton_Rate',
+
+    'Ambiguous_Set_Rate',
+
+    'Empty_Set_Rate',
+
+    'Deferral_Rate',
+
+    'Selective_Risk',
+
+    'Selective_Accuracy',
+
+    'False_Negative_Rate_All_Positive',
+
+    'False_Positive_Rate_All_Negative'
+]
+
+rates_valid = True
+
+for column in rate_columns:
+
+    values = performance_df[column].dropna()
+
+    rates_valid &= bool(
+
+        values.between(0, 1).all()
+    )
+
+common_domain = domain_df.loc[
+
+    domain_df['Evaluation'].eq(
+
+        'Common_Domain_Weighted'
+    )
+]
+
+common_domain_passed = (
+
+    common_domain.groupby(
+
+        [
+
+            'Cycle',
+
+            'Probability_Scenario',
+
+            'Conformal_Method',
+
+            'Alpha'
+        ]
+
+    )['Participant_ID_SHA256']
+
+    .nunique()
+
+    .eq(1)
+
+    .all()
+)
+
+temporal_unweighted = select_results(
+
+    temporal_results,
+
+    evaluation='Unweighted'
+)
+
+temporal_common = select_results(
+
+    temporal_results,
+
+    evaluation='Common_Domain_Weighted'
+)
+
+temporal_specific = select_results(
+
+    temporal_results,
+
+    evaluation='Model_Specific_Weighted'
+)
+
+composition_totals = (
+
+    composition_df.groupby(
+
+        [
+
+            'Cycle',
+
+            'Configuration_ID',
+
+            'Evaluation',
+
+            'True_Class'
+        ]
+
+    )['Within_Class_Rate'].sum()
+)
+
+checks = {
+
+    'Previous_Checkpoints_Verified':
+        True,
+
+    'Frozen_Protocol_Verified':
+        True,
+
+    'Frozen_Artifacts_Verified':
+
+        integrity_df['Passed'].all(),
+
+    'Conformal_Registry_Verified':
+
+        file_hash(conformal_registry_path)
+
+        == checkpoint20[
+            'Conformal_Registry_SHA256'
+        ],
+
+    'All_Approved_Configurations_Used':
+
+        len(configurations)
+
+        == expected_configurations,
+
+    'No_M5_Evaluation':
+
+        not performance_df[
+
+            'Model_ID'
+
+        ].eq('M5').any(),
+
+    'All_Configurations_Evaluated':
+
+        len(performance_df)
+
+        == expected_performance_rows,
+
+    'Historical_Set_Reproduction':
+
+        set_reproduction_df['Passed'].all(),
+
+    'Historical_Metric_Reproduction':
+
+        metric_reproduction_df['Passed'].all(),
+
+    'All_Coverage_Identities_Passed':
+
+        coverage_audit_df['Passed'].all(),
+
+    'All_Nesting_Checks_Passed':
+
+        nesting_df['Passed'].all(),
+
+    'All_Rates_Valid':
+        rates_valid,
+
+    'Average_Set_Size_Valid':
+
+        performance_df[
+
+            'Average_Set_Size'
+
+        ].between(0, 2).all(),
+
+    'All_Class_Compositions_Sum_To_One':
+
+        np.allclose(
+
+            composition_totals,
+
+            1.0,
+
+            atol=1e-10
+        ),
+
+    'Temporal_Unweighted_N_Correct':
+
+        temporal_unweighted['N'].eq(
+
+            EXPECTED_TEMPORAL_N
+
+        ).all(),
+
+    'Temporal_Common_Weighted_N_Correct':
+
+        temporal_common['N'].eq(
+
+            EXPECTED_COMMON_N
+
+        ).all(),
+
+    'M1_Model_Specific_N_Correct':
+
+        temporal_specific.loc[
+
+            temporal_specific[
+                'Model_ID'
+            ].eq('M1'),
+
+            'N'
+
+        ].eq(EXPECTED_TEMPORAL_N).all(),
+
+    'Laboratory_Model_Specific_N_Correct':
+
+        temporal_specific.loc[
+
+            ~temporal_specific[
+                'Model_ID'
+            ].eq('M1'),
+
+            'N'
+
+        ].eq(EXPECTED_COMMON_N).all(),
+
+    'Historical_N_Correct':
+
+        historical_results['N'].eq(
+
+            EXPECTED_HISTORICAL_N
+
+        ).all(),
+
+    'All_Evaluation_Weights_Positive':
+
+        domain_df[
+
+            'All_Weights_Positive'
+
+        ].all(),
+
+    'Common_Domain_Identical_Participants':
+
+        common_domain_passed,
+
+    'Primary_Comparisons_Paired':
+
+        model_comparison_df[
+
+            'Identical_Participants'
+
+        ].all()
+
+        and model_comparison_df[
+
+            'Identical_Weights'
+
+        ].all(),
+
+    'No_Historical_Temporal_ID_Overlap':
+
+        set(
+
+            historical['Participant_ID']
+
+        ).isdisjoint(
+
+            set(temporal['Participant_ID'])
+        ),
+
+    'Participant_Level_Artifact_Complete':
+
+        len(temporal_output)
+
+        == EXPECTED_TEMPORAL_N,
+
+    'All_Publication_Figures_Generated':
+
+        len(figure_df) == 13
+}
+
+validation_df = pd.DataFrame([
+
+    {
+
+        'Check':
+            name,
+
+        'Passed':
+            bool(value)
+    }
+
+    for name, value in checks.items()
+])
+
+all_checks_passed = bool(
+
+    validation_df['Passed'].all()
+)
+
+validation_df.to_csv(
+
+    REPORT_DIR
+
+    / 'Cell27D_Automated_Validation.csv',
+
+    index=False
+)
+
+assert all_checks_passed, (
+
+    validation_df.loc[
+
+        ~validation_df['Passed']
+
+    ].to_string(index=False)
+)
+
+print(
+
+    '[OK] Automated validation:',
+
+    f'{validation_df.Passed.sum()}/'
+
+    f'{len(validation_df)}'
+)
+
+# ============================================================
+# 37. FINAL FROZEN ARTIFACT VERIFICATION
+# ============================================================
+
+for record in manifest['Artifacts']:
+
+    assert_hash(
+
+        resolve_path(record['Path']),
+
+        record['SHA256']
+    )
+
+for path, expected_hash in source_artifacts:
+
+    assert_hash(
+
+        path,
+
+        expected_hash
+    )
+
+for key, path in checkpoint_paths.items():
+
+    assert_hash(
+
+        path,
+
+        checkpoint_hashes[key]
+    )
+
+assert_hash(
+
+    protocol_path,
+
+    checkpoint26['Protocol_SHA256']
+)
+
+assert_hash(
+
+    manifest_path,
+
+    checkpoint26['Manifest_SHA256']
+)
+
+assert_hash(
+
+    historical_report_path,
+
+    historical_report_hash
+)
+
+print('[OK] All frozen artifacts remain unchanged.')
+
+# Undercoverage is a research result, not a
+# computational failure. Do not block the next
+# analysis merely because target coverage was missed.
+
+CELL27E_AUTHORIZED = bool(
+
+    all_checks_passed
+)
+
+# ============================================================
+# 38. SUMMARY
+# ============================================================
+
+summary_df = pd.DataFrame([
+
+    ('Version', VERSION),
+
+    ('Historical_Cycle', '2017-2020'),
+
+    ('Temporal_Cycle', '2021-2023'),
+
+    ('Historical_Assessment_N',
+
+     len(historical)),
+
+    ('Temporal_Test_N',
+
+     len(temporal)),
+
+    ('Temporal_Positive_N',
+
+     int(temporal['Albuminuria'].sum())),
+
+    ('Temporal_Negative_N',
+
+     int(temporal['Albuminuria'].eq(0).sum())),
+
+    ('Common_Weighted_Comparison_N',
+
+     EXPECTED_COMMON_N),
+
+    ('Models_Evaluated',
+
+     len(MODEL_IDS)),
+
+    ('Probability_Scenarios',
+
+     len(SCENARIOS)),
+
+    ('Conformal_Methods',
+
+     len(METHODS)),
+
+    ('Alpha_Levels',
+
+     len(ALPHA_LEVELS)),
+
+    ('Primary_Alpha',
+
+     PRIMARY_ALPHA),
+
+    ('Primary_Target_Coverage',
+
+     1 - PRIMARY_ALPHA),
+
+    ('Frozen_Conformal_Configurations',
+
+     len(configurations)),
+
+    ('Performance_Configurations',
+
+     len(performance_df)),
+
+    ('Temporal_Performance_Configurations',
+
+     len(temporal_results)),
+
+    ('Historical_Performance_Configurations',
+
+     len(historical_results)),
+
+    ('Historical_Set_Reproduction_Checks',
+
+     len(set_reproduction_df)),
+
+    ('Historical_Set_Reproduction_Passed',
+
+     int(set_reproduction_df['Passed'].sum())),
+
+    ('Historical_Metric_Reproduction_Checks',
+
+     len(metric_reproduction_df)),
+
+    ('Historical_Metric_Reproduction_Passed',
+
+     int(metric_reproduction_df['Passed'].sum())),
+
+    ('Nesting_Checks',
+
+     len(nesting_df)),
+
+    ('Nesting_Checks_Passed',
+
+     int(nesting_df['Passed'].sum())),
+
+    ('Frozen_Artifacts_Verified',
+
+     len(integrity_df)),
+
+    ('Publication_Figures',
+
+     len(figure_df)),
+
+    ('Automated_Checks_Passed',
+
+     int(validation_df['Passed'].sum())),
+
+    ('Automated_Checks_Total',
+
+     len(validation_df)),
+
+    ('Independent_Conformal_Coverage_Evaluated',
+
+     True),
+
+    ('Base_Models_Retrained',
+
+     False),
+
+    ('Calibrators_Refitted',
+
+     False),
+
+    ('Conformal_Thresholds_Refitted',
+
+     False),
+
+    ('Test_Set_Optimization_Performed',
+
+     False),
+
+    ('Formal_Statistical_Inference_Performed',
+
+     False),
+
+    ('Cell27E_Authorized',
+
+     CELL27E_AUTHORIZED)
+
+], columns=[
+
+    'Item',
+
+    'Result'
+])
+
+# ============================================================
+# 39. METHODOLOGICAL NOTES
+# ============================================================
+
+notes_df = pd.DataFrame([
+
+    (
+
+        'Independent temporal evaluation',
+
+        'Conformal prediction sets are evaluated '
+        'on NHANES 2021-2023 using frozen '
+        'historical thresholds.'
+    ),
+
+    (
+
+        'Historical comparator',
+
+        'The 2017-2020 conformal calibration '
+        'sample was used to estimate the '
+        'thresholds. Its coverage is an '
+        'in-sample diagnostic, not an independent '
+        'validation result.'
+    ),
+
+    (
+
+        'Outcome definition',
+
+        'Albuminuria is defined as UACR >= 30 mg/g. '
+        'A single measurement does not establish '
+        'persistent chronic kidney disease.'
+    ),
+
+    (
+
+        'Nonconformity function',
+
+        'Candidate-class nonconformity is one '
+        'minus the predicted probability '
+        'assigned to that class.'
+    ),
+
+    (
+
+        'Marginal conformal prediction',
+
+        'A common frozen threshold is applied '
+        'to both candidate classes.'
+    ),
+
+    (
+
+        'Mondrian conformal prediction',
+
+        'Separate frozen thresholds are applied '
+        'to the negative and positive classes.'
+    ),
+
+    (
+
+        'Primary analysis',
+
+        'M2 and M4, historically selected '
+        'unweighted probability calibration, '
+        'marginal conformal prediction, '
+        'alpha = 0.10.'
+    ),
+
+    (
+
+        'Secondary analysis',
+
+        'Mondrian conformal prediction, '
+        'alternative probability calibration '
+        'strategies and alternative alpha levels.'
+    ),
+
+    (
+
+        'Exploratory alpha levels',
+
+        'All frozen alpha levels are retained. '
+        'Alpha 0.01 and 0.15 are exploratory; '
+        'alpha 0.05 and 0.20 are sensitivity '
+        'analyses.'
+    ),
+
+    (
+
+        'Exchangeability limitation',
+
+        'Classical split conformal coverage '
+        'guarantees require exchangeability '
+        'between calibration and test observations. '
+        'Temporal and measurement distribution '
+        'shift may violate this assumption.'
+    ),
+
+    (
+
+        'Empirical coverage',
+
+        'Coverage in the independent temporal '
+        'sample is measured empirically. '
+        'The nominal target is not treated '
+        'as a guaranteed temporal coverage rate.'
+    ),
+
+    (
+
+        'Survey-weighted evaluation',
+
+        'Survey weights are used to estimate '
+        'population-oriented empirical '
+        'performance within the eligible domain.'
+    ),
+
+    (
+
+        'Not weighted conformal prediction',
+
+        'The frozen conformal thresholds were '
+        'estimated without survey weights. '
+        'Weighted evaluation does not establish '
+        'a survey-weighted conformal guarantee.'
+    ),
+
+    (
+
+        'Marginal versus class coverage',
+
+        'High overall coverage can coexist '
+        'with poor coverage among positive cases, '
+        'particularly for an imbalanced outcome.'
+    ),
+
+    (
+
+        'Prediction set encoding',
+
+        '0 = empty; 1 = negative singleton; '
+        '2 = positive singleton; 3 = both classes.'
+    ),
+
+    (
+
+        'Average set size',
+
+        'The weighted or unweighted average '
+        'number of labels included in each '
+        'prediction set.'
+    ),
+
+    (
+
+        'Decision coverage',
+
+        'The proportion of participants assigned '
+        'a singleton prediction set. This is '
+        'different from conformal label coverage.'
+    ),
+
+    (
+
+        'Deferral',
+
+        'Empty and ambiguous prediction sets '
+        'are treated as deferred decisions.'
+    ),
+
+    (
+
+        'Selective risk',
+
+        'The proportion of incorrect '
+        'classifications among singleton '
+        'prediction sets.'
+    ),
+
+    (
+
+        'False negative singleton rate',
+
+        'The proportion of all true positive '
+        'participants assigned a negative '
+        'singleton prediction set.'
+    ),
+
+    (
+
+        'Undefined conditional metrics',
+
+        'Conditional metrics are reported as '
+        'missing when their denominator is zero.'
+    ),
+
+    (
+
+        'Coverage-efficiency trade-off',
+
+        'Prediction set size and singleton rate '
+        'must be interpreted together with '
+        'empirical and class-specific coverage.'
+    ),
+
+    (
+
+        'Coverage target assessment',
+
+        'Meeting or missing a target is a '
+        'descriptive comparison. It is not '
+        'a formal hypothesis test.'
+    ),
+
+    (
+
+        'Calibration comparisons',
+
+        'Each probability scenario uses its '
+        'own historically frozen conformal '
+        'thresholds. No threshold is estimated '
+        'using temporal outcomes.'
+    ),
+
+    (
+
+        'Cross-cycle survey domains',
+
+        'Historical weighted estimates use '
+        'partition-adjusted MEC weights. '
+        'Temporal common-domain estimates '
+        'use positive phlebotomy weights. '
+        'Changes can reflect differences in '
+        'case mix, eligibility and survey design.'
+    ),
+
+    (
+
+        'Common-domain comparisons',
+
+        'All temporal models are compared '
+        'using the same eligible participants '
+        'and phlebotomy weights.'
+    ),
+
+    (
+
+        'No post-test model selection',
+
+        'Observed temporal results do not '
+        'change the prespecified primary model, '
+        'calibration method, conformal method '
+        'or alpha.'
+    ),
+
+    (
+
+        'Undercoverage',
+
+        'Failure to meet the nominal coverage '
+        'target is retained as a research finding '
+        'and is not treated as a software error.'
+    ),
+
+    (
+
+        'Statistical inference',
+
+        'Survey-design-adjusted uncertainty '
+        'intervals and prespecified paired '
+        'comparisons are deferred to Cell 27H.'
+    ),
+
+    (
+
+        'Clinical decision utility',
+
+        'Referral policies, selective prediction '
+        'comparisons and decision curve analysis '
+        'will be evaluated in Cell 27E.'
+    ),
+
+    (
+
+        'Outcome nonresponse',
+
+        'Survey weighting does not necessarily '
+        'eliminate selection bias caused by '
+        'missing UACR outcomes.'
+    )
+
+], columns=[
+
+    'Topic',
+
+    'Methodological_Note'
+])
+
+# ============================================================
+# 40. SAVE EXCEL AND CSV REPORTS
+# ============================================================
+
+reports = {
+
+    'Summary':
+        summary_df,
+
+    'Frozen_Thresholds':
+        configurations,
+
+    'All_Conformal_Results':
+        performance_df,
+
+    'Temporal_Results':
+        temporal_results,
+
+    'Historical_Results':
+        historical_results,
+
+    'Primary_Results':
+        primary_df,
+
+    'Primary_Temporal_Results':
+        primary_temporal_df,
+
+    'Primary_Common_Weighted':
+        primary_common_df,
+
+    'Primary_Endpoint_Results':
+        primary_endpoint_df,
+
+    'Temporal_Drift':
+        drift_df,
+
+    'Primary_Temporal_Drift':
+        primary_drift_df,
+
+    'Marginal_vs_Mondrian':
+        method_comparison_df,
+
+    'Primary_Method_Comparison':
+        primary_method_comparison_df,
+
+    'Calibration_Effect':
+        calibration_effect_df,
+
+    'Model_Comparison':
+        model_comparison_df,
+
+    'Primary_Model_Comparison':
+        primary_model_comparison_df,
+
+    'Class_Set_Composition':
+        composition_df,
+
+    'Coverage_Target_Summary':
+        target_summary_df,
+
+    'Screening_Safety':
+        safety_df,
+
+    'Primary_Screening_Safety':
+        primary_safety_df,
+
+    'Coverage_Audit':
+        coverage_audit_df,
+
+    'Nesting_Audit':
+        nesting_df,
+
+    'Historical_Set_Reproduction':
+        set_reproduction_df,
+
+    'Historical_Metric_Reproduction':
+        metric_reproduction_df,
+
+    'Evaluation_Domains':
+        domain_df,
+
+    'Frozen_Artifact_Audit':
+        integrity_df,
+
+    'Automated_Validation':
+        validation_df,
+
+    'Figure_Registry':
+        figure_df,
+
+    'Methodological_Notes':
+        notes_df
+}
+
+report_path = (
+
+    REPORT_DIR
+
+    / '27D_Temporal_Conformal_Prediction.xlsx'
+)
+
+temporary_report = (
+
+    REPORT_DIR
+
+    / '27D_Temporal_Conformal_Prediction.tmp.xlsx'
+)
+
+with pd.ExcelWriter(
+
+    temporary_report,
+
+    engine='openpyxl'
+
+) as writer:
+
+    for sheet_name, frame in reports.items():
+
+        frame.to_excel(
+
+            writer,
+
+            sheet_name=sheet_name,
+
+            index=False
+        )
+
+        worksheet = writer.sheets[
+
+            sheet_name
+        ]
+
+        worksheet.freeze_panes = 'A2'
+
+        worksheet.auto_filter.ref = (
+
+            worksheet.dimensions
+        )
+
+        frame.to_csv(
+
+            REPORT_DIR
+
+            / f'Cell27D_{sheet_name}.csv',
+
+            index=False
+        )
+
+        print(
+
+            f'[SAVED] {sheet_name}: '
+
+            f'{len(frame):,} records'
+        )
+
+os.replace(
+
+    temporary_report,
+
+    report_path
+)
+
+with pd.ExcelFile(report_path) as workbook:
+
+    assert set(workbook.sheet_names) == (
+
+        set(reports)
+    )
+
+# ============================================================
+# 41. SAVE TEMPORAL CONFORMAL REGISTRY
+# ============================================================
+
+temporal_registry = {
+
+    'Version':
+        VERSION,
+
+    'Historical_Cycle':
+        '2017-2020',
+
+    'Temporal_Cycle':
+        '2021-2023',
+
+    'Models':
+        MODEL_IDS,
+
+    'Primary_Models':
+        PRIMARY_MODELS,
+
+    'Primary_Probability_Scenario':
+        PRIMARY_SCENARIO,
+
+    'Primary_Method':
+        PRIMARY_METHOD,
+
+    'Primary_Alpha':
+        PRIMARY_ALPHA,
+
+    'Primary_Target_Coverage':
+        1 - PRIMARY_ALPHA,
+
+    'Alpha_Levels':
+        ALPHA_LEVELS,
+
+    'Probability_Scenarios':
+        SCENARIOS,
+
+    'Conformal_Methods':
+        METHODS,
+
+    'Evaluation_Strategies':
+        EVALUATIONS,
+
+    'Primary_Comparison_Evaluation':
+
+        'Common_Domain_Weighted',
+
+    'Nonconformity_Function':
+
+        '1 - probability_of_candidate_class',
+
+    'Threshold_Fitting':
+
+        'Frozen_Historical_Unweighted',
+
+    'Set_Encoding': {
+
+        '0':
+            'Empty',
+
+        '1':
+            'Negative_Singleton',
+
+        '2':
+            'Positive_Singleton',
+
+        '3':
+            'Ambiguous'
+    },
+
+    'Decision_Encoding': {
+
+        '-1':
+            'Deferred',
+
+        '0':
+            'Negative',
+
+        '1':
+            'Positive'
+    },
+
+    'Configurations':
+
+        configurations.to_dict(
+
+            orient='records'
+        ),
+
+    'Configurations_Evaluated':
+
+        len(configurations),
+
+    'Performance_Configurations':
+
+        len(performance_df),
+
+    'Independent_Coverage_Evaluated':
+        True,
+
+    'Conformal_Thresholds_Refitted':
+        False,
+
+    'Temporal_Test_Optimization':
+        False,
+
+    'Survey_Weighted_Threshold_Fitting':
+        False,
+
+    'Frozen_Conformal_Registry_Path':
+
+        relative_path(
+            conformal_registry_path
+        ),
+
+    'Frozen_Conformal_Registry_SHA256':
+
+        file_hash(
+            conformal_registry_path
+        ),
+
+    'Temporal_Conformal_Predictions_Path':
+
+        relative_path(
+            temporal_conformal_path
+        ),
+
+    'Temporal_Conformal_Predictions_SHA256':
+
+        file_hash(
+            temporal_conformal_path
+        ),
+
+    'Performance_Path':
+
+        relative_path(performance_path),
+
+    'Performance_SHA256':
+
+        file_hash(performance_path),
+
+    'Source_Temporal_Data_SHA256':
+
+        file_hash(temporal_path),
+
+    'Final_Protocol_SHA256':
+
+        file_hash(protocol_path)
+}
+
+# Convert any optional missing registry metadata
+# to JSON-compatible null values.
+
+def clean_json_value(value):
+
+    if isinstance(value, dict):
+
+        return {
+
+            str(k): clean_json_value(v)
+
+            for k, v in value.items()
+        }
+
+    if isinstance(value, list):
+
+        return [
+
+            clean_json_value(v)
+
+            for v in value
+        ]
+
+    if isinstance(value, np.generic):
+
+        return clean_json_value(
+
+            value.item()
+        )
+
+    if isinstance(value, float):
+
+        if not np.isfinite(value):
+
+            return None
+
+    if value is pd.NA:
+
+        return None
+
+    return value
+
+
+temporal_registry = clean_json_value(
+
+    temporal_registry
+)
+
+temporal_registry_path = (
+
+    UNCERTAINTY_DIR
+
+    / 'Temporal_Conformal_Registry.json'
+)
+
+save_json(
+
+    temporal_registry,
+
+    temporal_registry_path
+)
+
+# ============================================================
+# 42. SAVE CHECKPOINT
+# ============================================================
+
+checkpoint = {
+
+    'Stage':
+
+        'Cell_27D_Temporal_Conformal_Prediction',
+
+    'Version':
+        VERSION,
+
+    'Execution_Date_UTC':
+        utc_now(),
+
+    'Status':
+        'Completed',
+
+    'All_Integrity_Checks_Passed':
+        True,
+
+    'All_Unit_Tests_Passed':
+        True,
+
+    'All_Automated_Validation_Checks_Passed':
+
+        all_checks_passed,
+
+    'All_Historical_Set_Reproduction_Checks_Passed':
+
+        bool(
+
+            set_reproduction_df['Passed'].all()
+        ),
+
+    'All_Historical_Metric_Reproduction_Checks_Passed':
+
+        bool(
+
+            metric_reproduction_df['Passed'].all()
+        ),
+
+    'All_Coverage_Identity_Checks_Passed':
+
+        bool(
+
+            coverage_audit_df['Passed'].all()
+        ),
+
+    'All_Nesting_Checks_Passed':
+
+        bool(
+
+            nesting_df['Passed'].all()
+        ),
+
+    'Temporal_Test_Loaded':
+        True,
+
+    'Temporal_Outcomes_Loaded':
+        True,
+
+    'Temporal_Cohort_N':
+        EXPECTED_TEMPORAL_N,
+
+    'Common_Weighted_Comparison_N':
+        EXPECTED_COMMON_N,
+
+    'Models_Evaluated':
+        MODEL_IDS,
+
+    'Primary_Models':
+        PRIMARY_MODELS,
+
+    'Primary_Alpha':
+        PRIMARY_ALPHA,
+
+    'Primary_Conformal_Method':
+        PRIMARY_METHOD,
+
+    'Conformal_Configurations':
+
+        len(configurations),
+
+    'Performance_Configurations':
+
+        len(performance_df),
+
+    'Conformal_Predictions_Generated':
+        True,
+
+    'Independent_Coverage_Evaluated':
+        True,
+
+    'Independent_Performance_Evaluated':
+        True,
+
+    'Base_Models_Retrained':
+        False,
+
+    'Preprocessing_Refitted':
+        False,
+
+    'Calibrators_Refitted':
+        False,
+
+    'Conformal_Thresholds_Refitted':
+        False,
+
+    'Model_Selection_Changed':
+        False,
+
+    'Calibration_Selection_Changed':
+        False,
+
+    'Feature_Selection_Changed':
+        False,
+
+    'Threshold_Optimization_Performed':
+        False,
+
+    'Formal_Statistical_Inference_Performed':
+        False,
+
+    'Final_Protocol_Locked':
+        True,
+
+    'Frozen_Protocol_Modified':
+        False,
+
+    'Original_Data_Modified':
+        False,
+
+    'Cell27E_Authorized':
+
+        CELL27E_AUTHORIZED,
+
+    'Temporal_Conformal_Predictions_Path':
+
+        relative_path(
+            temporal_conformal_path
+        ),
+
+    'Temporal_Conformal_Predictions_SHA256':
+
+        file_hash(
+            temporal_conformal_path
+        ),
+
+    'Conformal_Predictions_Path':
+
+        relative_path(
+            temporal_conformal_path
+        ),
+
+    'Conformal_Predictions_SHA256':
+
+        file_hash(
+            temporal_conformal_path
+        ),
+
+    'Performance_Path':
+
+        relative_path(
+            performance_path
+        ),
+
+    'Performance_SHA256':
+
+        file_hash(
+            performance_path
+        ),
+
+    'Class_Set_Composition_Path':
+
+        relative_path(
+            composition_path
+        ),
+
+    'Class_Set_Composition_SHA256':
+
+        file_hash(
+            composition_path
+        ),
+
+    'Frozen_Thresholds_Path':
+
+        relative_path(
+            thresholds_path
+        ),
+
+    'Frozen_Thresholds_SHA256':
+
+        file_hash(
+            thresholds_path
+        ),
+
+    'Temporal_Conformal_Registry_Path':
+
+        relative_path(
+            temporal_registry_path
+        ),
+
+    'Temporal_Conformal_Registry_SHA256':
+
+        file_hash(
+            temporal_registry_path
+        ),
+
+    'Frozen_Conformal_Registry_SHA256':
+
+        file_hash(
+            conformal_registry_path
+        ),
+
+    'Cell27C_Checkpoint_SHA256':
+
+        checkpoint_hashes['27C'],
+
+    'Source_Temporal_Data_SHA256':
+
+        file_hash(temporal_path),
+
+    'Final_Protocol_SHA256':
+
+        file_hash(protocol_path),
+
+    'Manifest_SHA256':
+
+        file_hash(manifest_path),
+
+    'Report_Path':
+
+        relative_path(report_path),
+
+    'Report_SHA256':
+
+        file_hash(report_path),
+
+    'Excel_Worksheets':
+
+        len(reports),
+
+    'Publication_Figures':
+
+        len(figure_df),
+
+    'Execution_Minutes':
+
+        float(
+
+            (time.time() - START_TIME) / 60
+        )
+}
+
+checkpoint_path = (
+
+    CHECKPOINT_DIR
+
+    / 'Cell_27D_Checkpoint.json'
+)
+
+output_artifacts = [
+
+    (
+
+        temporal_conformal_path,
+
+        checkpoint[
+            'Temporal_Conformal_Predictions_SHA256'
+        ]
+    ),
+
+    (
+
+        performance_path,
+
+        checkpoint['Performance_SHA256']
+    ),
+
+    (
+
+        composition_path,
+
+        checkpoint['Class_Set_Composition_SHA256']
+    ),
+
+    (
+
+        thresholds_path,
+
+        checkpoint['Frozen_Thresholds_SHA256']
+    ),
+
+    (
+
+        temporal_registry_path,
+
+        checkpoint['Temporal_Conformal_Registry_SHA256']
+    ),
+
+    (
+
+        report_path,
+
+        checkpoint['Report_SHA256']
+    )
+]
+
+for path, expected_hash in output_artifacts:
+
+    assert_hash(
+
+        path,
+
+        expected_hash
+    )
+
+for record in figure_records:
+
+    assert_hash(
+
+        resolve_path(record['PNG_Path']),
+
+        record['PNG_SHA256']
+    )
+
+    assert_hash(
+
+        resolve_path(record['PDF_Path']),
+
+        record['PDF_SHA256']
+    )
+
+save_json(
+
+    checkpoint,
+
+    checkpoint_path
+)
+
+assert load_json(checkpoint_path) == checkpoint
+
+print('[OK] Final checkpoint saved and verified.')
+
+# ============================================================
+# 43. FINAL RESULTS DISPLAY
+# ============================================================
+
+print('\n' + '=' * 75)
+
+print('CELL 27D — COMPLETED')
+
+print('VERSION:', VERSION)
+
+print('=' * 75)
+
+display(summary_df)
+
+print('\nPRIMARY TEMPORAL CONFORMAL RESULTS')
+
+display(
+
+    primary_common_df[
+
+        DISPLAY_COLUMNS
+
+    ].round(6)
+)
+
+print('\nPRIMARY MARGINAL CONFORMAL RESULTS')
+
+display(
+
+    primary_endpoint_df[
+
+        DISPLAY_COLUMNS
+
+    ].round(6)
+)
+
+print('\nPRIMARY MARGINAL VS MONDRIAN COMPARISON')
+
+display(
+
+    primary_method_comparison_df.round(6)
+)
+
+print('\nPRIMARY TEMPORAL COVERAGE DRIFT')
+
+display(
+
+    primary_drift_df.loc[
+
+        primary_drift_df[
+            'Evaluation'
+        ].eq('Common_Domain_Weighted')
+
+        & primary_drift_df[
+            'Metric'
+        ].isin([
+
+            'Empirical_Coverage',
+
+            'Positive_Class_Coverage',
+
+            'Negative_Class_Coverage',
+
+            'Average_Set_Size',
+
+            'Singleton_Rate',
+
+            'Selective_Risk'
+        ])
+
+    ].round(6)
+)
+
+print('\nPRIMARY SCREENING SAFETY')
+
+display(
+
+    primary_safety_df[[
+
+        'Model_ID',
+
+        'Conformal_Method',
+
+        'Positive_Class_Coverage',
+
+        'False_Negative_Rate_All_Positive',
+
+        'False_Negative_Singleton_N',
+
+        'NPV_Among_Negative_Singletons',
+
+        'Positive_Class_Deferral_Rate',
+
+        'Deferral_Rate'
+
+    ]].round(6)
+)
+
+print('\nPRIMARY MODEL COMPARISON: M4 VS M2')
+
+display(
+
+    primary_model_comparison_df.round(6)
+)
+
+print('\nHISTORICAL METRIC REPRODUCTION')
+
+display(
+
+    metric_reproduction_df.groupby(
+
+        'Metric'
+
+    ).agg(
+
+        Checks=(
+            'Passed',
+            'size'
+        ),
+
+        Passed=(
+            'Passed',
+            'sum'
+        ),
+
+        Maximum_Error=(
+
+            'Absolute_Error',
+
+            'max'
+        )
+    )
+)
+
+print('\nAUTOMATED VALIDATION')
+
+display(validation_df)
+
+print('\nEXCEL REPORT')
+
+print(report_path)
+
+print('\nFIGURE DIRECTORY')
+
+print(FIGURE_DIR)
+
+print('\nPARTICIPANT-LEVEL PREDICTIONS')
+
+print(temporal_conformal_path)
+
+print('\nCHECKPOINT')
+
+print(checkpoint_path)
+
+print('\n' + '=' * 75)
+
+print('INDEPENDENT TEMPORAL CONFORMAL EVALUATION COMPLETED')
+
+print(
+
+    'FROZEN CONFIGURATIONS:',
+
+    len(configurations)
+)
+
+print(
+
+    'PERFORMANCE CONFIGURATIONS:',
+
+    len(performance_df)
+)
+
+print(
+
+    'HISTORICAL SET REPRODUCTION CHECKS:',
+
+    len(set_reproduction_df)
+)
+
+print(
+
+    'HISTORICAL METRIC REPRODUCTION CHECKS:',
+
+    len(metric_reproduction_df)
+)
+
+print(
+
+    'PUBLICATION FIGURES:',
+
+    len(figure_df)
+)
+
+print(
+
+    'EXCEL WORKSHEETS:',
+
+    len(reports)
+)
+
+print('NO MODEL RETRAINING')
+
+print('NO CALIBRATION REFITTING')
+
+print('NO CONFORMAL THRESHOLD REFITTING')
+
+print('NO TEST-SET OPTIMIZATION')
+
+print('FORMAL STATISTICAL INFERENCE DEFERRED')
+
+if CELL27E_AUTHORIZED:
+
+    print('CELL 27E AUTHORIZED')
+
+else:
+
+    print('CELL 27E PENDING REVIEW')
+
+print('=' * 75)
+
+print(
+
+    'Execution time (minutes):',
+
+    round(
+
+        (time.time() - START_TIME) / 60,
+
+        3
+    )
+)

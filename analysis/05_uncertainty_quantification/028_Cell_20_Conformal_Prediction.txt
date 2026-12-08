@@ -1,0 +1,3394 @@
+
+# ============================================================
+# Cell 20: Conformal Prediction and Uncertainty Quantification
+# ============================================================
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import json
+import hashlib
+import math
+
+from pathlib import Path
+from datetime import datetime
+from IPython.display import display
+
+# ------------------------------------------------------------
+# 1. Project directories
+# ------------------------------------------------------------
+
+BASE_DIR = Path(
+    '/content/drive/MyDrive/NHANES_Research'
+)
+
+PARTITION_DIR = (
+    BASE_DIR / '02_Processed_Data'
+    / 'Modeling_Partitions'
+)
+
+ASSESSMENT_DIR = (
+    BASE_DIR / '07_Results'
+    / 'Calibration_Assessment'
+)
+
+CALIBRATION_DIR = (
+    BASE_DIR / '07_Results'
+    / 'Probability_Calibration'
+)
+
+REPORT_DIR = (
+    BASE_DIR / '07_Results'
+    / 'Conformal_Prediction'
+)
+
+UNCERTAINTY_DIR = (
+    BASE_DIR / '06_Uncertainty'
+    / 'Conformal_Prediction'
+)
+
+PREDICTION_DIR = (
+    REPORT_DIR / 'Conformal_Predictions'
+)
+
+FIGURE_DIR = (
+    BASE_DIR / '08_Figures'
+    / 'Conformal_Prediction'
+)
+
+CHECKPOINT_DIR = (
+    BASE_DIR / '09_Checkpoints'
+)
+
+for directory in [
+    REPORT_DIR,
+    UNCERTAINTY_DIR,
+    PREDICTION_DIR,
+    FIGURE_DIR,
+    CHECKPOINT_DIR
+]:
+
+    directory.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+ALPHA_LEVELS = [
+    0.01,
+    0.05,
+    0.10,
+    0.15,
+    0.20
+]
+
+PRIMARY_ALPHA = 0.10
+
+MODEL_IDS = [
+    'M1', 'M2', 'M3',
+    'M4', 'M5', 'M6'
+]
+
+PRIMARY_MODELS = [
+    'M2', 'M4'
+]
+
+PROBABILITY_SCENARIOS = [
+
+    'Original',
+
+    'Unweighted_Calibration',
+
+    'Weighted_Calibration'
+
+]
+
+CONFORMAL_METHODS = [
+
+    'Marginal',
+
+    'Mondrian'
+
+]
+
+# ------------------------------------------------------------
+# 2. File integrity functions
+# ------------------------------------------------------------
+
+def file_hash(path):
+
+    digest = hashlib.sha256()
+
+    with open(path, 'rb') as f:
+
+        for block in iter(
+            lambda: f.read(1024 * 1024),
+            b''
+        ):
+
+            digest.update(block)
+
+    return digest.hexdigest()
+
+
+def load_json(path):
+
+    with open(path, 'r') as f:
+
+        return json.load(f)
+
+
+def save_json(data, path):
+
+    temp_path = path.with_suffix('.tmp')
+
+    with open(temp_path, 'w') as f:
+
+        json.dump(
+            data,
+            f,
+            indent=4,
+            default=str,
+            allow_nan=False
+        )
+
+    temp_path.replace(path)
+
+# ------------------------------------------------------------
+# 3. Verify previous checkpoints
+# ------------------------------------------------------------
+
+checkpoint18 = load_json(
+
+    CHECKPOINT_DIR
+    / 'Cell_18_Checkpoint.json'
+
+)
+
+checkpoint19 = load_json(
+
+    CHECKPOINT_DIR
+    / 'Cell_19_Checkpoint.json'
+
+)
+
+assert checkpoint19[
+    'All_Partition_Checks_Passed'
+]
+
+assert checkpoint19[
+    'All_Model_Integrity_Checks_Passed'
+]
+
+assert not checkpoint19[
+    'Base_Models_Retrained'
+]
+
+assert not checkpoint19[
+    'Calibrators_Refitted'
+]
+
+assert not checkpoint19[
+    'Calibration_Selection_Changed'
+]
+
+assert not checkpoint19[
+    'Temporal_Test_Loaded'
+]
+
+assert not checkpoint19[
+    'Temporal_Test_Access_Allowed'
+]
+
+calibration_registry_path = (
+
+    CALIBRATION_DIR
+    / 'Calibration_Registry.json'
+
+)
+
+assert file_hash(
+
+    calibration_registry_path
+
+) == checkpoint18[
+    'Calibration_Registry_SHA256'
+]
+
+assert file_hash(
+
+    calibration_registry_path
+
+) == checkpoint19[
+    'Calibration_Registry_SHA256'
+]
+
+calibration_registry = load_json(
+
+    calibration_registry_path
+
+)
+
+assert len(
+
+    calibration_registry['Calibrators']
+
+) == 12
+
+print("[OK] Previous checkpoints verified.")
+
+# ------------------------------------------------------------
+# 4. Load saved Cell 19 predictions
+# ------------------------------------------------------------
+
+prediction_path = (
+
+    ASSESSMENT_DIR
+
+    / 'Assessment_Predictions'
+
+    / 'Cell19_Assessment_Predictions.parquet'
+
+)
+
+assert file_hash(
+
+    prediction_path
+
+) == checkpoint19[
+    'Assessment_Predictions_SHA256'
+]
+
+data = pd.read_parquet(
+
+    prediction_path
+
+).reset_index(drop=True)
+
+assert len(data) == 2496
+
+assert data[
+    'Participant_ID'
+].is_unique
+
+assert data[
+    'Albuminuria'
+].notna().all()
+
+y = data[
+    'Albuminuria'
+].astype(int).to_numpy()
+
+assert set(np.unique(y)) == {0, 1}
+
+assert int(y.sum()) == checkpoint19[
+    'Positive_Cases'
+]
+
+# ------------------------------------------------------------
+# 5. Verify source calibration partition
+# ------------------------------------------------------------
+
+source_partition_path = (
+
+    PARTITION_DIR
+
+    / 'Conformal_Calibration.parquet'
+
+)
+
+assert file_hash(
+
+    source_partition_path
+
+) == checkpoint19[
+    'Assessment_Data_SHA256'
+]
+
+source_partition = pd.read_parquet(
+
+    source_partition_path,
+
+    columns=[
+
+        'Participant_ID',
+
+        'Albuminuria',
+
+        'NHANES_Cycle',
+
+        'MEC_Weight',
+
+        'Survey_Stratum',
+
+        'Survey_PSU'
+
+    ]
+
+)
+
+assert source_partition[
+    'Participant_ID'
+].is_unique
+
+assert source_partition[
+    'NHANES_Cycle'
+].eq('2017-2020').all()
+
+assert set(
+
+    source_partition['Participant_ID']
+
+) == set(
+
+    data['Participant_ID']
+
+)
+
+source_partition = (
+
+    source_partition
+
+    .set_index('Participant_ID')
+
+    .loc[data['Participant_ID']]
+
+    .reset_index()
+
+)
+
+for column in [
+
+    'Albuminuria',
+
+    'MEC_Weight',
+
+    'Survey_Stratum',
+
+    'Survey_PSU'
+
+]:
+
+    np.testing.assert_array_equal(
+
+        source_partition[column].to_numpy(),
+
+        data[column].to_numpy()
+
+    )
+
+print("[OK] Calibration partition verified.")
+
+# ------------------------------------------------------------
+# 6. Verify probability columns
+# ------------------------------------------------------------
+
+probability_columns = [
+
+    f'{model_id}__{scenario}'
+
+    for model_id in MODEL_IDS
+
+    for scenario in PROBABILITY_SCENARIOS
+
+]
+
+assert len(probability_columns) == 18
+
+for column in probability_columns:
+
+    assert column in data.columns, (
+
+        f"Missing probability column: {column}"
+
+    )
+
+    values = data[column].to_numpy(
+        dtype=float
+    )
+
+    assert np.isfinite(values).all()
+
+    assert (
+
+        (values >= 0)
+
+        & (values <= 1)
+
+    ).all()
+
+# ------------------------------------------------------------
+# 7. Prepare survey weights
+# ------------------------------------------------------------
+
+w = data[
+    'Partition_Adjusted_Weight'
+].to_numpy(dtype=float)
+
+assert np.isfinite(w).all()
+
+assert (w > 0).all()
+
+full_cycle_counts = {
+
+    0: 7151,
+
+    1: 1168
+
+}
+
+expected_weights = (
+
+    data['MEC_Weight'].to_numpy(dtype=float)
+
+    * np.array([
+
+        full_cycle_counts[int(label)]
+
+        / int((y == label).sum())
+
+        for label in y
+
+    ])
+
+)
+
+np.testing.assert_allclose(
+
+    w,
+
+    expected_weights,
+
+    rtol=1e-10,
+
+    atol=1e-10
+
+)
+
+weight_summary_df = pd.DataFrame([{
+
+    'Calibration_N':
+        len(y),
+
+    'Negative_Cases':
+        int((y == 0).sum()),
+
+    'Positive_Cases':
+        int((y == 1).sum()),
+
+    'Unweighted_Prevalence':
+        y.mean(),
+
+    'Weighted_Prevalence':
+        np.average(y, weights=w),
+
+    'Kish_Effective_Sample_Size':
+
+        w.sum() ** 2
+
+        / np.square(w).sum()
+
+}])
+
+print("\nCONFORMAL CALIBRATION DATA")
+
+display(
+    weight_summary_df.round(6)
+)
+
+# ------------------------------------------------------------
+# 8. Nonconformity scores
+# ------------------------------------------------------------
+# Binary inverse-probability nonconformity:
+#
+# Candidate class 0: s(x, 0) = p
+# Candidate class 1: s(x, 1) = 1 - p
+#
+# Observed score:
+# s_i = 1 - P(Y = observed class | X)
+
+def nonconformity_scores(y, p):
+
+    y = np.asarray(y, dtype=int)
+
+    p = np.asarray(p, dtype=float)
+
+    assert len(y) == len(p)
+
+    assert np.isfinite(p).all()
+
+    assert (
+
+        (p >= 0)
+
+        & (p <= 1)
+
+    ).all()
+
+    scores = np.where(
+
+        y == 1,
+
+        1 - p,
+
+        p
+
+    )
+
+    assert (
+
+        (scores >= 0)
+
+        & (scores <= 1)
+
+    ).all()
+
+    return scores
+
+# ------------------------------------------------------------
+# 9. Finite-sample conformal quantile
+# ------------------------------------------------------------
+# Use the exact kth order statistic.
+#
+# Do not use interpolated np.quantile().
+#
+# When k > n, return 1.0, which includes every
+# candidate label because scores are bounded by 1.
+
+def conformal_quantile(scores, alpha):
+
+    scores = np.asarray(
+        scores,
+        dtype=float
+    )
+
+    assert scores.ndim == 1
+
+    assert np.isfinite(scores).all()
+
+    assert 0 < alpha < 1
+
+    n = len(scores)
+
+    if n == 0:
+
+        raise ValueError(
+            "Empty calibration class."
+        )
+
+    # Small tolerance prevents floating-point
+    # rounding from incorrectly increasing k.
+
+    k = int(
+
+        math.ceil(
+
+            (n + 1) * (1 - alpha)
+
+            - 1e-12
+
+        )
+
+    )
+
+    if k > n:
+
+        return {
+
+            'Threshold': 1.0,
+
+            'Calibration_N': n,
+
+            'Order_Statistic_k': k,
+
+            'Boundary_Fallback': True
+
+        }
+
+    threshold = float(
+
+        np.partition(
+            scores,
+            k - 1
+        )[k - 1]
+
+    )
+
+    return {
+
+        'Threshold': threshold,
+
+        'Calibration_N': n,
+
+        'Order_Statistic_k': k,
+
+        'Boundary_Fallback': False
+
+    }
+
+# ------------------------------------------------------------
+# 10. Fit conformal thresholds
+# ------------------------------------------------------------
+
+def fit_conformal(y, p, alpha, method):
+
+    scores = nonconformity_scores(
+        y, p
+    )
+
+    if method == 'Marginal':
+
+        result = conformal_quantile(
+
+            scores,
+
+            alpha
+
+        )
+
+        return {
+
+            'Method': method,
+
+            'Alpha': float(alpha),
+
+            'Target_Coverage':
+                float(1 - alpha),
+
+            'Q0':
+                result['Threshold'],
+
+            'Q1':
+                result['Threshold'],
+
+            'Calibration_N':
+                len(y),
+
+            'Calibration_N0':
+                int((y == 0).sum()),
+
+            'Calibration_N1':
+                int((y == 1).sum()),
+
+            'K_Marginal':
+                result['Order_Statistic_k'],
+
+            'K0': None,
+
+            'K1': None,
+
+            'Boundary_Fallback':
+                result['Boundary_Fallback']
+
+        }
+
+    if method == 'Mondrian':
+
+        negative_result = conformal_quantile(
+
+            scores[y == 0],
+
+            alpha
+
+        )
+
+        positive_result = conformal_quantile(
+
+            scores[y == 1],
+
+            alpha
+
+        )
+
+        return {
+
+            'Method': method,
+
+            'Alpha': float(alpha),
+
+            'Target_Coverage':
+                float(1 - alpha),
+
+            'Q0':
+                negative_result['Threshold'],
+
+            'Q1':
+                positive_result['Threshold'],
+
+            'Calibration_N':
+                len(y),
+
+            'Calibration_N0':
+                int((y == 0).sum()),
+
+            'Calibration_N1':
+                int((y == 1).sum()),
+
+            'K_Marginal': None,
+
+            'K0':
+
+                negative_result[
+                    'Order_Statistic_k'
+                ],
+
+            'K1':
+
+                positive_result[
+                    'Order_Statistic_k'
+                ],
+
+            'Boundary_Fallback':
+
+                negative_result[
+                    'Boundary_Fallback'
+                ]
+
+                or positive_result[
+                    'Boundary_Fallback'
+                ]
+
+        }
+
+    raise ValueError(
+        f"Unknown method: {method}"
+    )
+
+# ------------------------------------------------------------
+# 11. Construct prediction sets
+# ------------------------------------------------------------
+# Set encoding:
+#
+# 0 = empty set
+# 1 = {0}
+# 2 = {1}
+# 3 = {0, 1}
+
+def construct_prediction_sets(p, q0, q1):
+
+    p = np.asarray(
+        p,
+        dtype=float
+    )
+
+    include_negative = p <= q0
+
+    include_positive = (1 - p) <= q1
+
+    set_code = (
+
+        include_negative.astype(np.int8)
+
+        + 2 * include_positive.astype(np.int8)
+
+    )
+
+    set_size = (
+
+        include_negative.astype(np.int8)
+
+        + include_positive.astype(np.int8)
+
+    )
+
+    assert set(
+
+        np.unique(set_code)
+
+    ).issubset({0, 1, 2, 3})
+
+    return {
+
+        'Include_Negative':
+            include_negative,
+
+        'Include_Positive':
+            include_positive,
+
+        'Set_Code':
+            set_code,
+
+        'Set_Size':
+            set_size
+
+    }
+
+# ------------------------------------------------------------
+# 12. Weighted mean helper
+# ------------------------------------------------------------
+
+def safe_mean(values, weights=None):
+
+    values = np.asarray(values)
+
+    if len(values) == 0:
+
+        return np.nan
+
+    return float(
+
+        np.average(
+
+            values,
+
+            weights=weights
+
+        )
+
+    )
+
+# ------------------------------------------------------------
+# 13. Evaluate prediction sets
+# ------------------------------------------------------------
+
+def evaluate_prediction_sets(
+
+    y,
+
+    prediction_sets,
+
+    alpha,
+
+    weights=None
+
+):
+
+    y = np.asarray(y, dtype=int)
+
+    w_eval = (
+
+        np.ones(len(y), dtype=float)
+
+        if weights is None
+
+        else np.asarray(
+            weights,
+            dtype=float
+        )
+
+    )
+
+    code = prediction_sets[
+        'Set_Code'
+    ]
+
+    size = prediction_sets[
+        'Set_Size'
+    ]
+
+    include_negative = prediction_sets[
+        'Include_Negative'
+    ]
+
+    include_positive = prediction_sets[
+        'Include_Positive'
+    ]
+
+    covered = np.where(
+
+        y == 0,
+
+        include_negative,
+
+        include_positive
+
+    )
+
+    negative_mask = y == 0
+
+    positive_mask = y == 1
+
+    singleton_mask = size == 1
+
+    ambiguous_mask = code == 3
+
+    empty_mask = code == 0
+
+    deferred_mask = size != 1
+
+    singleton_prediction = np.where(
+
+        code == 2,
+
+        1,
+
+        0
+
+    )
+
+    singleton_error = (
+
+        singleton_prediction != y
+
+    )
+
+    overall_coverage = safe_mean(
+
+        covered,
+
+        w_eval
+
+    )
+
+    negative_coverage = safe_mean(
+
+        covered[negative_mask],
+
+        w_eval[negative_mask]
+
+    )
+
+    positive_coverage = safe_mean(
+
+        covered[positive_mask],
+
+        w_eval[positive_mask]
+
+    )
+
+    singleton_rate = safe_mean(
+
+        singleton_mask,
+
+        w_eval
+
+    )
+
+    selective_risk = safe_mean(
+
+        singleton_error[singleton_mask],
+
+        w_eval[singleton_mask]
+
+    )
+
+    selective_accuracy = (
+
+        1 - selective_risk
+
+        if np.isfinite(selective_risk)
+
+        else np.nan
+
+    )
+
+    negative_singleton_mask = code == 1
+
+    positive_singleton_mask = code == 2
+
+    # Positive participants assigned {0}.
+    # Denominator: all truly positive participants.
+
+    false_negative_rate_all_positive = safe_mean(
+
+        (code[positive_mask] == 1),
+
+        w_eval[positive_mask]
+
+    )
+
+    # Negative participants assigned {1}.
+    # Denominator: all truly negative participants.
+
+    false_positive_rate_all_negative = safe_mean(
+
+        (code[negative_mask] == 2),
+
+        w_eval[negative_mask]
+
+    )
+
+    return {
+
+        'N':
+            len(y),
+
+        'Positive_N':
+            int(positive_mask.sum()),
+
+        'Negative_N':
+            int(negative_mask.sum()),
+
+        'Target_Coverage':
+            1 - alpha,
+
+        'Empirical_Coverage':
+            overall_coverage,
+
+        'Coverage_Gap':
+
+            overall_coverage
+
+            - (1 - alpha),
+
+        'Negative_Class_Coverage':
+            negative_coverage,
+
+        'Positive_Class_Coverage':
+            positive_coverage,
+
+        'Worst_Class_Coverage':
+
+            min(
+
+                negative_coverage,
+
+                positive_coverage
+
+            ),
+
+        'Class_Coverage_Gap':
+
+            abs(
+
+                negative_coverage
+
+                - positive_coverage
+
+            ),
+
+        'Miscoverage_Rate':
+            1 - overall_coverage,
+
+        'Average_Set_Size':
+
+            safe_mean(size, w_eval),
+
+        'Singleton_Rate':
+            singleton_rate,
+
+        'Ambiguous_Set_Rate':
+
+            safe_mean(
+
+                ambiguous_mask,
+
+                w_eval
+
+            ),
+
+        'Empty_Set_Rate':
+
+            safe_mean(
+
+                empty_mask,
+
+                w_eval
+
+            ),
+
+        'Deferral_Rate':
+
+            safe_mean(
+
+                deferred_mask,
+
+                w_eval
+
+            ),
+
+        'Negative_Singleton_Rate':
+
+            safe_mean(
+
+                negative_singleton_mask,
+
+                w_eval
+
+            ),
+
+        'Positive_Singleton_Rate':
+
+            safe_mean(
+
+                positive_singleton_mask,
+
+                w_eval
+
+            ),
+
+        'Selective_Risk':
+            selective_risk,
+
+        'Selective_Accuracy':
+            selective_accuracy,
+
+        'False_Negative_Rate_All_Positive':
+            false_negative_rate_all_positive,
+
+        'False_Positive_Rate_All_Negative':
+            false_positive_rate_all_negative,
+
+        'NPV_Among_Negative_Singletons':
+
+            safe_mean(
+
+                y[negative_singleton_mask] == 0,
+
+                w_eval[negative_singleton_mask]
+
+            ),
+
+        'PPV_Among_Positive_Singletons':
+
+            safe_mean(
+
+                y[positive_singleton_mask] == 1,
+
+                w_eval[positive_singleton_mask]
+
+            ),
+
+        'Positive_Class_Deferral_Rate':
+
+            safe_mean(
+
+                deferred_mask[positive_mask],
+
+                w_eval[positive_mask]
+
+            ),
+
+        'Negative_Class_Deferral_Rate':
+
+            safe_mean(
+
+                deferred_mask[negative_mask],
+
+                w_eval[negative_mask]
+
+            ),
+
+        'Covered_N':
+            int(covered.sum()),
+
+        'Singleton_N':
+            int(singleton_mask.sum()),
+
+        'Ambiguous_N':
+            int(ambiguous_mask.sum()),
+
+        'Empty_N':
+            int(empty_mask.sum()),
+
+        'Deferred_N':
+            int(deferred_mask.sum())
+
+    }
+
+# ------------------------------------------------------------
+# 14. Unit tests
+# ------------------------------------------------------------
+
+test_quantile = conformal_quantile(
+
+    np.array([0.1, 0.2, 0.3, 0.4]),
+
+    alpha=0.20
+
+)
+
+assert test_quantile[
+    'Order_Statistic_k'
+] == 4
+
+assert np.isclose(
+
+    test_quantile['Threshold'],
+
+    0.4
+
+)
+
+test_boundary = conformal_quantile(
+
+    np.array([0.1, 0.2, 0.3]),
+
+    alpha=0.01
+
+)
+
+assert test_boundary[
+    'Threshold'
+] == 1.0
+
+test_sets = construct_prediction_sets(
+
+    np.array([0.1, 0.5, 0.9]),
+
+    q0=0.6,
+
+    q1=0.6
+
+)
+
+np.testing.assert_array_equal(
+
+    test_sets['Set_Code'],
+
+    np.array([1, 3, 2])
+
+)
+
+test_empty = construct_prediction_sets(
+
+    np.array([0.5]),
+
+    q0=0.2,
+
+    q1=0.2
+
+)
+
+assert test_empty[
+    'Set_Code'
+][0] == 0
+
+print("[OK] Conformal unit tests passed.")
+
+# ------------------------------------------------------------
+# 15. Initialize output containers
+# ------------------------------------------------------------
+
+threshold_records = []
+
+metric_records = []
+
+score_records = []
+
+class_records = []
+
+conformal_registry = []
+
+prediction_output = data[[
+
+    'Participant_ID',
+
+    'Albuminuria',
+
+    'MEC_Weight',
+
+    'Partition_Adjusted_Weight',
+
+    'Survey_Stratum',
+
+    'Survey_PSU',
+
+    *probability_columns
+
+]].copy()
+
+score_output = data[[
+
+    'Participant_ID',
+
+    'Albuminuria'
+
+]].copy()
+
+# ------------------------------------------------------------
+# 16. Fit all conformal configurations
+# ------------------------------------------------------------
+
+for model_id in MODEL_IDS:
+
+    print("\n" + "=" * 60)
+
+    print("Conformal model:", model_id)
+
+    print("=" * 60)
+
+    for scenario in PROBABILITY_SCENARIOS:
+
+        column = (
+
+            f'{model_id}__{scenario}'
+
+        )
+
+        p = data[column].to_numpy(
+            dtype=float
+        )
+
+        scores = nonconformity_scores(
+
+            y,
+
+            p
+
+        )
+
+        score_output[
+
+            f'{column}__Nonconformity'
+
+        ] = scores
+
+        # ----------------------------------------------------
+        # 17. Nonconformity score distributions
+        # ----------------------------------------------------
+
+        for group_name, mask in [
+
+            (
+                'All',
+                np.ones(len(y), dtype=bool)
+            ),
+
+            ('Negative', y == 0),
+
+            ('Positive', y == 1)
+
+        ]:
+
+            group_scores = scores[mask]
+
+            score_records.append({
+
+                'Model_ID':
+                    model_id,
+
+                'Probability_Scenario':
+                    scenario,
+
+                'Outcome_Group':
+                    group_name,
+
+                'N':
+                    len(group_scores),
+
+                'Mean':
+                    group_scores.mean(),
+
+                'SD':
+                    group_scores.std(ddof=1),
+
+                'Minimum':
+                    group_scores.min(),
+
+                'P05':
+
+                    np.quantile(
+                        group_scores,
+                        0.05
+                    ),
+
+                'P25':
+
+                    np.quantile(
+                        group_scores,
+                        0.25
+                    ),
+
+                'Median':
+                    np.median(group_scores),
+
+                'P75':
+
+                    np.quantile(
+                        group_scores,
+                        0.75
+                    ),
+
+                'P90':
+
+                    np.quantile(
+                        group_scores,
+                        0.90
+                    ),
+
+                'P95':
+
+                    np.quantile(
+                        group_scores,
+                        0.95
+                    ),
+
+                'P99':
+
+                    np.quantile(
+                        group_scores,
+                        0.99
+                    ),
+
+                'Maximum':
+                    group_scores.max()
+
+            })
+
+        # ----------------------------------------------------
+        # 18. Fit thresholds for each method and alpha
+        # ----------------------------------------------------
+
+        for method in CONFORMAL_METHODS:
+
+            for alpha in ALPHA_LEVELS:
+
+                fitted = fit_conformal(
+
+                    y,
+
+                    p,
+
+                    alpha,
+
+                    method
+
+                )
+
+                alpha_tag = (
+
+                    f'{int(round(alpha * 100)):02d}'
+
+                )
+
+                config_id = (
+
+                    f'{model_id}__{scenario}'
+
+                    f'__{method}__A{alpha_tag}'
+
+                )
+
+                threshold_record = {
+
+                    'Configuration_ID':
+                        config_id,
+
+                    'Model_ID':
+                        model_id,
+
+                    'Probability_Scenario':
+                        scenario,
+
+                    **fitted,
+
+                    'Threshold_Fitting':
+                        'Unweighted',
+
+                    'Primary_Model':
+
+                        model_id in PRIMARY_MODELS,
+
+                    'Primary_Probability_Scenario':
+
+                        scenario
+                        == 'Unweighted_Calibration',
+
+                    'Primary_Alpha':
+
+                        np.isclose(
+                            alpha,
+                            PRIMARY_ALPHA
+                        )
+
+                }
+
+                threshold_records.append(
+                    threshold_record
+                )
+
+                conformal_registry.append({
+
+                    **threshold_record,
+
+                    'Primary_Alpha':
+
+                        bool(
+
+                            np.isclose(
+
+                                alpha,
+
+                                PRIMARY_ALPHA
+
+                            )
+
+                        ),
+
+                    'Probability_Column':
+                        column,
+
+                    'Score_Function':
+                        'One_Minus_Class_Probability',
+
+                    'Temporal_Test_Approval':
+                        model_id != 'M5'
+
+                })
+
+                prediction_sets = (
+
+                    construct_prediction_sets(
+
+                        p,
+
+                        fitted['Q0'],
+
+                        fitted['Q1']
+
+                    )
+
+                )
+
+                prediction_output[
+
+                    f'{config_id}__Set_Code'
+
+                ] = prediction_sets['Set_Code']
+
+                # --------------------------------------------
+                # 19. Calibration-set diagnostics
+                # --------------------------------------------
+                # These are in-sample diagnostics, NOT
+                # independent coverage estimates.
+
+                for evaluation, weights in [
+
+                    ('Unweighted', None),
+
+                    ('Survey_Weighted', w)
+
+                ]:
+
+                    metrics = (
+
+                        evaluate_prediction_sets(
+
+                            y,
+
+                            prediction_sets,
+
+                            alpha,
+
+                            weights
+
+                        )
+
+                    )
+
+                    metric_records.append({
+
+                        'Configuration_ID':
+                            config_id,
+
+                        'Model_ID':
+                            model_id,
+
+                        'Probability_Scenario':
+                            scenario,
+
+                        'Conformal_Method':
+                            method,
+
+                        'Alpha':
+                            alpha,
+
+                        'Evaluation':
+                            evaluation,
+
+                        'Assessment_Type':
+
+                            'Calibration_Set_Diagnostic',
+
+                        **metrics
+
+                    })
+
+                    # ----------------------------------------
+                    # 20. Class-specific set composition
+                    # ----------------------------------------
+
+                    w_eval = (
+
+                        np.ones(len(y))
+
+                        if weights is None
+
+                        else weights
+
+                    )
+
+                    for label in [0, 1]:
+
+                        mask = y == label
+
+                        codes = prediction_sets[
+                            'Set_Code'
+                        ][mask]
+
+                        for code, set_label in [
+
+                            (0, 'Empty'),
+
+                            (1, 'Negative_Only'),
+
+                            (2, 'Positive_Only'),
+
+                            (3, 'Both_Classes')
+
+                        ]:
+
+                            class_records.append({
+
+                                'Configuration_ID':
+                                    config_id,
+
+                                'Model_ID':
+                                    model_id,
+
+                                'Probability_Scenario':
+                                    scenario,
+
+                                'Conformal_Method':
+                                    method,
+
+                                'Alpha':
+                                    alpha,
+
+                                'Evaluation':
+                                    evaluation,
+
+                                'Observed_Class':
+                                    label,
+
+                                'Prediction_Set':
+                                    set_label,
+
+                                'Class_N':
+                                    int(mask.sum()),
+
+                                'Set_Count':
+
+                                    int(
+                                        (codes == code).sum()
+                                    ),
+
+                                'Set_Proportion':
+
+                                    safe_mean(
+
+                                        codes == code,
+
+                                        w_eval[mask]
+
+                                    )
+
+                            })
+
+# ------------------------------------------------------------
+# 21. Assemble output tables
+# ------------------------------------------------------------
+
+threshold_df = pd.DataFrame(
+
+    threshold_records
+
+)
+
+metrics_df = pd.DataFrame(
+
+    metric_records
+
+)
+
+score_summary_df = pd.DataFrame(
+
+    score_records
+
+)
+
+class_composition_df = pd.DataFrame(
+
+    class_records
+
+)
+
+assert len(threshold_df) == 180
+
+assert len(metrics_df) == 360
+
+assert len(score_summary_df) == 54
+
+assert len(class_composition_df) == 2880
+
+assert len(conformal_registry) == 180
+
+assert threshold_df[
+    'Configuration_ID'
+].is_unique
+
+# ------------------------------------------------------------
+# 22. Validate prediction-set properties
+# ------------------------------------------------------------
+
+np.testing.assert_allclose(
+
+    metrics_df['Singleton_Rate']
+
+    + metrics_df['Ambiguous_Set_Rate']
+
+    + metrics_df['Empty_Set_Rate'],
+
+    1.0,
+
+    atol=1e-10
+
+)
+
+np.testing.assert_allclose(
+
+    metrics_df['Singleton_Rate']
+
+    + metrics_df['Deferral_Rate'],
+
+    1.0,
+
+    atol=1e-10
+
+)
+
+np.testing.assert_allclose(
+
+    metrics_df['Average_Set_Size'],
+
+    metrics_df['Singleton_Rate']
+
+    + 2 * metrics_df['Ambiguous_Set_Rate'],
+
+    atol=1e-10
+
+)
+
+assert (
+
+    metrics_df['Singleton_N']
+
+    + metrics_df['Ambiguous_N']
+
+    + metrics_df['Empty_N']
+
+    == len(y)
+
+).all()
+
+# ------------------------------------------------------------
+# 23. Verify finite-sample calibration properties
+# ------------------------------------------------------------
+
+coverage_audit_records = []
+
+unweighted_metrics = metrics_df.loc[
+
+    metrics_df['Evaluation'].eq(
+        'Unweighted'
+    )
+
+].copy()
+
+for _, row in unweighted_metrics.iterrows():
+
+    if row['Conformal_Method'] == 'Marginal':
+
+        observed_coverage = row[
+            'Empirical_Coverage'
+        ]
+
+    else:
+
+        observed_coverage = min(
+
+            row['Negative_Class_Coverage'],
+
+            row['Positive_Class_Coverage']
+
+        )
+
+    passed = (
+
+        observed_coverage + 1e-10
+
+        >= row['Target_Coverage']
+
+    )
+
+    coverage_audit_records.append({
+
+        'Configuration_ID':
+
+            row['Configuration_ID'],
+
+        'Conformal_Method':
+
+            row['Conformal_Method'],
+
+        'Target_Coverage':
+
+            row['Target_Coverage'],
+
+        'Relevant_Calibration_Coverage':
+
+            observed_coverage,
+
+        'Calibration_Property_Passed':
+
+            bool(passed)
+
+    })
+
+coverage_audit_df = pd.DataFrame(
+
+    coverage_audit_records
+
+)
+
+assert coverage_audit_df[
+
+    'Calibration_Property_Passed'
+
+].all()
+
+# ------------------------------------------------------------
+# 24. Verify nested prediction sets
+# ------------------------------------------------------------
+# Increasing alpha should not enlarge prediction sets.
+# Decreasing target coverage should not add labels.
+
+nesting_records = []
+
+for keys, group in threshold_df.groupby([
+
+    'Model_ID',
+
+    'Probability_Scenario',
+
+    'Method'
+
+]):
+
+    group = group.sort_values('Alpha')
+
+    q0_nested = (
+
+        np.diff(group['Q0'].to_numpy())
+
+        <= 1e-12
+
+    ).all()
+
+    q1_nested = (
+
+        np.diff(group['Q1'].to_numpy())
+
+        <= 1e-12
+
+    ).all()
+
+    ids = group[
+        'Configuration_ID'
+    ].tolist()
+
+    sets_nested = True
+
+    for previous_id, current_id in zip(
+
+        ids[:-1],
+
+        ids[1:]
+
+    ):
+
+        previous = prediction_output[
+
+            f'{previous_id}__Set_Code'
+
+        ].to_numpy(dtype=np.int8)
+
+        current = prediction_output[
+
+            f'{current_id}__Set_Code'
+
+        ].to_numpy(dtype=np.int8)
+
+        if not np.all(
+
+            (previous & current) == current
+
+        ):
+
+            sets_nested = False
+
+    nesting_records.append({
+
+        'Model_ID': keys[0],
+
+        'Probability_Scenario': keys[1],
+
+        'Conformal_Method': keys[2],
+
+        'Q0_Nested': bool(q0_nested),
+
+        'Q1_Nested': bool(q1_nested),
+
+        'Prediction_Sets_Nested':
+            bool(sets_nested)
+
+    })
+
+nesting_audit_df = pd.DataFrame(
+
+    nesting_records
+
+)
+
+assert nesting_audit_df[[
+
+    'Q0_Nested',
+
+    'Q1_Nested',
+
+    'Prediction_Sets_Nested'
+
+]].all().all()
+
+print("[OK] All conformal consistency checks passed.")
+
+# ------------------------------------------------------------
+# 25. Primary conformal results
+# ------------------------------------------------------------
+
+primary_results_df = metrics_df.loc[
+
+    metrics_df['Model_ID'].isin(
+        PRIMARY_MODELS
+    )
+
+    & metrics_df[
+        'Probability_Scenario'
+    ].eq('Unweighted_Calibration')
+
+    & np.isclose(
+
+        metrics_df['Alpha'],
+
+        PRIMARY_ALPHA
+
+    )
+
+].copy()
+
+assert len(primary_results_df) == 8
+
+# ------------------------------------------------------------
+# 26. Compare Marginal and Mondrian
+# ------------------------------------------------------------
+
+comparison_metrics = [
+
+    'Empirical_Coverage',
+
+    'Negative_Class_Coverage',
+
+    'Positive_Class_Coverage',
+
+    'Worst_Class_Coverage',
+
+    'Class_Coverage_Gap',
+
+    'Average_Set_Size',
+
+    'Singleton_Rate',
+
+    'Ambiguous_Set_Rate',
+
+    'Empty_Set_Rate',
+
+    'Deferral_Rate',
+
+    'Selective_Risk',
+
+    'False_Negative_Rate_All_Positive',
+
+    'False_Positive_Rate_All_Negative'
+
+]
+
+comparison_keys = [
+
+    'Model_ID',
+
+    'Probability_Scenario',
+
+    'Alpha',
+
+    'Evaluation'
+
+]
+
+marginal_df = metrics_df.loc[
+
+    metrics_df[
+        'Conformal_Method'
+    ].eq('Marginal')
+
+]
+
+mondrian_df = metrics_df.loc[
+
+    metrics_df[
+        'Conformal_Method'
+    ].eq('Mondrian')
+
+]
+
+method_comparison_df = marginal_df[
+
+    comparison_keys + comparison_metrics
+
+].merge(
+
+    mondrian_df[
+
+        comparison_keys + comparison_metrics
+
+    ],
+
+    on=comparison_keys,
+
+    suffixes=(
+        '_Marginal',
+        '_Mondrian'
+    ),
+
+    validate='one_to_one'
+
+)
+
+for metric in comparison_metrics:
+
+    method_comparison_df[
+
+        f'Delta_{metric}'
+
+    ] = (
+
+        method_comparison_df[
+            f'{metric}_Mondrian'
+        ]
+
+        - method_comparison_df[
+            f'{metric}_Marginal'
+        ]
+
+    )
+
+assert len(method_comparison_df) == 180
+
+# ------------------------------------------------------------
+# 27. Effect of probability calibration
+# ------------------------------------------------------------
+
+calibration_comparison_records = []
+
+for keys, group in metrics_df.groupby([
+
+    'Model_ID',
+
+    'Conformal_Method',
+
+    'Alpha',
+
+    'Evaluation'
+
+]):
+
+    indexed = group.set_index(
+
+        'Probability_Scenario'
+
+    )
+
+    for metric in comparison_metrics:
+
+        raw = indexed.loc[
+
+            'Original',
+
+            metric
+
+        ]
+
+        unweighted = indexed.loc[
+
+            'Unweighted_Calibration',
+
+            metric
+
+        ]
+
+        weighted = indexed.loc[
+
+            'Weighted_Calibration',
+
+            metric
+
+        ]
+
+        calibration_comparison_records.append({
+
+            'Model_ID':
+                keys[0],
+
+            'Conformal_Method':
+                keys[1],
+
+            'Alpha':
+                keys[2],
+
+            'Evaluation':
+                keys[3],
+
+            'Metric':
+                metric,
+
+            'Original':
+                raw,
+
+            'Unweighted_Calibration':
+                unweighted,
+
+            'Weighted_Calibration':
+                weighted,
+
+            'Unweighted_Minus_Original':
+                unweighted - raw,
+
+            'Weighted_Minus_Original':
+                weighted - raw,
+
+            'Weighted_Minus_Unweighted':
+                weighted - unweighted
+
+        })
+
+calibration_comparison_df = pd.DataFrame(
+
+    calibration_comparison_records
+
+)
+
+# ------------------------------------------------------------
+# 28. Save figure helper
+# ------------------------------------------------------------
+
+def save_figure(fig, name):
+
+    fig.tight_layout()
+
+    for extension in ['png', 'pdf']:
+
+        fig.savefig(
+
+            FIGURE_DIR
+
+            / f'{name}.{extension}',
+
+            dpi=300,
+
+            bbox_inches='tight'
+
+        )
+
+# ------------------------------------------------------------
+# 29. Nonconformity score distributions
+# ------------------------------------------------------------
+
+for model_id in PRIMARY_MODELS:
+
+    column = (
+
+        f'{model_id}'
+
+        '__Unweighted_Calibration'
+
+        '__Nonconformity'
+
+    )
+
+    scores = score_output[
+        column
+    ].to_numpy()
+
+    fig, ax = plt.subplots(
+        figsize=(9, 6)
+    )
+
+    for label, color, name in [
+
+        (0, '#2563eb', 'Negative'),
+
+        (1, '#d97706', 'Positive')
+
+    ]:
+
+        mask = y == label
+
+        ax.hist(
+
+            scores[mask],
+
+            bins=np.linspace(0, 1, 31),
+
+            density=True,
+
+            alpha=0.45,
+
+            color=color,
+
+            label=name
+
+        )
+
+    ax.set_xlabel(
+        'Nonconformity score'
+    )
+
+    ax.set_ylabel('Density')
+
+    ax.set_title(
+
+        f'{model_id}: Class-Specific '
+
+        'Nonconformity Scores'
+
+    )
+
+    ax.legend()
+
+    ax.grid(alpha=0.2)
+
+    save_figure(
+
+        fig,
+
+        f'20_{model_id}_Nonconformity'
+
+    )
+
+    plt.close(fig)
+
+# ------------------------------------------------------------
+# 30. Overall and class-specific coverage curves
+# ------------------------------------------------------------
+
+method_colors = {
+
+    'Marginal': '#2563eb',
+
+    'Mondrian': '#0d9488'
+
+}
+
+coverage_metrics = {
+
+    'Empirical_Coverage':
+        'Overall Coverage',
+
+    'Negative_Class_Coverage':
+        'Negative-Class Coverage',
+
+    'Positive_Class_Coverage':
+        'Positive-Class Coverage'
+
+}
+
+for model_id in PRIMARY_MODELS:
+
+    subset = metrics_df.loc[
+
+        metrics_df['Model_ID'].eq(model_id)
+
+        & metrics_df[
+            'Probability_Scenario'
+        ].eq('Unweighted_Calibration')
+
+        & metrics_df[
+            'Evaluation'
+        ].eq('Survey_Weighted')
+
+    ]
+
+    for metric, title in coverage_metrics.items():
+
+        fig, ax = plt.subplots(
+            figsize=(8, 6)
+        )
+
+        ax.plot(
+
+            [0.8, 1.0],
+
+            [0.8, 1.0],
+
+            linestyle='--',
+
+            color='black',
+
+            label='Target coverage'
+
+        )
+
+        for method, color in method_colors.items():
+
+            curve = subset.loc[
+
+                subset[
+                    'Conformal_Method'
+                ].eq(method)
+
+            ].sort_values(
+                'Target_Coverage'
+            )
+
+            ax.plot(
+
+                curve['Target_Coverage'],
+
+                curve[metric],
+
+                marker='o',
+
+                linewidth=2,
+
+                color=color,
+
+                label=method
+
+            )
+
+        ax.set_xlim(0.79, 1.01)
+
+        ax.set_ylim(0, 1.02)
+
+        ax.set_xlabel(
+            'Target coverage'
+        )
+
+        ax.set_ylabel(
+            'Empirical coverage'
+        )
+
+        ax.set_title(
+
+            f'{model_id}: {title}\n'
+
+            'Calibration-set diagnostic'
+
+        )
+
+        ax.legend()
+
+        ax.grid(alpha=0.2)
+
+        save_figure(
+
+            fig,
+
+            f'20_{model_id}_{metric}'
+
+        )
+
+        plt.close(fig)
+
+# ------------------------------------------------------------
+# 31. Prediction-set composition
+# ------------------------------------------------------------
+
+for model_id in PRIMARY_MODELS:
+
+    subset = metrics_df.loc[
+
+        metrics_df['Model_ID'].eq(model_id)
+
+        & metrics_df[
+            'Probability_Scenario'
+        ].eq('Unweighted_Calibration')
+
+        & metrics_df[
+            'Evaluation'
+        ].eq('Survey_Weighted')
+
+    ]
+
+    for method in CONFORMAL_METHODS:
+
+        plot_df = subset.loc[
+
+            subset[
+                'Conformal_Method'
+            ].eq(method)
+
+        ].sort_values(
+            'Target_Coverage'
+        )
+
+        plot_df = plot_df.set_index(
+
+            'Target_Coverage'
+
+        )[[
+
+            'Negative_Singleton_Rate',
+
+            'Positive_Singleton_Rate',
+
+            'Ambiguous_Set_Rate',
+
+            'Empty_Set_Rate'
+
+        ]]
+
+        plot_df.index = [
+
+            f'{value * 100:.0f}%'
+
+            for value in plot_df.index
+
+        ]
+
+        fig, ax = plt.subplots(
+            figsize=(9, 6)
+        )
+
+        (plot_df * 100).plot(
+
+            kind='bar',
+
+            stacked=True,
+
+            ax=ax,
+
+            rot=0,
+
+            color=[
+
+                '#2563eb',
+
+                '#0d9488',
+
+                '#d97706',
+
+                '#94a3b8'
+
+            ]
+
+        )
+
+        ax.set_xlabel(
+            'Target coverage'
+        )
+
+        ax.set_ylabel(
+            'Participants (%)'
+        )
+
+        ax.set_ylim(0, 100)
+
+        ax.set_title(
+
+            f'{model_id}: {method}\n'
+
+            'Prediction-Set Composition'
+
+        )
+
+        ax.legend([
+
+            'Negative only',
+
+            'Positive only',
+
+            'Both classes',
+
+            'Empty set'
+
+        ])
+
+        ax.grid(
+            axis='y',
+            alpha=0.2
+        )
+
+        save_figure(
+
+            fig,
+
+            f'20_{model_id}_{method}'
+            '_Set_Composition'
+
+        )
+
+        plt.close(fig)
+
+# ------------------------------------------------------------
+# 32. Coverage versus efficiency
+# ------------------------------------------------------------
+
+for model_id in PRIMARY_MODELS:
+
+    subset = metrics_df.loc[
+
+        metrics_df['Model_ID'].eq(model_id)
+
+        & metrics_df[
+            'Probability_Scenario'
+        ].eq('Unweighted_Calibration')
+
+        & metrics_df[
+            'Evaluation'
+        ].eq('Survey_Weighted')
+
+    ]
+
+    fig, ax = plt.subplots(
+        figsize=(8, 6)
+    )
+
+    for method, color in method_colors.items():
+
+        curve = subset.loc[
+
+            subset[
+                'Conformal_Method'
+            ].eq(method)
+
+        ].sort_values(
+            'Target_Coverage'
+        )
+
+        ax.plot(
+
+            curve['Target_Coverage'] * 100,
+
+            curve['Singleton_Rate'] * 100,
+
+            marker='o',
+
+            linewidth=2,
+
+            color=color,
+
+            label=method
+
+        )
+
+    ax.set_xlabel(
+        'Target coverage (%)'
+    )
+
+    ax.set_ylabel(
+        'Singleton prediction rate (%)'
+    )
+
+    ax.set_title(
+
+        f'{model_id}: Coverage-Efficiency '
+
+        'Trade-off'
+
+    )
+
+    ax.legend()
+
+    ax.grid(alpha=0.2)
+
+    save_figure(
+
+        fig,
+
+        f'20_{model_id}_Coverage_Efficiency'
+
+    )
+
+    plt.show()
+
+    plt.close(fig)
+
+# ------------------------------------------------------------
+# 33. Primary 90% coverage comparison
+# ------------------------------------------------------------
+
+plot_df = primary_results_df.loc[
+
+    primary_results_df[
+        'Evaluation'
+    ].eq('Survey_Weighted')
+
+].copy()
+
+plot_df['Configuration'] = (
+
+    plot_df['Model_ID']
+
+    + ' — '
+
+    + plot_df['Conformal_Method']
+
+)
+
+plot_df = plot_df.set_index(
+
+    'Configuration'
+
+)[[
+
+    'Negative_Class_Coverage',
+
+    'Positive_Class_Coverage'
+
+]]
+
+fig, ax = plt.subplots(
+    figsize=(10, 6)
+)
+
+(plot_df * 100).plot(
+
+    kind='bar',
+
+    ax=ax,
+
+    rot=15,
+
+    color=[
+
+        '#2563eb',
+
+        '#d97706'
+
+    ]
+
+)
+
+ax.axhline(
+
+    90,
+
+    color='black',
+
+    linestyle='--',
+
+    label='90% target'
+
+)
+
+ax.set_ylabel(
+    'Class-specific coverage (%)'
+)
+
+ax.set_ylim(0, 105)
+
+ax.set_title(
+
+    'Marginal versus Mondrian Conformal Prediction\n'
+
+    'Calibration-set diagnostics'
+
+)
+
+ax.legend()
+
+ax.grid(
+    axis='y',
+    alpha=0.2
+)
+
+save_figure(
+
+    fig,
+
+    '20_Primary_Class_Coverage_Comparison'
+
+)
+
+plt.show()
+
+plt.close(fig)
+
+# ------------------------------------------------------------
+# 34. Save participant-level predictions
+# ------------------------------------------------------------
+
+conformal_prediction_path = (
+
+    PREDICTION_DIR
+
+    / 'Cell20_Conformal_Predictions.parquet'
+
+)
+
+prediction_output.to_parquet(
+
+    conformal_prediction_path,
+
+    index=False
+
+)
+
+score_path = (
+
+    PREDICTION_DIR
+
+    / 'Cell20_Nonconformity_Scores.parquet'
+
+)
+
+score_output.to_parquet(
+
+    score_path,
+
+    index=False
+
+)
+
+# ------------------------------------------------------------
+# 35. Save frozen conformal registry
+# ------------------------------------------------------------
+
+registry_path = (
+
+    UNCERTAINTY_DIR
+
+    / 'Conformal_Registry.json'
+
+)
+
+registry = {
+
+    'Registry_Version':
+        '20.0',
+
+    'Created':
+        datetime.now().isoformat(),
+
+    'Primary_Models':
+        PRIMARY_MODELS,
+
+    'Primary_Probability_Scenario':
+        'Unweighted_Calibration',
+
+    'Primary_Alpha':
+        PRIMARY_ALPHA,
+
+    'Alpha_Levels':
+        ALPHA_LEVELS,
+
+    'Conformal_Methods':
+        CONFORMAL_METHODS,
+
+    'Nonconformity_Function':
+        'One_Minus_Class_Probability',
+
+    'Quantile_Rule':
+        'Ceiling_of_n_plus_1_times_1_minus_alpha',
+
+    'Threshold_Fitting':
+        'Unweighted',
+
+    'Set_Encoding': {
+
+        '0': 'Empty',
+
+        '1': 'Negative_Only',
+
+        '2': 'Positive_Only',
+
+        '3': 'Both_Classes'
+
+    },
+
+    'Source_Predictions_SHA256':
+
+        file_hash(prediction_path),
+
+    'Source_Partition_SHA256':
+
+        file_hash(source_partition_path),
+
+    'Calibration_Registry_SHA256':
+
+        file_hash(calibration_registry_path),
+
+    'Configurations':
+        conformal_registry,
+
+    'Independent_Coverage_Evaluated':
+        False,
+
+    'Temporal_Test_Access_Allowed':
+        False
+
+}
+
+save_json(
+
+    registry,
+
+    registry_path
+
+)
+
+# ------------------------------------------------------------
+# 36. Methodological notes
+# ------------------------------------------------------------
+
+notes_df = pd.DataFrame([
+
+    {
+        'Item': 'Conformal method',
+
+        'Specification':
+            'Split conformal classification using '
+            'inverse-probability nonconformity scores.'
+    },
+
+    {
+        'Item': 'Marginal conformal',
+
+        'Specification':
+            'One common threshold estimated using '
+            'all calibration participants.'
+    },
+
+    {
+        'Item': 'Mondrian conformal',
+
+        'Specification':
+            'Separate thresholds estimated within '
+            'each observed outcome class.'
+    },
+
+    {
+        'Item': 'Finite-sample quantile',
+
+        'Specification':
+            'Exact kth order statistic, with '
+            'k = ceil((n+1)*(1-alpha)).'
+    },
+
+    {
+        'Item': 'Primary significance level',
+
+        'Specification':
+            'Alpha = 0.10; target coverage = 90%.'
+    },
+
+    {
+        'Item': 'Sensitivity levels',
+
+        'Specification':
+            'Alpha = 0.01, 0.05, 0.15 and 0.20.'
+    },
+
+    {
+        'Item': 'Threshold fitting',
+
+        'Specification':
+            'Unweighted conformal thresholds for '
+            'both methods.'
+    },
+
+    {
+        'Item': 'Survey-weighted evaluation',
+
+        'Specification':
+            'Survey weights are used to calculate '
+            'descriptive coverage and efficiency, '
+            'not to estimate conformal quantiles.'
+    },
+
+    {
+        'Item': 'Weighted conformal distinction',
+
+        'Specification':
+            'Survey-weighted evaluation is not '
+            'weighted conformal prediction and '
+            'does not establish weighted coverage guarantees.'
+    },
+
+    {
+        'Item': 'Calibration-set diagnostics',
+
+        'Specification':
+            'Coverage and efficiency calculated on '
+            'the threshold-fitting partition are '
+            'in-sample diagnostics only.'
+    },
+
+    {
+        'Item': 'Exchangeability',
+
+        'Specification':
+            'Standard conformal guarantees require '
+            'appropriate exchangeability assumptions. '
+            'Survey clustering, outcome-stratified '
+            'partitioning and temporal shift may '
+            'violate these assumptions.'
+    },
+
+    {
+        'Item': 'Class imbalance',
+
+        'Specification':
+            'Mondrian conformal is included to '
+            'investigate class-specific coverage, '
+            'especially for the minority positive class.'
+    },
+
+    {
+        'Item': 'Prediction set encoding',
+
+        'Specification':
+            '0 = empty; 1 = negative only; '
+            '2 = positive only; 3 = both classes.'
+    },
+
+    {
+        'Item': 'Deferral policy',
+
+        'Specification':
+            'Both ambiguous and empty prediction '
+            'sets are treated as deferred classifications.'
+    },
+
+    {
+        'Item': 'Selective risk',
+
+        'Specification':
+            'Misclassification rate among '
+            'singleton predictions only.'
+    },
+
+    {
+        'Item': 'False-negative denominator',
+
+        'Specification':
+            'Positive participants assigned a '
+            'negative singleton divided by all '
+            'truly positive participants.'
+    },
+
+    {
+        'Item': 'Primary models',
+
+        'Specification':
+            'M2 and M4 retained without changes.'
+    },
+
+    {
+        'Item': 'Probability calibration',
+
+        'Specification':
+            'Unweighted calibration remains primary; '
+            'original and weighted probabilities '
+            'are sensitivity analyses.'
+    },
+
+    {
+        'Item': 'M5 measurement adjustment',
+
+        'Specification':
+            'M5 remains exploratory and is not '
+            'approved for temporal testing pending '
+            'laboratory harmonization review.'
+    },
+
+    {
+        'Item': 'Independent assessment',
+
+        'Specification':
+            'Independent temporal coverage assessment '
+            'is deferred until final protocol lock.'
+    },
+
+    {
+        'Item': 'Clinical interpretation',
+
+        'Specification':
+            'Singleton sets do not establish '
+            'individual diagnostic certainty. '
+            'The outcome is observed albuminuria, '
+            'not confirmed chronic kidney disease.'
+    },
+
+    {
+        'Item': 'Temporal test',
+
+        'Specification':
+            '2021-2023 data not accessed.'
+    }
+
+])
+
+# ------------------------------------------------------------
+# 37. Save Excel and CSV reports
+# ------------------------------------------------------------
+
+reports = {
+
+    'Conformal_Thresholds':
+        threshold_df,
+
+    'All_Conformal_Results':
+        metrics_df,
+
+    'Primary_Results':
+        primary_results_df,
+
+    'Marginal_vs_Mondrian':
+        method_comparison_df,
+
+    'Calibration_Effect':
+        calibration_comparison_df,
+
+    'Nonconformity_Summary':
+        score_summary_df,
+
+    'Class_Set_Composition':
+        class_composition_df,
+
+    'Coverage_Audit':
+        coverage_audit_df,
+
+    'Nesting_Audit':
+        nesting_audit_df,
+
+    'Weight_Summary':
+        weight_summary_df,
+
+    'Methodological_Notes':
+        notes_df
+
+}
+
+report_path = (
+
+    REPORT_DIR
+
+    / '20_Conformal_Prediction.xlsx'
+
+)
+
+with pd.ExcelWriter(
+
+    report_path,
+
+    engine='openpyxl'
+
+) as writer:
+
+    for name, table in reports.items():
+
+        table.to_excel(
+
+            writer,
+
+            sheet_name=name,
+
+            index=False
+
+        )
+
+        table.to_csv(
+
+            REPORT_DIR
+
+            / f'Cell20_{name}.csv',
+
+            index=False
+
+        )
+
+# ------------------------------------------------------------
+# 38. Save checkpoint
+# ------------------------------------------------------------
+
+checkpoint = {
+
+    'Stage':
+        'Cell_20_Conformal_Prediction',
+
+    'Status':
+        'Completed_Pending_Review',
+
+    'Execution_Date':
+        datetime.now().isoformat(),
+
+    'Calibration_N':
+        len(y),
+
+    'Negative_Cases':
+        int((y == 0).sum()),
+
+    'Positive_Cases':
+        int((y == 1).sum()),
+
+    'Models':
+        len(MODEL_IDS),
+
+    'Probability_Scenarios':
+        len(PROBABILITY_SCENARIOS),
+
+    'Conformal_Methods':
+        len(CONFORMAL_METHODS),
+
+    'Alpha_Levels':
+        len(ALPHA_LEVELS),
+
+    'Primary_Alpha':
+        PRIMARY_ALPHA,
+
+    'Total_Conformal_Configurations':
+        len(threshold_df),
+
+    'Total_Evaluation_Records':
+        len(metrics_df),
+
+    'All_Unit_Tests_Passed':
+        True,
+
+    'All_Integrity_Checks_Passed':
+        True,
+
+    'All_Calibration_Properties_Passed':
+        True,
+
+    'All_Nesting_Checks_Passed':
+        True,
+
+    'Conformal_Calibration_Performed':
+        True,
+
+    'Threshold_Fitting':
+        'Unweighted',
+
+    'Conformal_Registry_SHA256':
+
+        file_hash(registry_path),
+
+    'Conformal_Predictions_SHA256':
+
+        file_hash(conformal_prediction_path),
+
+    'Nonconformity_Scores_SHA256':
+
+        file_hash(score_path),
+
+    'Base_Models_Retrained':
+        False,
+
+    'Calibrators_Refitted':
+        False,
+
+    'Model_Selection_Changed':
+        False,
+
+    'Calibration_Selection_Changed':
+        False,
+
+    'Independent_Coverage_Evaluated':
+        False,
+
+    'Temporal_Test_Loaded':
+        False,
+
+    'Temporal_Test_Access_Allowed':
+        False,
+
+    'Final_Protocol_Locked':
+        False
+
+}
+
+save_json(
+
+    checkpoint,
+
+    CHECKPOINT_DIR
+
+    / 'Cell_20_Checkpoint.json'
+
+)
+
+# ------------------------------------------------------------
+# 39. Display final results
+# ------------------------------------------------------------
+
+print("\n" + "=" * 70)
+
+print("CONFORMAL PREDICTION SUMMARY")
+
+print("=" * 70)
+
+for key, value in checkpoint.items():
+
+    print(f"{key}: {value}")
+
+print("\nPRIMARY CONFORMAL THRESHOLDS")
+
+display(
+
+    threshold_df.loc[
+
+        threshold_df['Model_ID'].isin(
+            PRIMARY_MODELS
+        )
+
+        & threshold_df[
+            'Probability_Scenario'
+        ].eq('Unweighted_Calibration')
+
+        & np.isclose(
+
+            threshold_df['Alpha'],
+
+            PRIMARY_ALPHA
+
+        ),
+
+        [
+
+            'Model_ID',
+
+            'Method',
+
+            'Alpha',
+
+            'Q0',
+
+            'Q1',
+
+            'Calibration_N0',
+
+            'Calibration_N1'
+
+        ]
+
+    ].round(6)
+
+)
+
+print("\nPRIMARY COVERAGE RESULTS")
+
+display(
+
+    primary_results_df[[
+
+        'Model_ID',
+
+        'Conformal_Method',
+
+        'Evaluation',
+
+        'Target_Coverage',
+
+        'Empirical_Coverage',
+
+        'Negative_Class_Coverage',
+
+        'Positive_Class_Coverage',
+
+        'Class_Coverage_Gap'
+
+    ]].round(6)
+
+)
+
+print("\nPRIMARY EFFICIENCY RESULTS")
+
+display(
+
+    primary_results_df[[
+
+        'Model_ID',
+
+        'Conformal_Method',
+
+        'Evaluation',
+
+        'Average_Set_Size',
+
+        'Singleton_Rate',
+
+        'Ambiguous_Set_Rate',
+
+        'Empty_Set_Rate',
+
+        'Deferral_Rate',
+
+        'Selective_Risk'
+
+    ]].round(6)
+
+)
+
+print("\nPRIMARY SCREENING DIAGNOSTICS")
+
+display(
+
+    primary_results_df[[
+
+        'Model_ID',
+
+        'Conformal_Method',
+
+        'Evaluation',
+
+        'False_Negative_Rate_All_Positive',
+
+        'False_Positive_Rate_All_Negative',
+
+        'NPV_Among_Negative_Singletons',
+
+        'PPV_Among_Positive_Singletons',
+
+        'Positive_Class_Deferral_Rate',
+
+        'Negative_Class_Deferral_Rate'
+
+    ]].round(6)
+
+)
+
+print(f"\n[OK] Excel report:\n{report_path}")
+
+print(f"\n[OK] Conformal registry:\n{registry_path}")
+
+print(
+
+    f"\n[OK] Participant-level predictions:"
+
+    f"\n{conformal_prediction_path}"
+
+)
+
+print(f"\n[OK] Nonconformity scores:\n{score_path}")
+
+print("\nCell 20 completed successfully.")
+
+print(
+
+    "\nIMPORTANT: All coverage results are "
+
+    "calibration-set diagnostics."
+
+)
+
+print(
+
+    "\nIndependent temporal coverage "
+
+    "has not yet been evaluated."
+
+)
+
+print("\nTemporal test remains reserved.")

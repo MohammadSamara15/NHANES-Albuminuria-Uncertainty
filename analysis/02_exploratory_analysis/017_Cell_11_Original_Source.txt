@@ -1,0 +1,1269 @@
+# ============================================================
+# Cell 11: Exploratory Data Analysis and Statistical
+# Characterization
+# ============================================================
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import json
+
+from pathlib import Path
+from datetime import datetime
+from IPython.display import display
+
+from scipy.stats import (
+    mannwhitneyu,
+    chi2_contingency
+)
+
+from statsmodels.stats.multitest import multipletests
+from statsmodels.stats.outliers_influence import (
+    variance_inflation_factor
+)
+
+# ------------------------------------------------------------
+# 1. Project directories
+# ------------------------------------------------------------
+
+BASE_DIR = Path('/content/drive/MyDrive/NHANES_Research')
+
+INPUT_DIR = (
+    BASE_DIR / '02_Processed_Data' / 'Analytical_Cohorts'
+)
+
+HARMONIZATION_DIR = (
+    BASE_DIR / '07_Results' / 'Data_Harmonization'
+)
+
+REPORT_DIR = BASE_DIR / '07_Results' / 'Exploratory_Analysis'
+
+FIGURE_DIR = BASE_DIR / '08_Figures' / 'Exploratory_Analysis'
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+for directory in [
+    REPORT_DIR,
+    FIGURE_DIR,
+    CHECKPOINT_DIR
+]:
+    directory.mkdir(parents=True, exist_ok=True)
+
+# ------------------------------------------------------------
+# 2. Load development and validation datasets only
+# ------------------------------------------------------------
+
+development = pd.read_parquet(
+    INPUT_DIR / 'Development.parquet'
+)
+
+validation = pd.read_parquet(
+    INPUT_DIR / 'Validation_Calibration.parquet'
+)
+
+assert len(development) == 5347
+assert len(validation) == 8319
+
+df = pd.concat(
+    [development, validation],
+    ignore_index=True
+)
+
+with open(
+    HARMONIZATION_DIR / 'Feature_Sets.json'
+) as f:
+    feature_sets = json.load(f)
+
+master = pd.read_csv(
+    HARMONIZATION_DIR / 'Master_Dictionary.csv'
+)
+
+features = feature_sets['Set_C']
+
+TARGET = 'Albuminuria'
+
+assert len(features) == 40
+assert TARGET not in features
+assert df[TARGET].notna().all()
+assert set(df[TARGET].unique()) == {0, 1}
+
+assert not df['NHANES_Cycle'].eq(
+    '2021-2023'
+).any()
+
+print(f"Development participants: {len(development):,}")
+print(f"Validation participants: {len(validation):,}")
+print(f"Total participants: {len(df):,}")
+
+# ------------------------------------------------------------
+# 3. Identify variable types
+# ------------------------------------------------------------
+
+type_map = (
+    master[['Harmonized_Name', 'Data_Type']]
+    .drop_duplicates()
+    .set_index('Harmonized_Name')['Data_Type']
+    .astype(str)
+    .str.strip()
+    .str.lower()
+    .to_dict()
+)
+
+categorical_features = [
+
+    feature for feature in features
+
+    if type_map.get(feature) in [
+        'categorical',
+        'binary',
+        'ordinal',
+        'nominal'
+    ]
+
+]
+
+continuous_features = [
+
+    feature for feature in features
+
+    if feature not in categorical_features
+
+]
+
+type_audit = pd.DataFrame({
+
+    'Variable': features,
+
+    'Dictionary_Type': [
+        type_map.get(feature, 'Unknown')
+        for feature in features
+    ],
+
+    'Analysis_Type': [
+        'Categorical'
+        if feature in categorical_features
+        else 'Continuous'
+        for feature in features
+    ]
+
+})
+
+print("\nVARIABLE TYPE AUDIT")
+display(type_audit)
+
+assert not type_audit[
+    'Dictionary_Type'
+].eq('Unknown').any()
+
+# ------------------------------------------------------------
+# 4. Helper functions
+# ------------------------------------------------------------
+
+def continuous_smd(x1, x0):
+
+    x1 = x1.dropna()
+    x0 = x0.dropna()
+
+    if len(x1) < 2 or len(x0) < 2:
+        return np.nan
+
+    denominator = np.sqrt(
+        (x1.var(ddof=1) + x0.var(ddof=1)) / 2
+    )
+
+    difference = x1.mean() - x0.mean()
+
+    if denominator == 0:
+        return 0.0 if difference == 0 else np.nan
+
+    return difference / denominator
+
+
+def descriptive_summary(series):
+
+    valid = series.dropna()
+
+    return {
+
+        'Total_N': len(series),
+
+        'Valid_N': len(valid),
+
+        'Missing_N': series.isna().sum(),
+
+        'Missing_Pct': 100 * series.isna().mean(),
+
+        'Mean': valid.mean(),
+
+        'SD': valid.std(),
+
+        'Median': valid.median(),
+
+        'Q1': valid.quantile(0.25),
+
+        'Q3': valid.quantile(0.75),
+
+        'IQR': (
+            valid.quantile(0.75)
+            - valid.quantile(0.25)
+        ),
+
+        'Minimum': valid.min(),
+
+        'Maximum': valid.max(),
+
+        'Skewness': valid.skew()
+
+    }
+
+
+def format_median_iqr(series):
+
+    series = series.dropna()
+
+    if series.empty:
+        return 'NA'
+
+    return (
+        f"{series.median():.2f} "
+        f"[{series.quantile(0.25):.2f}, "
+        f"{series.quantile(0.75):.2f}]"
+    )
+
+
+def format_mean_sd(series):
+
+    series = series.dropna()
+
+    if series.empty:
+        return 'NA'
+
+    return (
+        f"{series.mean():.2f} "
+        f"({series.std():.2f})"
+    )
+
+
+def cramers_v(table, chi_square):
+
+    n = table.to_numpy().sum()
+
+    r, c = table.shape
+
+    denominator = n * min(r - 1, c - 1)
+
+    if denominator <= 0:
+        return np.nan
+
+    return np.sqrt(chi_square / denominator)
+
+# ------------------------------------------------------------
+# 5. Descriptive statistics: continuous predictors
+# ------------------------------------------------------------
+
+continuous_records = []
+
+for cycle, group in df.groupby('NHANES_Cycle'):
+
+    populations = {
+
+        'Overall': group,
+
+        'No_Albuminuria': group.loc[
+            group[TARGET] == 0
+        ],
+
+        'Albuminuria': group.loc[
+            group[TARGET] == 1
+        ]
+
+    }
+
+    for population, subset in populations.items():
+
+        for feature in continuous_features:
+
+            record = {
+
+                'Cycle': cycle,
+
+                'Population': population,
+
+                'Variable': feature
+
+            }
+
+            record.update(
+                descriptive_summary(subset[feature])
+            )
+
+            continuous_records.append(record)
+
+continuous_summary_df = pd.DataFrame(
+    continuous_records
+)
+
+# ------------------------------------------------------------
+# 6. Descriptive statistics: categorical predictors
+# ------------------------------------------------------------
+
+categorical_records = []
+
+for cycle, group in df.groupby('NHANES_Cycle'):
+
+    populations = {
+
+        'Overall': group,
+
+        'No_Albuminuria': group.loc[
+            group[TARGET] == 0
+        ],
+
+        'Albuminuria': group.loc[
+            group[TARGET] == 1
+        ]
+
+    }
+
+    for population, subset in populations.items():
+
+        for feature in categorical_features:
+
+            series = subset[feature]
+
+            valid = series.dropna()
+
+            for category, count in (
+                valid.value_counts().sort_index().items()
+            ):
+
+                categorical_records.append({
+
+                    'Cycle': cycle,
+
+                    'Population': population,
+
+                    'Variable': feature,
+
+                    'Category': category,
+
+                    'Frequency': int(count),
+
+                    'Valid_N': len(valid),
+
+                    'Percentage':
+                        100 * count / len(valid),
+
+                    'Missing_N':
+                        series.isna().sum()
+
+                })
+
+categorical_summary_df = pd.DataFrame(
+    categorical_records
+)
+
+# ------------------------------------------------------------
+# 7. Univariate statistical comparisons
+# ------------------------------------------------------------
+
+test_records = []
+
+for cycle, group in df.groupby('NHANES_Cycle'):
+
+    negative = group.loc[group[TARGET] == 0]
+    positive = group.loc[group[TARGET] == 1]
+
+    # Continuous predictors
+
+    for feature in continuous_features:
+
+        x0 = negative[feature].dropna()
+        x1 = positive[feature].dropna()
+
+        if len(x0) < 2 or len(x1) < 2:
+            continue
+
+        u_stat, p_value = mannwhitneyu(
+
+            x1,
+            x0,
+
+            alternative='two-sided',
+            method='asymptotic'
+
+        )
+
+        rank_biserial = (
+            2 * u_stat / (len(x1) * len(x0)) - 1
+        )
+
+        smd = continuous_smd(x1, x0)
+
+        test_records.append({
+
+            'Cycle': cycle,
+
+            'Variable': feature,
+
+            'Variable_Type': 'Continuous',
+
+            'Test': 'Mann-Whitney U',
+
+            'Statistic': u_stat,
+
+            'P_Value': p_value,
+
+            'Effect_Size_Type': 'Rank-Biserial',
+
+            'Effect_Size': rank_biserial,
+
+            'Absolute_Effect_Size':
+                abs(rank_biserial),
+
+            'SMD': smd,
+
+            'Negative_Valid_N': len(x0),
+
+            'Positive_Valid_N': len(x1),
+
+            'Sparse_Expected_Cells': False
+
+        })
+
+    # Categorical predictors
+
+    for feature in categorical_features:
+
+        table = pd.crosstab(
+            group[feature],
+            group[TARGET]
+        )
+
+        if table.shape[0] < 2 or table.shape[1] < 2:
+            continue
+
+        chi2, p_value, dof, expected = (
+            chi2_contingency(
+                table,
+                correction=False
+            )
+        )
+
+        sparse = bool(
+
+            (expected < 1).any()
+
+            or (expected < 5).mean() > 0.20
+
+        )
+
+        effect = cramers_v(table, chi2)
+
+        test_records.append({
+
+            'Cycle': cycle,
+
+            'Variable': feature,
+
+            'Variable_Type': 'Categorical',
+
+            'Test': 'Chi-square',
+
+            'Statistic': chi2,
+
+            'P_Value': p_value,
+
+            'Effect_Size_Type': 'Cramers V',
+
+            'Effect_Size': effect,
+
+            'Absolute_Effect_Size': abs(effect),
+
+            'SMD': np.nan,
+
+            'Negative_Valid_N': int(table[0].sum()),
+
+            'Positive_Valid_N': int(table[1].sum()),
+
+            'Sparse_Expected_Cells': sparse
+
+        })
+
+tests_df = pd.DataFrame(test_records)
+
+# ------------------------------------------------------------
+# 8. Multiple testing correction
+# ------------------------------------------------------------
+#
+# Benjamini-Hochberg correction within each cycle.
+# Sparse chi-square tests are flagged and excluded
+# from formal FDR decisions pending further review.
+# ------------------------------------------------------------
+
+tests_df['FDR_Adjusted_P'] = np.nan
+
+tests_df['Significant_FDR_05'] = pd.Series(
+    pd.NA,
+    index=tests_df.index,
+    dtype='boolean'
+)
+
+for cycle, group in tests_df.groupby('Cycle'):
+
+    eligible = group.loc[
+
+        group['P_Value'].notna()
+
+        & ~group['Sparse_Expected_Cells']
+
+    ]
+
+    if eligible.empty:
+        continue
+
+    reject, adjusted, _, _ = multipletests(
+
+        eligible['P_Value'],
+
+        alpha=0.05,
+
+        method='fdr_bh'
+
+    )
+
+    tests_df.loc[
+        eligible.index,
+        'FDR_Adjusted_P'
+    ] = adjusted
+
+    tests_df.loc[
+        eligible.index,
+        'Significant_FDR_05'
+    ] = reject
+
+# ------------------------------------------------------------
+# 9. Construct preliminary Table 1
+# ------------------------------------------------------------
+
+table1_records = []
+
+for cycle, group in df.groupby('NHANES_Cycle'):
+
+    negative = group.loc[group[TARGET] == 0]
+    positive = group.loc[group[TARGET] == 1]
+
+    for feature in continuous_features:
+
+        result = tests_df.loc[
+
+            tests_df['Cycle'].eq(cycle)
+
+            & tests_df['Variable'].eq(feature)
+
+        ]
+
+        result = (
+            result.iloc[0]
+            if not result.empty
+            else {}
+        )
+
+        table1_records.append({
+
+            'Cycle': cycle,
+
+            'Variable': feature,
+
+            'Category': 'Median [Q1, Q3]',
+
+            'Overall':
+                format_median_iqr(group[feature]),
+
+            'No_Albuminuria':
+                format_median_iqr(negative[feature]),
+
+            'Albuminuria':
+                format_median_iqr(positive[feature]),
+
+            'Overall_Mean_SD':
+                format_mean_sd(group[feature]),
+
+            'Missing_N':
+                group[feature].isna().sum(),
+
+            'P_Value':
+                result.get('P_Value', np.nan),
+
+            'FDR_Adjusted_P':
+                result.get('FDR_Adjusted_P', np.nan),
+
+            'Effect_Size':
+                result.get('Effect_Size', np.nan),
+
+            'Effect_Size_Type':
+                'Rank-Biserial'
+
+        })
+
+    for feature in categorical_features:
+
+        categories = sorted(
+            group[feature].dropna().unique()
+        )
+
+        result = tests_df.loc[
+
+            tests_df['Cycle'].eq(cycle)
+
+            & tests_df['Variable'].eq(feature)
+
+        ]
+
+        result = (
+            result.iloc[0]
+            if not result.empty
+            else {}
+        )
+
+        for i, category in enumerate(categories):
+
+            def format_category(series):
+
+                valid = series.dropna()
+
+                if valid.empty:
+                    return 'NA'
+
+                n = valid.eq(category).sum()
+
+                return (
+                    f"{n} "
+                    f"({100*n/len(valid):.2f}%)"
+                )
+
+            table1_records.append({
+
+                'Cycle': cycle,
+
+                'Variable': feature,
+
+                'Category': str(category),
+
+                'Overall':
+                    format_category(group[feature]),
+
+                'No_Albuminuria':
+                    format_category(negative[feature]),
+
+                'Albuminuria':
+                    format_category(positive[feature]),
+
+                'Overall_Mean_SD': None,
+
+                'Missing_N':
+                    group[feature].isna().sum()
+                    if i == 0 else None,
+
+                'P_Value':
+                    result.get('P_Value', np.nan)
+                    if i == 0 else np.nan,
+
+                'FDR_Adjusted_P':
+                    result.get('FDR_Adjusted_P', np.nan)
+                    if i == 0 else np.nan,
+
+                'Effect_Size':
+                    result.get('Effect_Size', np.nan)
+                    if i == 0 else np.nan,
+
+                'Effect_Size_Type':
+                    'Cramers V' if i == 0 else None
+
+            })
+
+table1_df = pd.DataFrame(table1_records)
+
+# ------------------------------------------------------------
+# 10. Spearman correlation analysis
+# ------------------------------------------------------------
+#
+# Development data only for redundancy assessment.
+# No predictor is removed automatically.
+# ------------------------------------------------------------
+
+correlation = development[
+    continuous_features
+].corr(
+    method='spearman',
+    min_periods=30
+)
+
+high_correlation_records = []
+
+for i, feature1 in enumerate(continuous_features):
+
+    for feature2 in continuous_features[i+1:]:
+
+        rho = correlation.loc[feature1, feature2]
+
+        if pd.notna(rho) and abs(rho) >= 0.80:
+
+            paired_n = development[
+                [feature1, feature2]
+            ].dropna().shape[0]
+
+            high_correlation_records.append({
+
+                'Variable_1': feature1,
+
+                'Variable_2': feature2,
+
+                'Spearman_Rho': rho,
+
+                'Absolute_Rho': abs(rho),
+
+                'Paired_N': paired_n
+
+            })
+
+high_correlation_df = pd.DataFrame(
+
+    high_correlation_records,
+
+    columns=[
+        'Variable_1',
+        'Variable_2',
+        'Spearman_Rho',
+        'Absolute_Rho',
+        'Paired_N'
+    ]
+
+).sort_values(
+    'Absolute_Rho',
+    ascending=False
+)
+
+# ------------------------------------------------------------
+# 11. Variance Inflation Factor (VIF)
+# ------------------------------------------------------------
+#
+# Exploratory VIF for continuous predictors only.
+# Complete-case development data.
+# Standardization here is diagnostic only.
+# ------------------------------------------------------------
+
+vif_data = development[
+    continuous_features
+].dropna().copy()
+
+nonconstant = vif_data.columns[
+    vif_data.std(ddof=0) > 0
+].tolist()
+
+vif_records = []
+
+if len(vif_data) > len(nonconstant) + 1:
+
+    standardized = (
+
+        vif_data[nonconstant]
+
+        - vif_data[nonconstant].mean()
+
+    ) / vif_data[nonconstant].std(ddof=0)
+
+    design = np.column_stack([
+
+        np.ones(len(standardized)),
+
+        standardized.to_numpy()
+
+    ])
+
+    for i, feature in enumerate(
+        nonconstant,
+        start=1
+    ):
+
+        vif = variance_inflation_factor(
+            design,
+            i
+        )
+
+        vif_records.append({
+
+            'Variable': feature,
+
+            'VIF': vif,
+
+            'Complete_Case_N': len(vif_data),
+
+            'VIF_Above_5': vif > 5,
+
+            'VIF_Above_10': vif > 10
+
+        })
+
+vif_df = pd.DataFrame(
+
+    vif_records,
+
+    columns=[
+        'Variable',
+        'VIF',
+        'Complete_Case_N',
+        'VIF_Above_5',
+        'VIF_Above_10'
+    ]
+
+).sort_values(
+    'VIF',
+    ascending=False
+)
+
+# ------------------------------------------------------------
+# 12. Correlation heatmap
+# ------------------------------------------------------------
+
+fig, ax = plt.subplots(figsize=(15, 13))
+
+image = ax.imshow(
+
+    correlation.values,
+
+    cmap='coolwarm',
+
+    vmin=-1,
+
+    vmax=1
+
+)
+
+ax.set_xticks(range(len(correlation.columns)))
+
+ax.set_xticklabels(
+    correlation.columns,
+    rotation=90,
+    fontsize=8
+)
+
+ax.set_yticks(range(len(correlation.index)))
+
+ax.set_yticklabels(
+    correlation.index,
+    fontsize=8
+)
+
+fig.colorbar(
+    image,
+    ax=ax,
+    label='Spearman correlation'
+)
+
+ax.set_title(
+    'Continuous Predictor Correlations: Development Cohort'
+)
+
+plt.tight_layout()
+
+for extension in ['png', 'pdf']:
+
+    fig.savefig(
+
+        FIGURE_DIR /
+        f'01_Spearman_Correlation.{extension}',
+
+        dpi=300,
+
+        bbox_inches='tight'
+
+    )
+
+plt.show()
+plt.close(fig)
+
+# ------------------------------------------------------------
+# 13. Effect size plots
+# ------------------------------------------------------------
+
+for cycle, group in tests_df.groupby('Cycle'):
+
+    # Plot continuous effect sizes separately
+    # from categorical effect sizes.
+
+    for effect_type, subset in group.groupby(
+        'Effect_Size_Type'
+    ):
+
+        plot_df = subset.dropna(
+            subset=['Absolute_Effect_Size']
+        ).sort_values(
+            'Absolute_Effect_Size'
+        ).tail(15)
+
+        fig, ax = plt.subplots(figsize=(9, 7))
+
+        ax.barh(
+
+            plot_df['Variable'],
+
+            plot_df['Absolute_Effect_Size'],
+
+            color='steelblue'
+
+        )
+
+        ax.set_xlabel(
+            f'Absolute effect size ({effect_type})'
+        )
+
+        ax.set_title(
+            f'Univariate Associations: {cycle}'
+        )
+
+        ax.grid(axis='x', alpha=0.25)
+
+        plt.tight_layout()
+
+        safe_name = effect_type.replace(
+            ' ', '_'
+        )
+
+        for extension in ['png', 'pdf']:
+
+            fig.savefig(
+
+                FIGURE_DIR /
+                f'02_Effect_Size_{cycle}_{safe_name}.{extension}',
+
+                dpi=300,
+
+                bbox_inches='tight'
+
+            )
+
+        plt.show()
+        plt.close(fig)
+
+# ------------------------------------------------------------
+# 14. Generate predictor distribution plots
+# ------------------------------------------------------------
+
+selected_plot_features = [
+
+    'Age',
+
+    'BMI',
+
+    'Serum_Creatinine',
+
+    'BUN',
+
+    'Serum_Albumin',
+
+    'hsCRP'
+
+]
+
+for feature in selected_plot_features:
+
+    if feature not in continuous_features:
+        continue
+
+    fig, axes = plt.subplots(
+        1, 2,
+        figsize=(12, 5)
+    )
+
+    for ax, (cycle, group) in zip(
+
+        axes,
+
+        df.groupby('NHANES_Cycle')
+
+    ):
+
+        negative = group.loc[
+            group[TARGET] == 0,
+            feature
+        ].dropna()
+
+        positive = group.loc[
+            group[TARGET] == 1,
+            feature
+        ].dropna()
+
+        if negative.empty or positive.empty:
+            continue
+
+        ax.boxplot(
+
+            [negative, positive],
+
+            showfliers=False
+
+        )
+
+        ax.set_xticks([1, 2])
+
+        ax.set_xticklabels([
+
+            'No albuminuria',
+
+            'Albuminuria'
+
+        ])
+
+        ax.set_title(cycle)
+
+        ax.set_ylabel(feature)
+
+        ax.grid(axis='y', alpha=0.2)
+
+    fig.suptitle(
+        f'Distribution of {feature} by Outcome'
+    )
+
+    plt.tight_layout()
+
+    for extension in ['png', 'pdf']:
+
+        fig.savefig(
+
+            FIGURE_DIR /
+            f'03_Distribution_{feature}.{extension}',
+
+            dpi=300,
+
+            bbox_inches='tight'
+
+        )
+
+    plt.show()
+    plt.close(fig)
+
+# ------------------------------------------------------------
+# 15. Save all reports
+# ------------------------------------------------------------
+
+reports = {
+
+    'Variable_Types': type_audit,
+
+    'Continuous_Descriptive':
+        continuous_summary_df,
+
+    'Categorical_Descriptive':
+        categorical_summary_df,
+
+    'Statistical_Tests':
+        tests_df,
+
+    'Table_1':
+        table1_df,
+
+    'High_Correlations':
+        high_correlation_df,
+
+    'VIF':
+        vif_df,
+
+    'Sparse_ChiSquare_Tests':
+        tests_df.loc[
+            tests_df['Sparse_Expected_Cells']
+        ]
+
+}
+
+report_path = (
+
+    REPORT_DIR /
+    '11_Exploratory_Data_Analysis.xlsx'
+
+)
+
+with pd.ExcelWriter(
+
+    report_path,
+
+    engine='openpyxl'
+
+) as writer:
+
+    for name, table in reports.items():
+
+        table.to_excel(
+
+            writer,
+
+            sheet_name=name,
+
+            index=False
+
+        )
+
+        table.to_csv(
+
+            REPORT_DIR / f'{name}.csv',
+
+            index=False
+
+        )
+
+    correlation.to_excel(
+
+        writer,
+
+        sheet_name='Spearman_Correlation'
+
+    )
+
+correlation.to_csv(
+
+    REPORT_DIR / 'Spearman_Correlation.csv'
+
+)
+
+# ------------------------------------------------------------
+# 16. Save checkpoint
+# ------------------------------------------------------------
+
+checkpoint = {
+
+    'Stage':
+        'Cell_11_Exploratory_Data_Analysis',
+
+    'Status':
+        'Completed_Pending_Interpretation',
+
+    'Execution_Date':
+        datetime.now().isoformat(),
+
+    'Participants_Analyzed':
+        len(df),
+
+    'Development_N':
+        len(development),
+
+    'Validation_N':
+        len(validation),
+
+    'Candidate_Predictors':
+        len(features),
+
+    'Continuous_Predictors':
+        len(continuous_features),
+
+    'Categorical_Predictors':
+        len(categorical_features),
+
+    'Statistical_Tests':
+        len(tests_df),
+
+    'Significant_FDR_Tests':
+        int(tests_df['Significant_FDR_05'].sum()),
+
+    'Sparse_ChiSquare_Tests':
+        int(tests_df['Sparse_Expected_Cells'].sum()),
+
+    'High_Correlation_Pairs':
+        len(high_correlation_df),
+
+    'VIF_Complete_Case_N':
+        len(vif_data),
+
+    'Temporal_Test_Loaded':
+        False,
+
+    'Feature_Selection_Performed':
+        False,
+
+    'Survey_Weighting_Applied':
+        False,
+
+    'Main_Dataset_Modified':
+        False,
+
+    'Predictor_Imputation_Performed':
+        False,
+
+    'Final_Semantic_Approval':
+        False
+
+}
+
+with open(
+
+    CHECKPOINT_DIR / 'Cell_11_Checkpoint.json',
+
+    'w'
+
+) as f:
+
+    json.dump(checkpoint, f, indent=4)
+
+# ------------------------------------------------------------
+# 17. Display results
+# ------------------------------------------------------------
+
+print("\n" + "=" * 70)
+print("EXPLORATORY DATA ANALYSIS SUMMARY")
+print("=" * 70)
+
+for key, value in checkpoint.items():
+    print(f"{key}: {value}")
+
+print("\nSTATISTICAL TEST SUMMARY")
+
+display(
+
+    tests_df.groupby('Cycle').agg(
+
+        Tests=('Variable', 'count'),
+
+        Significant_FDR=(
+            'Significant_FDR_05', 'sum'
+        ),
+
+        Sparse_Tests=(
+            'Sparse_Expected_Cells', 'sum'
+        )
+
+    )
+
+)
+
+print("\nTOP CONTINUOUS ASSOCIATIONS")
+
+display(
+
+    tests_df.loc[
+        tests_df['Variable_Type'] == 'Continuous'
+    ]
+
+    .sort_values(
+        'Absolute_Effect_Size',
+        ascending=False
+    )
+
+    .groupby('Cycle')
+    .head(10)
+    .round(4)
+
+)
+
+print("\nHIGHLY CORRELATED PREDICTORS")
+display(high_correlation_df.round(4))
+
+print("\nVARIANCE INFLATION FACTORS")
+display(vif_df.round(4))
+
+print("\nPRELIMINARY TABLE 1")
+display(table1_df.head(30))
+
+print(f"\n[OK] Report saved to:\n{report_path}")
+
+print(f"\n[OK] Figures saved to:\n{FIGURE_DIR}")
+
+print("\nCell 11 completed.")

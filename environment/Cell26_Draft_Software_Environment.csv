@@ -1,0 +1,13 @@
+Package,Version
+Python,"3.13.18 (main, Oct 26 2026, 15:28:15) [GCC 13.3.0]"
+Platform,Linux-6.6.159+-x86_64-with-glibc2.39
+NumPy,2.4.6
+Pandas,2.2.3
+Scikit_Learn,1.6.1
+Joblib,1.6.0
+XGBoost,3.4.1
+LightGBM,4.6.0
+SHAP,0.54.1
+SciPy,1.16.3
+PyArrow,23.0.1
+OpenPyXL,3.1.5

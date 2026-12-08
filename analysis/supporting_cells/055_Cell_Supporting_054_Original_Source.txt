@@ -1,0 +1,1392 @@
+
+# ============================================================
+# 22. FINAL VALIDATION — CORRECTED VERSION
+# ============================================================
+
+print("\nSTEP 13 — Final validation")
+
+VERSION = "28.1.1"
+
+NUMERICAL_TOLERANCE = 1e-10
+
+rate_columns = [
+    "Referral_Rate",
+    "Sensitivity",
+    "Specificity"
+]
+
+numerical_correction_records = []
+
+# ------------------------------------------------------------
+# 22A. Correct negligible floating-point boundary errors
+# ------------------------------------------------------------
+
+print("\nChecking floating-point precision...")
+
+for col in rate_columns:
+
+    values = policy_df[col].to_numpy(dtype=float)
+
+    serious_error = (
+        ~np.isfinite(values)
+        | (values < -NUMERICAL_TOLERANCE)
+        | (values > 1 + NUMERICAL_TOLERANCE)
+    )
+
+    if serious_error.any():
+
+        print(
+            policy_df.loc[
+                serious_error,
+                [
+                    "Configuration_ID",
+                    "Policy",
+                    col
+                ]
+            ].to_string(index=False)
+        )
+
+        raise RuntimeError(
+            f"Substantive numerical error detected in {col}"
+        )
+
+    invalid = (
+        (values < 0)
+        | (values > 1)
+    )
+
+    corrected_n = int(invalid.sum())
+
+    corrected_values = np.clip(
+        values, 0, 1
+    )
+
+    maximum_correction = float(
+        np.max(
+            np.abs(corrected_values - values)
+        )
+    )
+
+    numerical_correction_records.append({
+        "Metric": col,
+        "Corrected_Values": corrected_n,
+        "Minimum_Before": float(values.min()),
+        "Maximum_Before": float(values.max()),
+        "Minimum_After": float(corrected_values.min()),
+        "Maximum_After": float(corrected_values.max()),
+        "Maximum_Absolute_Correction": maximum_correction,
+        "Numerical_Tolerance": NUMERICAL_TOLERANCE,
+        "Correction_Type": "Floating_Point_Precision"
+    })
+
+    policy_df[col] = corrected_values
+
+    print(
+        f"{col}: {corrected_n} values corrected; "
+        f"maximum correction = {maximum_correction:.3e}"
+    )
+
+numerical_correction_df = pd.DataFrame(
+    numerical_correction_records
+)
+
+# Preserve the previous failed check as a superseded record
+# rather than deleting the audit history.
+
+boundary_check_names = [
+    "All referral rates within bounds",
+    "All sensitivity values within bounds",
+    "All specificity values within bounds"
+]
+
+for record in checks:
+
+    if (
+        record["Check"] in boundary_check_names
+        and record["Status"] == "FAIL"
+    ):
+
+        record["Status"] = "SUPERSEDED"
+
+        record["Details"] = (
+            "Previous strict boundary check superseded "
+            "after verified floating-point correction."
+        )
+
+# ------------------------------------------------------------
+# 22B. Synchronize stored policy metrics
+# ------------------------------------------------------------
+
+for _, row in policy_df.iterrows():
+
+    key = (
+        row["Configuration_ID"],
+        row["Policy"]
+    )
+
+    if key in policy_store:
+
+        for col in rate_columns:
+
+            policy_store[key]["Metrics"][col] = float(
+                row[col]
+            )
+
+# Rebuild paired point-estimate comparisons so they remain
+# consistent with the corrected policy table.
+
+for record in comparison_records:
+
+    cid = record["Configuration_ID"]
+
+    alternative_name = record[
+        "Alternative_Policy"
+    ]
+
+    reference_name = record[
+        "Reference_Policy"
+    ]
+
+    metric = record["Metric"]
+
+    alternative_value = policy_store[
+        (cid, alternative_name)
+    ]["Metrics"][metric]
+
+    reference_value = policy_store[
+        (cid, reference_name)
+    ]["Metrics"][metric]
+
+    record["Alternative_Value"] = alternative_value
+
+    record["Reference_Value"] = reference_value
+
+    record[
+        "Difference_Alternative_Minus_Conformal"
+    ] = alternative_value - reference_value
+
+comparison_df = pd.DataFrame(
+    comparison_records
+)
+
+# Synchronize fixed-policy bootstrap point estimates.
+# Bootstrap replicates and confidence intervals remain unchanged.
+
+for record in bootstrap_records:
+
+    cid = record["Configuration_ID"]
+
+    policy = record["Alternative_Policy"]
+
+    metric = record["Metric"]
+
+    record["Difference"] = (
+        policy_store[
+            (cid, policy)
+        ]["Metrics"][metric]
+        -
+        policy_store[
+            (
+                cid,
+                "Conformal_Positive_And_Deferred"
+            )
+        ]["Metrics"][metric]
+    )
+
+bootstrap_df = pd.DataFrame(
+    bootstrap_records
+)
+
+# Synchronize adaptive bootstrap point estimates.
+
+for record in adaptive_records:
+
+    cid = record["Configuration_ID"]
+
+    policy = record["Alternative_Policy"]
+
+    metric = record["Metric"]
+
+    record["Difference"] = (
+        policy_store[
+            (cid, policy)
+        ]["Metrics"][metric]
+        -
+        policy_store[
+            (
+                cid,
+                "Conformal_Positive_And_Deferred"
+            )
+        ]["Metrics"][metric]
+    )
+
+adaptive_df = pd.DataFrame(
+    adaptive_records
+)
+
+# Synchronize calibration sensitivity point estimates.
+
+for record in calibration_records:
+
+    model = record["Model_ID"]
+    method = record["Method"]
+    alpha = record["Alpha"]
+    policy = record["Policy"]
+    metric = record["Metric"]
+
+    cid_u = config_id(
+        model,
+        "Unweighted_Calibration",
+        method,
+        alpha
+    )
+
+    cid_w = config_id(
+        model,
+        "Weighted_Calibration",
+        method,
+        alpha
+    )
+
+    u = policy_store[
+        (cid_u, policy)
+    ]["Metrics"][metric]
+
+    w = policy_store[
+        (cid_w, policy)
+    ]["Metrics"][metric]
+
+    record["Unweighted_Calibration"] = u
+
+    record["Weighted_Calibration"] = w
+
+    record[
+        "Difference_Weighted_Minus_Unweighted"
+    ] = w - u
+
+calibration_df = pd.DataFrame(
+    calibration_records
+)
+
+# ------------------------------------------------------------
+# 22C. Rebuild primary publication tables
+# ------------------------------------------------------------
+
+primary_table = policy_df.loc[
+    (
+        policy_df["Probability_Scenario"]
+        == PRIMARY_SCENARIO
+    )
+    & np.isclose(
+        policy_df["Alpha"],
+        PRIMARY_ALPHA
+    )
+    & (
+        policy_df["Method"] == "Mondrian"
+    )
+    & policy_df["Policy"].isin([
+        "Conformal_Positive_And_Deferred",
+        "Probability_PT_10",
+        "Probability_Equivalent_Threshold",
+        "Temporal_Matched_Sensitivity_Deterministic",
+        "Temporal_Matched_Sensitivity_Fractional",
+        "Temporal_Matched_Referral_Rate_Deterministic",
+        "Historical_Matched_Sensitivity",
+        "Historical_Matched_Referral_Rate"
+    ])
+].copy()
+
+primary_table = primary_table[
+    [
+        "Model_ID",
+        "Policy",
+        "Threshold",
+        "Threshold_Source",
+        "Sensitivity",
+        "Specificity",
+        "Referral_Rate",
+        "Net_Benefit",
+        "False_Positive_per_1000",
+        "Missed_Positive_per_1000"
+    ]
+]
+
+primary_adaptive = adaptive_df.loc[
+    (
+        adaptive_df["Probability_Scenario"]
+        == PRIMARY_SCENARIO
+    )
+    & (
+        adaptive_df["Method"] == "Mondrian"
+    )
+].copy()
+
+# ------------------------------------------------------------
+# 22D. Final validation checks
+# ------------------------------------------------------------
+
+check(
+    "Expected conformal configurations analyzed",
+    len(equivalence_df) == 24,
+    len(equivalence_df)
+)
+
+check(
+    "No duplicated policy records",
+    not policy_df.duplicated(
+        ["Configuration_ID", "Policy"]
+    ).any()
+)
+
+check(
+    "All referral rates within bounds",
+    policy_df["Referral_Rate"].between(
+        0, 1
+    ).all()
+)
+
+check(
+    "All sensitivity values within bounds",
+    policy_df["Sensitivity"].between(
+        0, 1
+    ).all()
+)
+
+check(
+    "All specificity values within bounds",
+    policy_df["Specificity"].between(
+        0, 1
+    ).all()
+)
+
+check(
+    "All numerical corrections negligible",
+    (
+        numerical_correction_df[
+            "Maximum_Absolute_Correction"
+        ] <= NUMERICAL_TOLERANCE
+    ).all()
+)
+
+refer_all_rows = policy_df.loc[
+    policy_df["Policy"] == "Refer_All"
+]
+
+refer_none_rows = policy_df.loc[
+    policy_df["Policy"] == "Refer_None"
+]
+
+check(
+    "Refer-all policy has 100% referral rate",
+    np.allclose(
+        refer_all_rows["Referral_Rate"],
+        1.0,
+        atol=NUMERICAL_TOLERANCE,
+        rtol=0
+    )
+)
+
+check(
+    "Refer-none policy has zero referral rate",
+    np.allclose(
+        refer_none_rows["Referral_Rate"],
+        0.0,
+        atol=NUMERICAL_TOLERANCE,
+        rtol=0
+    )
+)
+
+check(
+    "Refer-all policy has 100% sensitivity",
+    np.allclose(
+        refer_all_rows["Sensitivity"],
+        1.0,
+        atol=NUMERICAL_TOLERANCE,
+        rtol=0
+    )
+)
+
+check(
+    "Refer-none policy has 100% specificity",
+    np.allclose(
+        refer_none_rows["Specificity"],
+        1.0,
+        atol=NUMERICAL_TOLERANCE,
+        rtol=0
+    )
+)
+
+check(
+    "Expected primary adaptive comparisons available",
+    len(primary_adaptive) == 20,
+    len(primary_adaptive)
+)
+
+check(
+    "Expected primary publication rows available",
+    len(primary_table) == 16,
+    len(primary_table)
+)
+
+check(
+    "All bootstrap confidence intervals ordered",
+    (
+        bootstrap_df["CI_Lower"]
+        <= bootstrap_df["CI_Upper"]
+    ).all()
+)
+
+check(
+    "All adaptive confidence intervals ordered",
+    (
+        adaptive_df["CI_Lower"]
+        <= adaptive_df["CI_Upper"]
+    ).all()
+)
+
+check(
+    "Fixed bootstrap valid replicate fraction",
+    (
+        bootstrap_df["Valid_Fraction"]
+        >= MIN_VALID_FRACTION
+    ).all()
+)
+
+check(
+    "Adaptive bootstrap valid replicate fraction",
+    (
+        adaptive_df["Valid_Fraction"]
+        >= MIN_VALID_FRACTION
+    ).all()
+)
+
+check(
+    "All publication figures exist",
+    all(
+        Path(p).exists()
+        for p in figure_paths
+    )
+)
+
+# Mathematical equivalence is reported as an empirical
+# result rather than imposed as a required conclusion.
+
+n_equivalent = int(
+    equivalence_df[
+        "Effective_Threshold_Equivalent"
+    ].sum()
+)
+
+checks_df = pd.DataFrame(checks)
+
+# ------------------------------------------------------------
+# 22E. Executive summary
+# ------------------------------------------------------------
+
+summary = {
+    "Version": VERSION,
+
+    "Timestamp_UTC": datetime.now(
+        timezone.utc
+    ).isoformat(),
+
+    "Analysis_Type": "Posthoc_Exploratory",
+
+    "Historical_N": len(yh),
+
+    "Temporal_N": len(yt),
+
+    "Temporal_Weighted_Prevalence": float(
+        weighted_mean(yt, wt)
+    ),
+
+    "Primary_Models": ", ".join(
+        PRIMARY_MODELS
+    ),
+
+    "Primary_Alpha": PRIMARY_ALPHA,
+
+    "Primary_Clinical_Threshold": (
+        PRIMARY_DECISION_THRESHOLD
+    ),
+
+    "Configurations_Analyzed": len(
+        equivalence_df
+    ),
+
+    "Equivalent_Threshold_Configurations": (
+        n_equivalent
+    ),
+
+    "Non_Equivalent_Threshold_Configurations": (
+        len(equivalence_df) - n_equivalent
+    ),
+
+    "Policy_Records": len(policy_df),
+
+    "Comparison_Records": len(comparison_df),
+
+    "Fixed_Bootstrap_Records": len(
+        bootstrap_df
+    ),
+
+    "Adaptive_Bootstrap_Records": len(
+        adaptive_df
+    ),
+
+    "DCA_Records": len(dca_df),
+
+    "Bootstrap_Replicates": N_BOOTSTRAP,
+
+    "Figures_Created": len(figure_paths),
+
+    "Passed_Checks": int(
+        (checks_df["Status"] == "PASS").sum()
+    ),
+
+    "Failed_Checks": int(
+        (checks_df["Status"] == "FAIL").sum()
+    ),
+
+    "Unverified_Checks": int(
+        (checks_df["Status"] == "UNVERIFIED").sum()
+    ),
+
+    "Superseded_Checks": int(
+        (checks_df["Status"] == "SUPERSEDED").sum()
+    ),
+
+    "Numerical_Values_Corrected": int(
+        numerical_correction_df[
+            "Corrected_Values"
+        ].sum()
+    ),
+
+    "Maximum_Numerical_Correction": float(
+        numerical_correction_df[
+            "Maximum_Absolute_Correction"
+        ].max()
+    ),
+
+    "Numerical_Tolerance": NUMERICAL_TOLERANCE,
+
+    "Numerical_Correction_Applied": bool(
+        numerical_correction_df[
+            "Corrected_Values"
+        ].sum() > 0
+    ),
+
+    "Model_Retraining_Performed": False,
+
+    "Probability_Recalibration_Performed": False,
+
+    "Conformal_Refitting_Performed": False,
+
+    "Bootstrap_Recalculation_Performed": False,
+
+    "Original_Protocol_Modified": False,
+
+    "Original_Results_Modified": False,
+
+    "Temporal_Threshold_Matching_Posthoc": True,
+
+    "Historical_Matching_Uses_Conformal_Calibration_Data": True,
+
+    "Multiplicity_Adjustment_For_Posthoc_Analyses": False
+}
+
+# ============================================================
+# 23. EXPORT ANALYTICAL ARTIFACTS
+# ============================================================
+
+print("\nSTEP 14 — Saving analytical artifacts")
+
+artifact_tables = {
+    "Mathematical_Equivalence": equivalence_df,
+
+    "Matched_Thresholds": threshold_df,
+
+    "All_Policy_Performance": policy_df,
+
+    "Paired_Policy_Comparisons": comparison_df,
+
+    "Fixed_Policy_Bootstrap": bootstrap_df,
+
+    "Adaptive_Matching_Bootstrap": adaptive_df,
+
+    "Decision_Curves": dca_df,
+
+    "Calibration_Sensitivity": calibration_df,
+
+    "Sensitivity_Referral_Curves": curve_df,
+
+    "Primary_Publication_Table": primary_table,
+
+    "Primary_Adaptive_Inference": primary_adaptive,
+
+    "Validation_Checks": checks_df,
+
+    "Numerical_Corrections": numerical_correction_df
+}
+
+if participant_records:
+
+    artifact_tables[
+        "Primary_Participant_Decisions"
+    ] = pd.concat(
+        participant_records,
+        ignore_index=True
+    )
+
+output_artifacts = []
+
+for name, table in artifact_tables.items():
+
+    path = ARTIFACT_DIR / (
+        f"Cell28_{name}.parquet"
+    )
+
+    table.to_parquet(
+        path,
+        index=False
+    )
+
+    # Verify that the saved artifact can be read.
+
+    saved_table = pd.read_parquet(path)
+
+    if len(saved_table) != len(table):
+
+        raise RuntimeError(
+            f"Artifact row count mismatch: {name}"
+        )
+
+    output_artifacts.append({
+        "Artifact": name,
+
+        "Path": str(
+            path.relative_to(BASE)
+        ),
+
+        "SHA256": sha256_file(path),
+
+        "Rows": len(table),
+
+        "Size_Bytes": path.stat().st_size
+    })
+
+    print(
+        f"[SAVED] {path.name} "
+        f"({len(table):,} rows)"
+    )
+
+# ============================================================
+# 24. EXPORT EXCEL REPORT
+# ============================================================
+
+print("\nSTEP 15 — Exporting Excel report")
+
+report_path = (
+    OUTPUT_DIR /
+    "28_Matched_Clinical_Decision_Analysis.xlsx"
+)
+
+excel_tables = {
+    "Executive_Summary": pd.DataFrame([
+        {
+            "Item": k,
+            "Value": v
+        }
+        for k, v in summary.items()
+    ]),
+
+    "Primary_Results": primary_table,
+
+    "Primary_Adaptive_CI": primary_adaptive,
+
+    "Mathematical_Equivalence": equivalence_df,
+
+    "Matched_Thresholds": threshold_df,
+
+    "All_Policies": policy_df,
+
+    "Policy_Comparisons": comparison_df,
+
+    "Fixed_Bootstrap_CI": bootstrap_df,
+
+    "Adaptive_Bootstrap_CI": adaptive_df,
+
+    "Decision_Curves": dca_df,
+
+    "Calibration_Sensitivity": calibration_df,
+
+    "Numerical_Corrections": numerical_correction_df,
+
+    "Validation_Checks": checks_df,
+
+    "Artifact_Manifest": pd.DataFrame(
+        output_artifacts
+    )
+}
+
+with pd.ExcelWriter(
+    report_path,
+    engine="openpyxl"
+) as writer:
+
+    for name, table in excel_tables.items():
+
+        table.to_excel(
+            writer,
+            sheet_name=name[:31],
+            index=False,
+            inf_rep="Infinity"
+        )
+
+    for ws in writer.book.worksheets:
+
+        ws.freeze_panes = "A2"
+
+        ws.auto_filter.ref = ws.dimensions
+
+        for cell in ws[1]:
+
+            cell.font = Font(
+                bold=True,
+                color="FFFFFF"
+            )
+
+            cell.fill = PatternFill(
+                "solid",
+                fgColor="17365D"
+            )
+
+            cell.alignment = Alignment(
+                vertical="center",
+                wrap_text=True
+            )
+
+        ws.row_dimensions[1].height = 32
+
+        for column in ws.columns:
+
+            values = [
+                len(str(cell.value))
+                for cell in list(column)[:200]
+                if cell.value is not None
+            ]
+
+            width = min(
+                max(
+                    max(values, default=10) + 3,
+                    13
+                ),
+                65
+            )
+
+            ws.column_dimensions[
+                column[0].column_letter
+            ].width = width
+
+        for row in ws.iter_rows(
+            min_row=2
+        ):
+
+            for cell in row:
+
+                if isinstance(
+                    cell.value, float
+                ):
+
+                    # Preserve visibility of extremely
+                    # small numerical corrections.
+
+                    if (
+                        cell.value != 0
+                        and abs(cell.value) < 1e-6
+                    ):
+
+                        cell.number_format = "0.000E+00"
+
+                    else:
+
+                        cell.number_format = "0.000000"
+
+                if cell.value == "PASS":
+
+                    cell.fill = PatternFill(
+                        "solid",
+                        fgColor="E2F0D9"
+                    )
+
+                elif cell.value == "FAIL":
+
+                    cell.fill = PatternFill(
+                        "solid",
+                        fgColor="FCE4D6"
+                    )
+
+                elif cell.value in [
+                    "UNVERIFIED",
+                    "SUPERSEDED"
+                ]:
+
+                    cell.fill = PatternFill(
+                        "solid",
+                        fgColor="FFF2CC"
+                    )
+
+# Verify workbook readability and expected sheets.
+
+with pd.ExcelFile(report_path) as workbook:
+
+    saved_sheet_names = workbook.sheet_names
+
+expected_sheet_names = [
+    name[:31]
+    for name in excel_tables
+]
+
+if set(saved_sheet_names) != set(expected_sheet_names):
+
+    raise RuntimeError(
+        "Excel report sheet verification failed."
+    )
+
+print(
+    f"[SAVED] {report_path.name}"
+)
+
+print(
+    f"Excel worksheets: {len(saved_sheet_names)}"
+)
+
+# ============================================================
+# 25. SAVE REGISTRY AND CHECKPOINT
+# ============================================================
+
+print("\nSTEP 16 — Saving registry and checkpoint")
+
+registry_path = (
+    OUTPUT_DIR /
+    "Matched_Clinical_Decision_Registry.json"
+)
+
+registry = {
+    **summary,
+
+    "Input_Artifacts": {
+
+        "Historical_Predictions": {
+
+            "Path": str(
+                historical_path.relative_to(BASE)
+            ),
+
+            "SHA256": sha256_file(
+                historical_path
+            )
+        },
+
+        "Temporal_Decisions": {
+
+            "Path": str(
+                temporal_path.relative_to(BASE)
+            ),
+
+            "SHA256": sha256_file(
+                temporal_path
+            )
+        },
+
+        "Conformal_Registry": {
+
+            "Path": str(
+                conformal_registry_path.relative_to(BASE)
+            ),
+
+            "SHA256": sha256_file(
+                conformal_registry_path
+            )
+        },
+
+        "Bootstrap_Factors": {
+
+            "Path": str(
+                factor_path.relative_to(BASE)
+            ),
+
+            "SHA256": sha256_file(
+                factor_path
+            )
+        },
+
+        "Bootstrap_PSU_Frame": {
+
+            "Path": str(
+                frame_path.relative_to(BASE)
+            ),
+
+            "SHA256": sha256_file(
+                frame_path
+            )
+        }
+    },
+
+    "Output_Artifacts": output_artifacts,
+
+    "Report_Path": str(
+        report_path.relative_to(BASE)
+    ),
+
+    "Report_SHA256": sha256_file(
+        report_path
+    ),
+
+    "Report_Worksheets": saved_sheet_names,
+
+    "Figures": [
+
+        {
+            "Path": str(
+                Path(p).relative_to(BASE)
+            ),
+
+            "SHA256": sha256_file(
+                Path(p)
+            ),
+
+            "Size_Bytes": Path(p).stat().st_size
+        }
+
+        for p in figure_paths
+    ],
+
+    "Numerical_Correction": {
+
+        "Tolerance": NUMERICAL_TOLERANCE,
+
+        "Corrected_Metrics": rate_columns,
+
+        "Corrected_Values": summary[
+            "Numerical_Values_Corrected"
+        ],
+
+        "Maximum_Absolute_Correction": summary[
+            "Maximum_Numerical_Correction"
+        ],
+
+        "Substantive_Errors_Allowed": False,
+
+        "Bootstrap_Replicates_Modified": False,
+
+        "Confidence_Intervals_Modified": False,
+
+        "Correction_Records": (
+            numerical_correction_records
+        )
+    },
+
+    "Methodological_Notes": [
+
+        "All analyses are post-hoc.",
+
+        "Frozen models and calibrators were not modified.",
+
+        "Temporal matching is descriptive and outcome-informed.",
+
+        "Historical matching uses historical assessment data "
+        "also used for conformal threshold fitting.",
+
+        "Historical thresholds were applied to temporal data "
+        "without temporal outcome-based optimization.",
+
+        "Fractional tie-boundary policies represent expected "
+        "performance under randomized boundary decisions.",
+
+        "Fixed-policy bootstrap intervals condition on "
+        "the selected policy.",
+
+        "Adaptive bootstrap intervals repeat temporal matching "
+        "within each survey replicate.",
+
+        "Bootstrap intervals are exploratory percentile intervals.",
+
+        "No multiplicity adjustment was applied.",
+
+        "Exact policy equivalence may produce degenerate "
+        "zero-width difference intervals.",
+
+        "Negligible floating-point boundary errors were "
+        "corrected only after verifying that all deviations "
+        "were within the specified numerical tolerance.",
+
+        "Derived policy point estimates were synchronized "
+        "with corrected rate values.",
+
+        "Bootstrap replicates and confidence intervals "
+        "were not recalculated or modified.",
+
+        "Previous failed numerical boundary checks were "
+        "retained as superseded audit records.",
+
+        "Previously generated figures were retained without "
+        "recalculation because the corrections were negligible."
+    ]
+}
+
+with open(
+    registry_path,
+    "w",
+    encoding="utf-8"
+) as f:
+
+    json.dump(
+        registry,
+        f,
+        indent=4,
+        default=str
+    )
+
+# Verify registry readability.
+
+saved_registry = load_json(
+    registry_path
+)
+
+if saved_registry["Report_SHA256"] != sha256_file(
+    report_path
+):
+
+    raise RuntimeError(
+        "Registry report hash verification failed."
+    )
+
+# ------------------------------------------------------------
+# 25B. Verify all exported artifacts
+# ------------------------------------------------------------
+
+for artifact in output_artifacts:
+
+    path = resolve_path(
+        artifact["Path"]
+    )
+
+    if not path.exists():
+
+        raise FileNotFoundError(path)
+
+    if sha256_file(path) != artifact["SHA256"]:
+
+        raise RuntimeError(
+            f"Output artifact hash mismatch: {path.name}"
+        )
+
+print(
+    f"[PASS] All {len(output_artifacts)} "
+    "exported artifact hashes verified"
+)
+
+# ------------------------------------------------------------
+# 25C. Final checkpoint
+# ------------------------------------------------------------
+
+checkpoint = {
+    **summary,
+
+    "Cell28_Completed": True,
+
+    "Report_Path": str(
+        report_path.relative_to(BASE)
+    ),
+
+    "Report_SHA256": sha256_file(
+        report_path
+    ),
+
+    "Registry_Path": str(
+        registry_path.relative_to(BASE)
+    ),
+
+    "Registry_SHA256": sha256_file(
+        registry_path
+    ),
+
+    "Mathematical_Equivalence_Path": str(
+        (
+            ARTIFACT_DIR /
+            "Cell28_Mathematical_Equivalence.parquet"
+        ).relative_to(BASE)
+    ),
+
+    "Primary_Results_Path": str(
+        (
+            ARTIFACT_DIR /
+            "Cell28_Primary_Publication_Table.parquet"
+        ).relative_to(BASE)
+    ),
+
+    "Adaptive_Inference_Path": str(
+        (
+            ARTIFACT_DIR /
+            "Cell28_Adaptive_Matching_Bootstrap.parquet"
+        ).relative_to(BASE)
+    ),
+
+    "Numerical_Corrections_Path": str(
+        (
+            ARTIFACT_DIR /
+            "Cell28_Numerical_Corrections.parquet"
+        ).relative_to(BASE)
+    ),
+
+    "All_Output_Artifacts_Verified": True,
+
+    "Cell29_Ready_For_Execution": (
+        summary["Failed_Checks"] == 0
+    )
+}
+
+checkpoint_path = (
+    CHECKPOINT_DIR /
+    "Cell_28_Checkpoint.json"
+)
+
+with open(
+    checkpoint_path,
+    "w",
+    encoding="utf-8"
+) as f:
+
+    json.dump(
+        checkpoint,
+        f,
+        indent=4,
+        default=str
+    )
+
+saved_checkpoint = load_json(
+    checkpoint_path
+)
+
+if saved_checkpoint.get(
+    "Cell28_Completed"
+) is not True:
+
+    raise RuntimeError(
+        "Final checkpoint verification failed."
+    )
+
+print("[PASS] Final checkpoint verified")
+
+# ============================================================
+# 26. FINAL OUTPUT
+# ============================================================
+
+print("\n" + "=" * 80)
+print("CELL 28 — FINAL SUMMARY")
+print("=" * 80)
+
+for key, value in summary.items():
+
+    print(f"{key}: {value}")
+
+# ------------------------------------------------------------
+# Numerical corrections
+# ------------------------------------------------------------
+
+print("\n" + "=" * 80)
+print("NUMERICAL PRECISION CORRECTIONS")
+print("=" * 80)
+
+print(
+    numerical_correction_df[
+        [
+            "Metric",
+            "Corrected_Values",
+            "Maximum_Absolute_Correction",
+            "Numerical_Tolerance"
+        ]
+    ].to_string(index=False)
+)
+
+# ------------------------------------------------------------
+# Mathematical equivalence
+# ------------------------------------------------------------
+
+print("\n" + "=" * 80)
+print("MATHEMATICAL EQUIVALENCE")
+print("=" * 80)
+
+print(
+    equivalence_df.loc[
+        (
+            equivalence_df["Probability_Scenario"]
+            == PRIMARY_SCENARIO
+        )
+        & np.isclose(
+            equivalence_df["Alpha"],
+            PRIMARY_ALPHA
+        ),
+        [
+            "Model_ID",
+            "Method",
+            "Q0",
+            "Q1",
+            "Effective_Referral_Threshold",
+            "Empty_Set_N",
+            "Effective_Threshold_Mismatch_N",
+            "Effective_Threshold_Equivalent"
+        ]
+    ].to_string(index=False)
+)
+
+# ------------------------------------------------------------
+# Primary matched clinical results
+# ------------------------------------------------------------
+
+print("\n" + "=" * 80)
+print("PRIMARY MONDRIAN MATCHED SENSITIVITY RESULTS")
+print("=" * 80)
+
+print(
+    primary_table[
+        [
+            "Model_ID",
+            "Policy",
+            "Sensitivity",
+            "Specificity",
+            "Referral_Rate",
+            "Net_Benefit",
+            "False_Positive_per_1000"
+        ]
+    ].round(6).to_string(index=False)
+)
+
+# ------------------------------------------------------------
+# Adaptive bootstrap comparisons
+# ------------------------------------------------------------
+
+print("\n" + "=" * 80)
+print("ADAPTIVE BOOTSTRAP COMPARISONS")
+print("=" * 80)
+
+print(
+    primary_adaptive.loc[
+        primary_adaptive["Metric"].isin([
+            "Referral_Rate",
+            "Net_Benefit",
+            "False_Positive_per_1000"
+        ]),
+        [
+            "Model_ID",
+            "Match_Type",
+            "Metric",
+            "Difference",
+            "CI_Lower",
+            "CI_Upper"
+        ]
+    ].round(8).to_string(index=False)
+)
+
+# ------------------------------------------------------------
+# Weighted calibration sensitivity
+# ------------------------------------------------------------
+
+print("\n" + "=" * 80)
+print("WEIGHTED CALIBRATION SENSITIVITY")
+print("=" * 80)
+
+calibration_primary = calibration_df.loc[
+    np.isclose(
+        calibration_df["Alpha"],
+        PRIMARY_ALPHA
+    )
+    & (
+        calibration_df["Method"]
+        == "Mondrian"
+    )
+    & (
+        calibration_df["Policy"]
+        == "Conformal_Positive_And_Deferred"
+    )
+]
+
+print(
+    calibration_primary[
+        [
+            "Model_ID",
+            "Metric",
+            "Unweighted_Calibration",
+            "Weighted_Calibration",
+            "Difference_Weighted_Minus_Unweighted"
+        ]
+    ].round(6).to_string(index=False)
+)
+
+# ------------------------------------------------------------
+# Final validation status
+# ------------------------------------------------------------
+
+print("\n" + "=" * 80)
+print("FINAL VALIDATION STATUS")
+print("=" * 80)
+
+print(
+    checks_df["Status"]
+    .value_counts()
+    .to_string()
+)
+
+unverified_checks = checks_df.loc[
+    checks_df["Status"] == "UNVERIFIED"
+]
+
+if not unverified_checks.empty:
+
+    print("\nRemaining unverified checks:")
+
+    print(
+        unverified_checks[
+            [
+                "Check",
+                "Details"
+            ]
+        ].to_string(index=False)
+    )
+
+# ------------------------------------------------------------
+# Saved output locations
+# ------------------------------------------------------------
+
+print("\nReport saved to:")
+print(report_path)
+
+print("\nAnalytical artifacts saved to:")
+print(ARTIFACT_DIR)
+
+print("\nFigures saved to:")
+print(FIGURE_DIR)
+
+print("\nRegistry saved to:")
+print(registry_path)
+
+print("\nCheckpoint saved to:")
+print(checkpoint_path)
+
+print("\n" + "=" * 80)
+
+if summary["Failed_Checks"] == 0:
+
+    print("CELL 28 COMPLETED")
+
+    print(
+        "Cell 29 readiness: "
+        "TRUE — pending scientific review"
+    )
+
+else:
+
+    print("CELL 28 REQUIRES INVESTIGATION")
+
+print("=" * 80)

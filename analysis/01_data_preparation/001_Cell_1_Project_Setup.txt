@@ -1,0 +1,33 @@
+# Cell 1: Mount Google Drive and Create Project Structure
+
+from google.colab import drive
+from pathlib import Path
+
+drive.mount('/content/drive')
+
+BASE_DIR = Path('/content/drive/MyDrive/NHANES_Research')
+
+folders = [
+    '01_Raw_Data',
+    '02_Processed_Data',
+    '03_EDA',
+    '04_Models',
+    '05_Calibration',
+    '06_Uncertainty',
+    '07_Results',
+    '08_Figures',
+    '09_Checkpoints',
+    '10_Logs'
+]
+
+BASE_DIR.mkdir(parents=True, exist_ok=True)
+
+for folder in folders:
+    (BASE_DIR / folder).mkdir(parents=True, exist_ok=True)
+
+print("Google Drive connected successfully.")
+print("Project folders created successfully.")
+print(f"Project location: {BASE_DIR}")
+
+for folder in folders:
+    print(f"[OK] {folder}")

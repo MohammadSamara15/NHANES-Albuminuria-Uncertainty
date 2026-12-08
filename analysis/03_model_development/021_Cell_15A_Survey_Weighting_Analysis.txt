@@ -1,0 +1,1347 @@
+# ============================================================
+# Cell 15A: NHANES Survey Design Audit
+# and Preliminary Survey-Weighted Model Evaluation
+# ============================================================
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import json
+
+from pathlib import Path
+from datetime import datetime
+from sklearn.metrics import (
+    roc_auc_score,
+    average_precision_score,
+    brier_score_loss,
+    log_loss
+)
+
+# ------------------------------------------------------------
+# 1. Directories
+# ------------------------------------------------------------
+
+BASE_DIR = Path(
+    '/content/drive/MyDrive/NHANES_Research'
+)
+
+COHORT_DIR = (
+    BASE_DIR / '02_Processed_Data'
+    / 'Analytical_Cohorts'
+)
+
+PARTITION_DIR = (
+    BASE_DIR / '02_Processed_Data'
+    / 'Modeling_Partitions'
+)
+
+MODEL_RESULTS_DIR = (
+    BASE_DIR / '07_Results'
+    / 'Model_Development'
+)
+
+PREDICTION_DIR = (
+    MODEL_RESULTS_DIR / 'Validation_Predictions'
+)
+
+REPORT_DIR = (
+    BASE_DIR / '07_Results'
+    / 'Survey_Weighting'
+)
+
+FIGURE_DIR = (
+    BASE_DIR / '08_Figures'
+    / 'Survey_Weighting'
+)
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+for directory in [
+    REPORT_DIR,
+    FIGURE_DIR,
+    CHECKPOINT_DIR
+]:
+    directory.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+# ------------------------------------------------------------
+# 2. Load development and validation data
+# ------------------------------------------------------------
+
+development = pd.read_parquet(
+    PARTITION_DIR / 'Development.parquet'
+)
+
+validation = pd.read_parquet(
+    PARTITION_DIR / 'Model_Validation.parquet'
+)
+
+assert len(development) == 5347
+assert len(validation) == 3327
+
+assert development['Participant_ID'].is_unique
+assert validation['Participant_ID'].is_unique
+
+assert development['NHANES_Cycle'].eq(
+    '2015-2016'
+).all()
+
+assert validation['NHANES_Cycle'].eq(
+    '2017-2020'
+).all()
+
+partitions = {
+    'Development': development,
+    'Model_Validation': validation
+}
+
+weight_columns = [
+    'MEC_Weight',
+    'Phlebotomy_Weight'
+]
+
+required_columns = [
+    'Participant_ID',
+    'Albuminuria',
+    'Survey_Stratum',
+    'Survey_PSU',
+    'Interview_Exam_Status'
+] + weight_columns
+
+for name, df in partitions.items():
+
+    assert set(required_columns).issubset(
+        df.columns
+    ), f"Missing columns in {name}"
+
+# ------------------------------------------------------------
+# 3. Audit outcome availability by examination status
+# ------------------------------------------------------------
+
+# Read only the first two survey cycles.
+# No temporal test records are requested.
+
+all_adults = pd.read_parquet(
+    COHORT_DIR / 'All_Adults_With_Outcome_Status.parquet',
+
+    columns=[
+        'NHANES_Cycle',
+        'Participant_ID',
+        'Interview_Exam_Status',
+        'Valid_UACR',
+        'MEC_Weight',
+        'Phlebotomy_Weight'
+    ],
+
+    filters=[
+        (
+            'NHANES_Cycle',
+            'in',
+            ['2015-2016', '2017-2020']
+        )
+    ]
+)
+
+assert len(all_adults) == 14951
+
+assert not all_adults[
+    'NHANES_Cycle'
+].eq('2021-2023').any()
+
+all_adults['Outcome_Available'] = (
+    all_adults['Valid_UACR'].astype(int)
+)
+
+exam_summary_df = (
+
+    all_adults.groupby(
+        [
+            'NHANES_Cycle',
+            'Interview_Exam_Status'
+        ],
+        dropna=False
+    )
+
+    .agg(
+        Participants=(
+            'Participant_ID', 'size'
+        ),
+        Valid_UACR=(
+            'Outcome_Available', 'sum'
+        )
+    )
+
+    .reset_index()
+)
+
+exam_summary_df['Missing_UACR'] = (
+
+    exam_summary_df['Participants']
+
+    - exam_summary_df['Valid_UACR']
+
+)
+
+exam_summary_df['UACR_Availability_Pct'] = (
+
+    100 * exam_summary_df['Valid_UACR']
+
+    / exam_summary_df['Participants']
+
+)
+
+exam_summary_df['Exam_Status_Label'] = (
+
+    exam_summary_df[
+        'Interview_Exam_Status'
+    ].map({
+        1: 'Interview only',
+        2: 'Interview and MEC examination'
+    })
+
+)
+
+# ------------------------------------------------------------
+# 4. Audit sampling weights
+# ------------------------------------------------------------
+
+def get_valid_weights(df, column):
+
+    w = pd.to_numeric(
+        df[column],
+        errors='coerce'
+    ).to_numpy(dtype=float)
+
+    valid = np.isfinite(w) & (w > 0)
+
+    return w, valid
+
+
+weight_records = []
+
+for name, df in partitions.items():
+
+    for weight_column in weight_columns:
+
+        w, valid = get_valid_weights(
+            df, weight_column
+        )
+
+        positive_weights = w[valid]
+
+        if len(positive_weights) > 0:
+
+            # Kish effective sample size.
+            # This reflects unequal weighting only.
+
+            ess = (
+
+                positive_weights.sum() ** 2
+
+                / np.square(
+                    positive_weights
+                ).sum()
+
+            )
+
+            unequal_weighting_deff = (
+                len(positive_weights) / ess
+            )
+
+        else:
+
+            ess = np.nan
+
+            unequal_weighting_deff = np.nan
+
+        weight_records.append({
+
+            'Partition': name,
+
+            'Weight_Variable': weight_column,
+
+            'Participants': len(df),
+
+            'Positive_Weights': int(valid.sum()),
+
+            'Zero_Weights': int((w == 0).sum()),
+
+            'Negative_Weights': int((w < 0).sum()),
+
+            'Missing_or_Nonfinite_Weights':
+
+                int((~np.isfinite(w)).sum()),
+
+            'Minimum_Positive_Weight':
+
+                np.min(positive_weights)
+                if len(positive_weights)
+                else np.nan,
+
+            'Maximum_Weight':
+
+                np.max(positive_weights)
+                if len(positive_weights)
+                else np.nan,
+
+            'Mean_Weight':
+
+                np.mean(positive_weights)
+                if len(positive_weights)
+                else np.nan,
+
+            'Weight_SD':
+
+                np.std(
+                    positive_weights,
+                    ddof=1
+                )
+                if len(positive_weights) > 1
+                else np.nan,
+
+            'Kish_Effective_Sample_Size': ess,
+
+            'Effective_Sample_Size_Pct':
+
+                100 * ess / len(df),
+
+            'Unequal_Weighting_DEFF':
+
+                unequal_weighting_deff
+
+        })
+
+weight_audit_df = pd.DataFrame(
+    weight_records
+)
+
+# ------------------------------------------------------------
+# 5. Compare MEC and phlebotomy weights
+# ------------------------------------------------------------
+
+weight_comparison_records = []
+
+for name, df in partitions.items():
+
+    mec, valid_mec = get_valid_weights(
+        df, 'MEC_Weight'
+    )
+
+    blood, valid_blood = get_valid_weights(
+        df, 'Phlebotomy_Weight'
+    )
+
+    valid = valid_mec & valid_blood
+
+    equal = np.isclose(
+        mec[valid],
+        blood[valid],
+        rtol=1e-10,
+        atol=1e-10
+    )
+
+    weight_comparison_records.append({
+
+        'Partition': name,
+
+        'Comparable_Records': int(valid.sum()),
+
+        'Equal_Weights': int(equal.sum()),
+
+        'Different_Weights': int((~equal).sum()),
+
+        'Equal_Weights_Pct':
+
+            100 * equal.mean()
+            if len(equal)
+            else np.nan
+
+    })
+
+weight_comparison_df = pd.DataFrame(
+    weight_comparison_records
+)
+
+# ------------------------------------------------------------
+# 6. Survey strata and PSU audit
+# ------------------------------------------------------------
+
+design_records = []
+strata_records = []
+
+for name, df in partitions.items():
+
+    valid_design = df.dropna(
+        subset=[
+            'Survey_Stratum',
+            'Survey_PSU'
+        ]
+    )
+
+    psu_counts = (
+
+        valid_design.groupby(
+            'Survey_Stratum'
+        )['Survey_PSU']
+
+        .nunique()
+
+    )
+
+    total_psus = len(
+
+        valid_design[
+            ['Survey_Stratum', 'Survey_PSU']
+        ].drop_duplicates()
+
+    )
+
+    design_records.append({
+
+        'Partition': name,
+
+        'Participants': len(df),
+
+        'Missing_Design_Records':
+
+            len(df) - len(valid_design),
+
+        'Number_of_Strata':
+
+            valid_design[
+                'Survey_Stratum'
+            ].nunique(),
+
+        'Number_of_Nested_PSUs':
+
+            total_psus,
+
+        'Single_PSU_Strata':
+
+            int((psu_counts == 1).sum()),
+
+        'Observed_Design_Degrees_of_Freedom':
+
+            total_psus - len(psu_counts)
+
+    })
+
+    for stratum, group in valid_design.groupby(
+        'Survey_Stratum'
+    ):
+
+        strata_records.append({
+
+            'Partition': name,
+
+            'Stratum': stratum,
+
+            'Participants': len(group),
+
+            'PSUs':
+
+                group['Survey_PSU'].nunique(),
+
+            'Positive_Cases':
+
+                int(group['Albuminuria'].sum())
+
+        })
+
+design_audit_df = pd.DataFrame(
+    design_records
+)
+
+strata_audit_df = pd.DataFrame(
+    strata_records
+)
+
+# ------------------------------------------------------------
+# 7. Compare weighted and unweighted prevalence
+# ------------------------------------------------------------
+
+prevalence_records = []
+
+for name, df in partitions.items():
+
+    y = df['Albuminuria'].astype(
+        int
+    ).to_numpy()
+
+    for weight_column in weight_columns:
+
+        w, valid = get_valid_weights(
+            df, weight_column
+        )
+
+        assert valid.sum() > 0
+
+        prevalence_records.append({
+
+            'Partition': name,
+
+            'Weight_Variable': weight_column,
+
+            'Total_N': len(df),
+
+            'Weighted_Eligible_N':
+
+                int(valid.sum()),
+
+            'Unweighted_Prevalence_Pct':
+
+                100 * y.mean(),
+
+            'Eligible_Unweighted_Prevalence_Pct':
+
+                100 * y[valid].mean(),
+
+            'Weighted_Prevalence_Pct':
+
+                100 * np.average(
+                    y[valid],
+                    weights=w[valid]
+                )
+
+        })
+
+prevalence_df = pd.DataFrame(
+    prevalence_records
+)
+
+# ------------------------------------------------------------
+# 8. Load all model results
+# ------------------------------------------------------------
+
+model_results = pd.read_csv(
+
+    MODEL_RESULTS_DIR
+    / 'All_Model_Results.csv'
+
+)
+
+assert len(model_results) == 20
+
+assert model_results['Run_ID'].is_unique
+
+# ------------------------------------------------------------
+# 9. Define weighted probability metrics
+# ------------------------------------------------------------
+
+def evaluate_probabilities(y, p, weights=None):
+
+    return {
+
+        'AUROC': float(
+            roc_auc_score(
+                y, p,
+                sample_weight=weights
+            )
+        ),
+
+        'AUPRC': float(
+            average_precision_score(
+                y, p,
+                sample_weight=weights
+            )
+        ),
+
+        'Brier_Score': float(
+            brier_score_loss(
+                y, p,
+                sample_weight=weights
+            )
+        ),
+
+        'Log_Loss': float(
+            log_loss(
+                y, p,
+                labels=[0, 1],
+                sample_weight=weights
+            )
+        )
+
+    }
+
+# ------------------------------------------------------------
+# 10. Weighted evaluation of all 20 models
+# ------------------------------------------------------------
+
+evaluation_records = []
+
+for _, model_row in model_results.iterrows():
+
+    run_id = model_row['Run_ID']
+
+    print("Evaluating:", run_id)
+
+    predictions = pd.read_parquet(
+
+        PREDICTION_DIR
+        / f'{run_id}.parquet'
+
+    )
+
+    assert predictions[
+        'Participant_ID'
+    ].is_unique
+
+    assert len(predictions) == len(validation)
+
+    assert set(
+        predictions['Participant_ID']
+    ) == set(
+        validation['Participant_ID']
+    )
+
+    evaluation = predictions.merge(
+
+        validation[
+            [
+                'Participant_ID',
+                'Albuminuria',
+                'MEC_Weight',
+                'Phlebotomy_Weight'
+            ]
+        ],
+
+        on='Participant_ID',
+
+        how='inner',
+
+        validate='one_to_one'
+
+    )
+
+    assert len(evaluation) == len(validation)
+
+    assert np.array_equal(
+
+        evaluation[
+            'Observed_Outcome'
+        ].astype(int),
+
+        evaluation[
+            'Albuminuria'
+        ].astype(int)
+
+    )
+
+    y = evaluation[
+        'Observed_Outcome'
+    ].astype(int).to_numpy()
+
+    p = evaluation[
+        'Predicted_Probability'
+    ].to_numpy(dtype=float)
+
+    assert np.isfinite(p).all()
+
+    assert ((p >= 0) & (p <= 1)).all()
+
+    unweighted = evaluate_probabilities(
+        y, p
+    )
+
+    # Confirm that the saved predictions reproduce Cell 14.
+
+    assert np.isclose(
+
+        unweighted['AUROC'],
+
+        model_row['Validation_AUROC'],
+
+        atol=1e-8
+
+    )
+
+    for weight_column in weight_columns:
+
+        w, valid = get_valid_weights(
+            evaluation,
+            weight_column
+        )
+
+        assert len(
+            np.unique(y[valid])
+        ) == 2
+
+        eligible_unweighted = (
+
+            evaluate_probabilities(
+                y[valid],
+                p[valid]
+            )
+
+        )
+
+        weighted = evaluate_probabilities(
+
+            y[valid],
+
+            p[valid],
+
+            weights=w[valid]
+
+        )
+
+        result = {
+
+            'Run_ID': run_id,
+
+            'Feature_Set':
+
+                model_row['Feature_Set'],
+
+            'Model':
+
+                model_row['Model'],
+
+            'Weight_Variable':
+
+                weight_column,
+
+            'Total_N': len(y),
+
+            'Weighted_Eligible_N':
+
+                int(valid.sum()),
+
+            'Excluded_Weight_N':
+
+                int((~valid).sum())
+
+        }
+
+        for metric in weighted:
+
+            result[
+                f'Unweighted_{metric}'
+            ] = unweighted[metric]
+
+            result[
+                f'Eligible_Unweighted_{metric}'
+            ] = eligible_unweighted[metric]
+
+            result[
+                f'Weighted_{metric}'
+            ] = weighted[metric]
+
+            result[
+                f'Weighting_Change_{metric}'
+            ] = (
+
+                weighted[metric]
+
+                - eligible_unweighted[metric]
+
+            )
+
+        evaluation_records.append(result)
+
+weighted_results_df = pd.DataFrame(
+    evaluation_records
+)
+
+assert len(weighted_results_df) == 40
+
+# ------------------------------------------------------------
+# 11. Model ranking before and after weighting
+# ------------------------------------------------------------
+
+weighted_results_df['Unweighted_Rank'] = (
+
+    weighted_results_df.groupby(
+        'Weight_Variable'
+    )['Unweighted_AUROC']
+
+    .rank(
+        ascending=False,
+        method='min'
+    )
+
+    .astype(int)
+
+)
+
+weighted_results_df['Weighted_Rank'] = (
+
+    weighted_results_df.groupby(
+        'Weight_Variable'
+    )['Weighted_AUROC']
+
+    .rank(
+        ascending=False,
+        method='min'
+    )
+
+    .astype(int)
+
+)
+
+weighted_results_df['Rank_Change'] = (
+
+    weighted_results_df['Unweighted_Rank']
+
+    - weighted_results_df['Weighted_Rank']
+
+)
+
+weighted_results_df = (
+
+    weighted_results_df.sort_values(
+
+        [
+            'Weight_Variable',
+            'Weighted_Rank'
+        ]
+
+    ).reset_index(drop=True)
+
+)
+
+# ------------------------------------------------------------
+# 12. Best weighted model per feature set
+# ------------------------------------------------------------
+
+best_weighted_df = (
+
+    weighted_results_df.sort_values(
+
+        [
+            'Weighted_AUROC',
+            'Weighted_Brier_Score'
+        ],
+
+        ascending=[False, True]
+
+    )
+
+    .groupby(
+
+        [
+            'Weight_Variable',
+            'Feature_Set'
+        ],
+
+        sort=False
+
+    )
+
+    .head(1)
+
+    .reset_index(drop=True)
+
+)
+
+# ------------------------------------------------------------
+# 13. Full versus shift-reduced comparison
+# ------------------------------------------------------------
+
+shift_records = []
+
+for weight_column in weight_columns:
+
+    subset = weighted_results_df.loc[
+
+        weighted_results_df[
+            'Weight_Variable'
+        ].eq(weight_column)
+
+    ]
+
+    full = subset.loc[
+
+        subset['Feature_Set'].eq('Set_C')
+
+    ].set_index('Model')
+
+    reduced = subset.loc[
+
+        subset['Feature_Set'].eq(
+            'Set_C_Shift_Reduced'
+        )
+
+    ].set_index('Model')
+
+    for model in full.index:
+
+        for metric in [
+            'AUROC',
+            'AUPRC',
+            'Brier_Score',
+            'Log_Loss'
+        ]:
+
+            full_value = full.loc[
+                model,
+                f'Weighted_{metric}'
+            ]
+
+            reduced_value = reduced.loc[
+                model,
+                f'Weighted_{metric}'
+            ]
+
+            shift_records.append({
+
+                'Weight_Variable':
+                    weight_column,
+
+                'Model': model,
+
+                'Metric': metric,
+
+                'Full_Set_C':
+                    full_value,
+
+                'Shift_Reduced_Set_C':
+                    reduced_value,
+
+                'Difference_Reduced_Minus_Full':
+
+                    reduced_value - full_value
+
+            })
+
+weighted_shift_df = pd.DataFrame(
+    shift_records
+)
+
+# ------------------------------------------------------------
+# 14. Figure: weighted versus unweighted AUROC
+# ------------------------------------------------------------
+
+plot_df = weighted_results_df.loc[
+
+    weighted_results_df[
+        'Weight_Variable'
+    ].eq('MEC_Weight')
+
+]
+
+fig, ax = plt.subplots(
+    figsize=(9, 8)
+)
+
+for name, group in plot_df.groupby(
+    'Feature_Set'
+):
+
+    ax.scatter(
+
+        group['Unweighted_AUROC'],
+
+        group['Weighted_AUROC'],
+
+        s=80,
+
+        alpha=0.8,
+
+        label=name
+
+    )
+
+ax.plot(
+    [0.5, 1],
+    [0.5, 1],
+    '--',
+    color='black',
+    label='Equal performance'
+)
+
+values = plot_df[
+    [
+        'Unweighted_AUROC',
+        'Weighted_AUROC'
+    ]
+].to_numpy()
+
+lower = max(
+    0.5,
+    values.min() - 0.02
+)
+
+upper = min(
+    1,
+    values.max() + 0.02
+)
+
+ax.set_xlim(lower, upper)
+ax.set_ylim(lower, upper)
+
+ax.set_xlabel('Unweighted AUROC')
+ax.set_ylabel('MEC-weighted AUROC')
+
+ax.set_title(
+    'Impact of Survey Weighting on Model Performance'
+)
+
+ax.legend()
+ax.grid(alpha=0.2)
+
+plt.tight_layout()
+
+for extension in ['png', 'pdf']:
+
+    fig.savefig(
+
+        FIGURE_DIR
+        / f'01_Weighted_vs_Unweighted_AUROC.{extension}',
+
+        dpi=300,
+
+        bbox_inches='tight'
+
+    )
+
+plt.show()
+plt.close(fig)
+
+# ------------------------------------------------------------
+# 15. Figure: outcome availability by exam status
+# ------------------------------------------------------------
+
+exam_plot = exam_summary_df.pivot(
+
+    index='NHANES_Cycle',
+
+    columns='Exam_Status_Label',
+
+    values='UACR_Availability_Pct'
+
+)
+
+fig, ax = plt.subplots(
+    figsize=(9, 6)
+)
+
+exam_plot.plot(
+    kind='bar',
+    ax=ax,
+    rot=0
+)
+
+ax.set_ylabel(
+    'UACR Availability (%)'
+)
+
+ax.set_xlabel('NHANES Cycle')
+
+ax.set_ylim(0, 105)
+
+ax.set_title(
+    'Outcome Availability by Examination Status'
+)
+
+ax.legend(
+    title='Examination Status'
+)
+
+ax.grid(
+    axis='y',
+    alpha=0.2
+)
+
+plt.tight_layout()
+
+for extension in ['png', 'pdf']:
+
+    fig.savefig(
+
+        FIGURE_DIR
+        / f'02_UACR_Availability.{extension}',
+
+        dpi=300,
+
+        bbox_inches='tight'
+
+    )
+
+plt.show()
+plt.close(fig)
+
+# ------------------------------------------------------------
+# 16. Methodological notes
+# ------------------------------------------------------------
+
+notes_df = pd.DataFrame([
+
+    {
+        'Item': 'Current estimand',
+        'Specification':
+            'Performance conditional on observed UACR.'
+    },
+
+    {
+        'Item': 'Weighting status',
+        'Specification':
+            'Preliminary weighted point estimates only.'
+    },
+
+    {
+        'Item': 'Model training',
+        'Specification':
+            'Existing models remain unweighted.'
+    },
+
+    {
+        'Item': 'Kish effective sample size',
+        'Specification':
+            'Accounts for unequal weighting, not full '
+            'stratification and clustering effects.'
+    },
+
+    {
+        'Item': 'Missing outcome',
+        'Specification':
+            'Survey weighting does not automatically '
+            'correct outcome nonresponse.'
+    },
+
+    {
+        'Item': 'Survey variance estimation',
+        'Specification':
+            'Design-aware confidence intervals pending.'
+    },
+
+    {
+        'Item': 'Cycle pooling',
+        'Specification':
+            'No cross-cycle weight pooling performed.'
+    },
+
+    {
+        'Item': 'Validation partition',
+        'Specification':
+            'Original weights used in an outcome-stratified '
+            'validation subset; partition inclusion '
+            'probabilities require review.'
+    },
+
+    {
+        'Item': 'Final weight selection',
+        'Specification':
+            'Pending official component-specific '
+            'weighting review.'
+    },
+
+    {
+        'Item': 'Temporal test',
+        'Specification':
+            'Reserved cycle not evaluated.'
+    }
+
+])
+
+# ------------------------------------------------------------
+# 17. Save all reports
+# ------------------------------------------------------------
+
+reports = {
+
+    'Exam_Status_Outcome':
+        exam_summary_df,
+
+    'Weight_Audit':
+        weight_audit_df,
+
+    'Weight_Comparison':
+        weight_comparison_df,
+
+    'Survey_Design_Audit':
+        design_audit_df,
+
+    'Strata_Audit':
+        strata_audit_df,
+
+    'Weighted_Prevalence':
+        prevalence_df,
+
+    'Weighted_Model_Results':
+        weighted_results_df,
+
+    'Best_Weighted_Models':
+        best_weighted_df,
+
+    'Weighted_Shift_Comparison':
+        weighted_shift_df,
+
+    'Methodological_Notes':
+        notes_df
+
+}
+
+report_path = (
+
+    REPORT_DIR
+    / '15A_Survey_Weighting_Analysis.xlsx'
+
+)
+
+with pd.ExcelWriter(
+
+    report_path,
+
+    engine='openpyxl'
+
+) as writer:
+
+    for name, table in reports.items():
+
+        table.to_excel(
+
+            writer,
+
+            sheet_name=name,
+
+            index=False
+
+        )
+
+        table.to_csv(
+
+            REPORT_DIR / f'{name}.csv',
+
+            index=False
+
+        )
+
+# ------------------------------------------------------------
+# 18. Save checkpoint
+# ------------------------------------------------------------
+
+checkpoint = {
+
+    'Stage': 'Cell_15A_Survey_Weighting',
+
+    'Status':
+        'Preliminary_Weighted_Evaluation_Completed',
+
+    'Execution_Date':
+        datetime.now().isoformat(),
+
+    'Development_N':
+        len(development),
+
+    'Model_Validation_N':
+        len(validation),
+
+    'Models_Evaluated':
+        len(model_results),
+
+    'Weighted_Configurations':
+        len(weighted_results_df),
+
+    'Survey_Design_Audited':
+        True,
+
+    'Outcome_Availability_Audited':
+        True,
+
+    'Weighted_Point_Estimates_Computed':
+        True,
+
+    'Weighted_Model_Training_Performed':
+        False,
+
+    'Design_Based_Confidence_Intervals':
+        False,
+
+    'Final_Weight_Selection_Approved':
+        False,
+
+    'Outcome_Nonresponse_Adjustment':
+        False,
+
+    'Calibration_Loaded':
+        False,
+
+    'Temporal_Test_Evaluated':
+        False
+
+}
+
+with open(
+
+    CHECKPOINT_DIR
+    / 'Cell_15A_Checkpoint.json',
+
+    'w'
+
+) as f:
+
+    json.dump(
+        checkpoint,
+        f,
+        indent=4
+    )
+
+# ------------------------------------------------------------
+# 19. Display results
+# ------------------------------------------------------------
+
+print("\n" + "=" * 70)
+print("NHANES SURVEY WEIGHTING SUMMARY")
+print("=" * 70)
+
+for key, value in checkpoint.items():
+
+    print(f"{key}: {value}")
+
+print("\nOUTCOME AVAILABILITY")
+display(exam_summary_df.round(4))
+
+print("\nWEIGHT AUDIT")
+display(weight_audit_df.round(4))
+
+print("\nWEIGHT COMPARISON")
+display(weight_comparison_df.round(4))
+
+print("\nSURVEY DESIGN")
+display(design_audit_df)
+
+print("\nWEIGHTED PREVALENCE")
+display(prevalence_df.round(4))
+
+print("\nWEIGHTED MODEL PERFORMANCE")
+
+display(
+
+    weighted_results_df[
+        [
+            'Feature_Set',
+            'Model',
+            'Weight_Variable',
+            'Unweighted_AUROC',
+            'Weighted_AUROC',
+            'Weighted_AUPRC',
+            'Weighted_Brier_Score',
+            'Rank_Change'
+        ]
+    ].round(4)
+
+)
+
+print("\nBEST WEIGHTED MODELS")
+
+display(
+
+    best_weighted_df[
+        [
+            'Feature_Set',
+            'Model',
+            'Weight_Variable',
+            'Weighted_AUROC',
+            'Weighted_AUPRC',
+            'Weighted_Brier_Score'
+        ]
+    ].round(4)
+
+)
+
+print(f"\n[OK] Report saved to:\n{report_path}")
+
+print("\nCell 15A completed successfully.")

@@ -1,0 +1,1172 @@
+# ============================================================
+# Cell 13: Laboratory Shift Sensitivity and Modeling Protocol
+# ============================================================
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import json
+
+from pathlib import Path
+from datetime import datetime
+from IPython.display import display
+
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import (
+    StandardScaler,
+    OneHotEncoder
+)
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import (
+    StratifiedKFold,
+    cross_validate,
+    train_test_split
+)
+
+# ------------------------------------------------------------
+# 1. Project directories
+# ------------------------------------------------------------
+
+BASE_DIR = Path('/content/drive/MyDrive/NHANES_Research')
+
+INPUT_DIR = (
+    BASE_DIR / '02_Processed_Data' / 'Analytical_Cohorts'
+)
+
+HARMONIZATION_DIR = (
+    BASE_DIR / '07_Results' / 'Data_Harmonization'
+)
+
+SHIFT_DIR = (
+    BASE_DIR / '07_Results' / 'Temporal_Shift'
+)
+
+REPORT_DIR = (
+    BASE_DIR / '07_Results' / 'Modeling_Protocol'
+)
+
+FIGURE_DIR = (
+    BASE_DIR / '08_Figures' / 'Modeling_Protocol'
+)
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+for directory in [
+    REPORT_DIR,
+    FIGURE_DIR,
+    CHECKPOINT_DIR
+]:
+    directory.mkdir(parents=True, exist_ok=True)
+
+RANDOM_SEED = 42
+
+# ------------------------------------------------------------
+# 2. Load development and validation datasets
+# ------------------------------------------------------------
+
+development = pd.read_parquet(
+    INPUT_DIR / 'Development.parquet'
+)
+
+validation = pd.read_parquet(
+    INPUT_DIR / 'Validation_Calibration.parquet'
+)
+
+assert len(development) == 5347
+assert len(validation) == 8319
+
+with open(
+    HARMONIZATION_DIR / 'Feature_Sets.json'
+) as f:
+    feature_sets = json.load(f)
+
+master = pd.read_csv(
+    HARMONIZATION_DIR / 'Master_Dictionary.csv'
+)
+
+shift = pd.read_csv(
+    SHIFT_DIR / 'Combined_Shift.csv'
+)
+
+full_features = feature_sets['Set_C']
+
+assert len(full_features) == 40
+
+# ------------------------------------------------------------
+# 3. Identify high and moderate-shift predictors
+# ------------------------------------------------------------
+
+high_shift_features = shift.loc[
+
+    shift['PSI'] >= 0.25,
+
+    'Variable'
+
+].tolist()
+
+moderate_shift_features = shift.loc[
+
+    shift['PSI'].ge(0.10)
+
+    & shift['PSI'].lt(0.25),
+
+    'Variable'
+
+].tolist()
+
+shift_features = list(dict.fromkeys(
+
+    high_shift_features + moderate_shift_features
+
+))
+
+assert set(shift_features).issubset(full_features)
+
+print("HIGH-SHIFT PREDICTORS")
+print(high_shift_features)
+
+print("\nMODERATE-SHIFT PREDICTORS")
+print(moderate_shift_features)
+
+# ------------------------------------------------------------
+# 4. Identify BIOPRO predictors
+# ------------------------------------------------------------
+
+biopro_features = (
+
+    master.loc[
+
+        master['Source_Dataset']
+        .str.contains('BIOPRO', case=False, na=False),
+
+        'Harmonized_Name'
+
+    ]
+
+    .drop_duplicates()
+
+    .tolist()
+
+)
+
+biopro_features = [
+
+    f for f in full_features
+
+    if f in biopro_features
+
+]
+
+print("\nBIOPRO PREDICTORS")
+print(biopro_features)
+
+# ------------------------------------------------------------
+# 5. Define sensitivity configurations
+# ------------------------------------------------------------
+
+sensitivity_sets = {
+
+    'C_Full':
+
+        full_features,
+
+    'C_Without_High_Shift': [
+
+        f for f in full_features
+
+        if f not in high_shift_features
+
+    ],
+
+    'C_Without_High_Moderate_Shift': [
+
+        f for f in full_features
+
+        if f not in shift_features
+
+    ],
+
+    'High_Moderate_Shift_Only':
+
+        shift_features,
+
+    'BIOPRO_Only':
+
+        biopro_features,
+
+    'C_Without_BIOPRO': [
+
+        f for f in full_features
+
+        if f not in biopro_features
+
+    ]
+
+}
+
+configuration_df = pd.DataFrame([
+
+    {
+
+        'Configuration': name,
+
+        'Predictors': len(features),
+
+        'Included_Variables': ', '.join(features),
+
+        'Excluded_Variables': ', '.join(
+
+            sorted(
+
+                set(full_features) - set(features)
+
+            )
+
+        )
+
+    }
+
+    for name, features in sensitivity_sets.items()
+
+])
+
+display(configuration_df)
+
+# ------------------------------------------------------------
+# 6. Identify variable types
+# ------------------------------------------------------------
+
+type_map = (
+
+    master[['Harmonized_Name', 'Data_Type']]
+
+    .drop_duplicates()
+
+    .set_index('Harmonized_Name')['Data_Type']
+
+    .astype(str)
+
+    .str.strip()
+
+    .str.lower()
+
+    .to_dict()
+
+)
+
+categorical_features = [
+
+    f for f in full_features
+
+    if type_map.get(f) in [
+
+        'categorical',
+        'binary',
+        'ordinal',
+        'nominal'
+
+    ]
+
+]
+
+continuous_features = [
+
+    f for f in full_features
+
+    if f not in categorical_features
+
+]
+
+# ------------------------------------------------------------
+# 7. Construct adversarial dataset
+# ------------------------------------------------------------
+
+adv_df = pd.concat([
+
+    development[full_features].assign(
+        Survey_Period=0
+    ),
+
+    validation[full_features].assign(
+        Survey_Period=1
+    )
+
+], ignore_index=True)
+
+y = adv_df['Survey_Period']
+
+cv = StratifiedKFold(
+
+    n_splits=5,
+
+    shuffle=True,
+
+    random_state=RANDOM_SEED
+
+)
+
+cv_splits = list(
+    cv.split(adv_df, y)
+)
+
+# ------------------------------------------------------------
+# 8. Laboratory shift sensitivity analysis
+# ------------------------------------------------------------
+
+results_records = []
+fold_records = []
+
+for config_name, selected_features in (
+    sensitivity_sets.items()
+):
+
+    print("\n" + "=" * 60)
+    print(config_name)
+    print("=" * 60)
+
+    X = adv_df[selected_features]
+
+    numeric_columns = [
+
+        f for f in selected_features
+
+        if f in continuous_features
+
+    ]
+
+    categorical_columns = [
+
+        f for f in selected_features
+
+        if f in categorical_features
+
+    ]
+
+    transformers = []
+
+    if numeric_columns:
+
+        transformers.append((
+
+            'numeric',
+
+            Pipeline([
+
+                ('imputer', SimpleImputer(
+                    strategy='median'
+                )),
+
+                ('scaler', StandardScaler())
+
+            ]),
+
+            numeric_columns
+
+        ))
+
+    if categorical_columns:
+
+        transformers.append((
+
+            'categorical',
+
+            Pipeline([
+
+                ('imputer', SimpleImputer(
+                    strategy='constant',
+                    fill_value=-999
+                )),
+
+                ('encoder', OneHotEncoder(
+                    handle_unknown='ignore'
+                ))
+
+            ]),
+
+            categorical_columns
+
+        ))
+
+    preprocessor = ColumnTransformer(
+        transformers
+    )
+
+    models = {
+
+        'Logistic_Regression':
+
+            LogisticRegression(
+
+                max_iter=2000,
+
+                random_state=RANDOM_SEED
+
+            ),
+
+        'Random_Forest':
+
+            RandomForestClassifier(
+
+                n_estimators=300,
+
+                max_depth=8,
+
+                min_samples_leaf=10,
+
+                random_state=RANDOM_SEED,
+
+                n_jobs=1
+
+            )
+
+    }
+
+    for model_name, model in models.items():
+
+        pipeline = Pipeline([
+
+            ('preprocessing', preprocessor),
+
+            ('model', model)
+
+        ])
+
+        scores = cross_validate(
+
+            pipeline,
+
+            X,
+
+            y,
+
+            cv=cv_splits,
+
+            scoring={
+
+                'AUROC': 'roc_auc',
+
+                'AUPRC': 'average_precision',
+
+                'Balanced_Accuracy':
+                    'balanced_accuracy'
+
+            },
+
+            n_jobs=-1,
+
+            error_score='raise'
+
+        )
+
+        results_records.append({
+
+            'Configuration': config_name,
+
+            'Predictors': len(selected_features),
+
+            'Model': model_name,
+
+            'Mean_AUROC':
+                scores['test_AUROC'].mean(),
+
+            'SD_AUROC':
+                scores['test_AUROC'].std(ddof=1),
+
+            'Mean_AUPRC':
+                scores['test_AUPRC'].mean(),
+
+            'Mean_Balanced_Accuracy':
+                scores[
+                    'test_Balanced_Accuracy'
+                ].mean()
+
+        })
+
+        for fold in range(5):
+
+            fold_records.append({
+
+                'Configuration': config_name,
+
+                'Model': model_name,
+
+                'Fold': fold + 1,
+
+                'AUROC':
+                    scores['test_AUROC'][fold],
+
+                'AUPRC':
+                    scores['test_AUPRC'][fold],
+
+                'Balanced_Accuracy':
+                    scores[
+                        'test_Balanced_Accuracy'
+                    ][fold]
+
+            })
+
+        print(
+
+            model_name,
+
+            f"AUROC = {scores['test_AUROC'].mean():.4f}"
+
+        )
+
+sensitivity_df = pd.DataFrame(
+    results_records
+)
+
+fold_df = pd.DataFrame(
+    fold_records
+)
+
+# ------------------------------------------------------------
+# 9. Calculate change relative to full Set C
+# ------------------------------------------------------------
+
+reference = (
+
+    sensitivity_df.loc[
+
+        sensitivity_df['Configuration'] == 'C_Full'
+
+    ]
+
+    .set_index('Model')['Mean_AUROC']
+
+    .to_dict()
+
+)
+
+sensitivity_df['Reference_AUROC'] = (
+
+    sensitivity_df['Model'].map(reference)
+
+)
+
+sensitivity_df['Delta_AUROC_vs_Full'] = (
+
+    sensitivity_df['Mean_AUROC']
+
+    - sensitivity_df['Reference_AUROC']
+
+)
+
+# ------------------------------------------------------------
+# 10. Define candidate modeling feature sets
+# ------------------------------------------------------------
+
+modeling_feature_sets = {
+
+    'Set_A': feature_sets['Set_A'],
+
+    'Set_B': feature_sets['Set_B'],
+
+    'Set_C': feature_sets['Set_C'],
+
+    'Set_C_Shift_Reduced':
+
+        sensitivity_sets[
+            'C_Without_High_Moderate_Shift'
+        ]
+
+}
+
+# Measurement-adjusted feature set is pending
+# verified CDC correction equations.
+
+with open(
+
+    REPORT_DIR / 'Candidate_Modeling_Feature_Sets.json',
+
+    'w'
+
+) as f:
+
+    json.dump(
+        modeling_feature_sets,
+        f,
+        indent=4
+    )
+
+# ------------------------------------------------------------
+# 11. Partition validation and calibration data
+# ------------------------------------------------------------
+#
+# 40%: Model comparison and threshold selection
+# 30%: Probability calibration
+# 30%: Conformal calibration
+#
+# These are independent participant subsets.
+# The temporal test cohort remains unopened.
+# ------------------------------------------------------------
+
+TARGET = 'Albuminuria'
+
+model_validation, calibration_pool = train_test_split(
+
+    validation,
+
+    test_size=0.60,
+
+    stratify=validation[TARGET],
+
+    random_state=RANDOM_SEED
+
+)
+
+probability_calibration, conformal_calibration = (
+    train_test_split(
+
+        calibration_pool,
+
+        test_size=0.50,
+
+        stratify=calibration_pool[TARGET],
+
+        random_state=RANDOM_SEED + 1
+
+    )
+)
+
+partitions = {
+
+    'Development': development,
+
+    'Model_Validation': model_validation,
+
+    'Probability_Calibration':
+        probability_calibration,
+
+    'Conformal_Calibration':
+        conformal_calibration
+
+}
+
+PARTITION_DIR = (
+
+    BASE_DIR
+
+    / '02_Processed_Data'
+
+    / 'Modeling_Partitions'
+
+)
+
+PARTITION_DIR.mkdir(
+    parents=True,
+    exist_ok=True
+)
+
+# ------------------------------------------------------------
+# 12. Verify participant independence
+# ------------------------------------------------------------
+
+partition_ids = {
+
+    name: set(group['Participant_ID'])
+
+    for name, group in partitions.items()
+
+}
+
+partition_names = list(partitions.keys())
+
+for i, name1 in enumerate(partition_names):
+
+    for name2 in partition_names[i+1:]:
+
+        assert not (
+
+            partition_ids[name1]
+
+            & partition_ids[name2]
+
+        ), f"Participant overlap: {name1}, {name2}"
+
+assert sum(
+
+    len(partitions[name])
+
+    for name in [
+
+        'Model_Validation',
+
+        'Probability_Calibration',
+
+        'Conformal_Calibration'
+
+    ]
+
+) == len(validation)
+
+# ------------------------------------------------------------
+# 13. Save modeling partitions
+# ------------------------------------------------------------
+
+partition_records = []
+
+for name, group in partitions.items():
+
+    group = group.copy()
+
+    group['Modeling_Partition'] = name
+
+    output_path = (
+        PARTITION_DIR / f'{name}.parquet'
+    )
+
+    group.to_parquet(
+        output_path,
+        index=False
+    )
+
+    positives = int(group[TARGET].eq(1).sum())
+
+    partition_records.append({
+
+        'Partition': name,
+
+        'Participants': len(group),
+
+        'Positive_Cases': positives,
+
+        'Negative_Cases':
+            len(group) - positives,
+
+        'Positive_Prevalence_Pct':
+            100 * positives / len(group),
+
+        'File': output_path.name
+
+    })
+
+partition_summary_df = pd.DataFrame(
+    partition_records
+)
+
+# ------------------------------------------------------------
+# 14. Modeling protocol
+# ------------------------------------------------------------
+
+protocol = {
+
+    'Primary_Outcome':
+
+        'Albuminuria: UACR >= 30 mg/g',
+
+    'Study_Design':
+
+        'Repeated cross-sectional temporal validation',
+
+    'Development_Cycle':
+
+        '2015-2016',
+
+    'Validation_Calibration_Cycle':
+
+        '2017-March 2020',
+
+    'Temporal_Test_Cycle':
+
+        '2021-2023',
+
+    'Primary_Feature_Sets':
+
+        ['Set_A', 'Set_B', 'Set_C'],
+
+    'Shift_Sensitivity_Feature_Set':
+
+        'Set_C_Shift_Reduced',
+
+    'Candidate_Models': [
+
+        'Logistic Regression L2',
+
+        'Elastic Net Logistic Regression',
+
+        'Random Forest',
+
+        'XGBoost',
+
+        'LightGBM'
+
+    ],
+
+    'Continuous_Imputation':
+
+        'Median fitted within training folds',
+
+    'Categorical_Imputation':
+
+        'Explicit missing category',
+
+    'Scaling':
+
+        'Within training pipeline where appropriate',
+
+    'Categorical_Encoding':
+
+        'One-hot encoding where appropriate',
+
+    'Hyperparameter_Optimization':
+
+        'Development data only',
+
+    'Primary_Discrimination_Metric':
+
+        'AUROC',
+
+    'Additional_Discrimination_Metric':
+
+        'Average Precision (AUPRC)',
+
+    'Calibration_Metrics': [
+
+        'Brier Score',
+
+        'Log Loss',
+
+        'Calibration Intercept',
+
+        'Calibration Slope',
+
+        'Calibration Curve'
+
+    ],
+
+    'Calibration_Methods': [
+
+        'Uncalibrated',
+
+        'Platt Scaling',
+
+        'Isotonic Regression'
+
+    ],
+
+    'Uncertainty_Methods': [
+
+        'Predictive Entropy',
+
+        'Bootstrap Ensemble Variability',
+
+        'Split Conformal Prediction'
+
+    ],
+
+    'Conformal_Alpha_Levels': [
+
+        0.05,
+
+        0.10,
+
+        0.20
+
+    ],
+
+    'SMOTE_Primary_Analysis':
+
+        False,
+
+    'Outcome_Imputation':
+
+        False,
+
+    'Laboratory_Correction_Status':
+
+        'Pending official equation verification',
+
+    'Survey_Weighting_Status':
+
+        'Pending final estimand specification',
+
+    'Temporal_Test_Accessed':
+
+        False,
+
+    'Protocol_Status':
+
+        'Draft pending methodological approval'
+
+}
+
+with open(
+
+    REPORT_DIR / 'Draft_Modeling_Protocol.json',
+
+    'w'
+
+) as f:
+
+    json.dump(
+        protocol,
+        f,
+        indent=4
+    )
+
+protocol_df = pd.DataFrame([
+
+    {
+
+        'Protocol_Item': key,
+
+        'Specification':
+
+            json.dumps(value)
+
+            if isinstance(value, (list, dict))
+
+            else str(value)
+
+    }
+
+    for key, value in protocol.items()
+
+])
+
+# ------------------------------------------------------------
+# 15. Generate sensitivity comparison figure
+# ------------------------------------------------------------
+
+pivot = sensitivity_df.pivot(
+
+    index='Configuration',
+
+    columns='Model',
+
+    values='Mean_AUROC'
+
+)
+
+pivot = pivot.reindex(
+    list(sensitivity_sets.keys())
+)
+
+fig, ax = plt.subplots(figsize=(11, 7))
+
+pivot.plot(
+    kind='barh',
+    ax=ax
+)
+
+ax.axvline(
+
+    0.5,
+
+    color='black',
+
+    linestyle='--',
+
+    label='Random discrimination'
+
+)
+
+ax.set_xlim(0, 1)
+
+ax.set_xlabel('Cross-validated AUROC')
+
+ax.set_ylabel('')
+
+ax.set_title(
+
+    'Laboratory Contributions to Temporal Distribution Shift'
+
+)
+
+ax.legend()
+ax.grid(axis='x', alpha=0.2)
+
+plt.tight_layout()
+
+for extension in ['png', 'pdf']:
+
+    fig.savefig(
+
+        FIGURE_DIR /
+
+        f'01_Laboratory_Shift_Sensitivity.{extension}',
+
+        dpi=300,
+
+        bbox_inches='tight'
+
+    )
+
+plt.show()
+plt.close(fig)
+
+# ------------------------------------------------------------
+# 16. Save reports
+# ------------------------------------------------------------
+
+reports = {
+
+    'Feature_Configurations':
+        configuration_df,
+
+    'Shift_Sensitivity':
+        sensitivity_df,
+
+    'Cross_Validation_Folds':
+        fold_df,
+
+    'Modeling_Partitions':
+        partition_summary_df,
+
+    'Draft_Protocol':
+        protocol_df
+
+}
+
+report_path = (
+
+    REPORT_DIR /
+
+    '13_Laboratory_Shift_and_Modeling_Protocol.xlsx'
+
+)
+
+with pd.ExcelWriter(
+
+    report_path,
+
+    engine='openpyxl'
+
+) as writer:
+
+    for name, table in reports.items():
+
+        table.to_excel(
+
+            writer,
+
+            sheet_name=name,
+
+            index=False
+
+        )
+
+        table.to_csv(
+
+            REPORT_DIR / f'{name}.csv',
+
+            index=False
+
+        )
+
+# ------------------------------------------------------------
+# 17. Save checkpoint
+# ------------------------------------------------------------
+
+checkpoint = {
+
+    'Stage':
+
+        'Cell_13_Laboratory_Shift_and_Modeling_Protocol',
+
+    'Status':
+
+        'Sensitivity_Completed_Protocol_Pending_Approval',
+
+    'Execution_Date':
+
+        datetime.now().isoformat(),
+
+    'High_Shift_Predictors':
+
+        len(high_shift_features),
+
+    'Moderate_Shift_Predictors':
+
+        len(moderate_shift_features),
+
+    'BIOPRO_Predictors':
+
+        len(biopro_features),
+
+    'Sensitivity_Configurations':
+
+        len(sensitivity_sets),
+
+    'Adversarial_Model_Configurations':
+
+        len(sensitivity_df),
+
+    'Modeling_Partitions_Created':
+
+        True,
+
+    'Participant_Overlap':
+
+        False,
+
+    'Temporal_Test_Loaded':
+
+        False,
+
+    'Main_Outcome_Model_Trained':
+
+        False,
+
+    'Laboratory_Corrections_Applied':
+
+        False,
+
+    'Survey_Weighting_Applied':
+
+        False,
+
+    'Final_Protocol_Locked':
+
+        False
+
+}
+
+with open(
+
+    CHECKPOINT_DIR / 'Cell_13_Checkpoint.json',
+
+    'w'
+
+) as f:
+
+    json.dump(
+        checkpoint,
+        f,
+        indent=4
+    )
+
+# ------------------------------------------------------------
+# 18. Display results
+# ------------------------------------------------------------
+
+print("\n" + "=" * 70)
+print("LABORATORY SHIFT SENSITIVITY SUMMARY")
+print("=" * 70)
+
+for key, value in checkpoint.items():
+
+    print(f"{key}: {value}")
+
+print("\nFEATURE CONFIGURATIONS")
+
+display(configuration_df)
+
+print("\nADVERSARIAL SENSITIVITY RESULTS")
+
+display(sensitivity_df.round(4))
+
+print("\nMODELING PARTITIONS")
+
+display(partition_summary_df.round(4))
+
+print(f"\n[OK] Report saved to:\n{report_path}")
+
+print(f"\n[OK] Partitions saved to:\n{PARTITION_DIR}")
+
+print("\nCell 13 completed.")

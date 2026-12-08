@@ -1,0 +1,3021 @@
+# ============================================================
+# CELL 27G — Temporal Distribution Shift and SHAP
+# Version 27G.2.0
+# ============================================================
+
+import os
+import sys
+import json
+import time
+import hashlib
+import subprocess
+import importlib.util
+import warnings
+
+from pathlib import Path
+from datetime import datetime, timezone
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import joblib
+
+from scipy.stats import (
+    ks_2samp,
+    wasserstein_distance,
+    spearmanr,
+    chi2_contingency
+)
+
+from scipy.spatial.distance import jensenshannon
+
+from sklearn.compose import ColumnTransformer
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.impute import SimpleImputer
+from sklearn.pipeline import Pipeline
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from sklearn.metrics import roc_auc_score, average_precision_score
+
+from IPython.display import display
+
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+if importlib.util.find_spec("shap") is None:
+    subprocess.check_call([
+        sys.executable, "-m", "pip", "install", "-q", "shap"
+    ])
+
+import shap
+
+START = time.time()
+VERSION = "27G.2.0"
+SEED = 42
+RESUME = True
+BATCH_SIZE = 250
+BACKGROUND_N = 100
+
+MODELS = ["M1", "M2", "M3", "M4", "M6"]
+PRIMARY_MODELS = ["M2", "M4"]
+SCENARIO = "Unweighted_Calibration"
+ALPHA = 0.10
+SCREENING_THRESHOLD = 0.10
+
+# ============================================================
+# 1. DIRECTORIES
+# ============================================================
+
+BASE = Path("/content/drive/MyDrive/NHANES_Research")
+
+if not BASE.exists():
+    from google.colab import drive
+    drive.mount("/content/drive")
+
+assert BASE.exists()
+
+CP = BASE / "09_Checkpoints"
+
+PROTOCOL_DIR = (
+    BASE / "06_Uncertainty" / "Final_Research_Protocol"
+)
+
+RESULT = (
+    BASE / "07_Results" / "Temporal_Validation"
+    / "27G_Temporal_Shift_and_SHAP"
+)
+
+FIGURES = (
+    BASE / "08_Figures" / "Temporal_Validation"
+    / "27G_Temporal_Shift_and_SHAP"
+)
+
+ARTIFACTS = RESULT / "Analytical_Artifacts"
+
+SHAP_DIR = BASE / "04_Models" / "Temporal_SHAP_Artifacts"
+
+OLD_SHAP = BASE / "04_Models" / "SHAP_Artifacts"
+
+for folder in [RESULT, FIGURES, ARTIFACTS, SHAP_DIR]:
+    folder.mkdir(parents=True, exist_ok=True)
+
+# ============================================================
+# 2. HELPERS
+# ============================================================
+
+AUDIT = []
+
+def check(name, condition, details=""):
+    passed = bool(condition)
+
+    AUDIT.append({
+        "Check": name,
+        "Passed": passed,
+        "Details": str(details)
+    })
+
+    if not passed:
+        raise AssertionError(f"{name}: {details}")
+
+
+def sha(path):
+    h = hashlib.sha256()
+
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1048576), b""):
+            h.update(chunk)
+
+    return h.hexdigest()
+
+
+def read_json(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def write_json(data, path):
+    path = Path(path)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(
+            data, f, indent=4,
+            default=str, allow_nan=False
+        )
+
+    os.replace(tmp, path)
+
+
+def resolve(path):
+    path = Path(path)
+    return path if path.is_absolute() else BASE / path
+
+
+def relative(path):
+    return str(Path(path).relative_to(BASE))
+
+
+def verified(path, expected_hash):
+    path = resolve(path)
+
+    check(f"File exists: {path.name}", path.exists())
+
+    check(
+        f"Hash verified: {path.name}",
+        sha(path) == expected_hash
+    )
+
+    return path
+
+
+def checkpoint(stage):
+    return read_json(CP / f"Cell_{stage}_Checkpoint.json")
+
+
+def wmean(x, w):
+    x = np.asarray(x, dtype=float)
+    w = np.asarray(w, dtype=float)
+
+    valid = np.isfinite(x) & np.isfinite(w) & (w > 0)
+
+    if not valid.any():
+        return np.nan
+
+    return float(np.average(x[valid], weights=w[valid]))
+
+
+def ess(w):
+    w = np.asarray(w, dtype=float)
+    w = w[np.isfinite(w) & (w > 0)]
+
+    return float(w.sum()**2 / np.sum(w**2)) if len(w) else 0
+
+
+def rho(x, y):
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+
+    valid = np.isfinite(x) & np.isfinite(y)
+
+    if valid.sum() < 3:
+        return np.nan
+
+    if np.unique(x[valid]).size < 2:
+        return np.nan
+
+    if np.unique(y[valid]).size < 2:
+        return np.nan
+
+    return float(spearmanr(x[valid], y[valid]).statistic)
+
+
+def signature(data):
+    return hashlib.sha256(
+        json.dumps(
+            data, sort_keys=True, default=str
+        ).encode()
+    ).hexdigest()
+
+
+def bh_adjust(values):
+    p = np.asarray(values, dtype=float)
+    output = np.full(len(p), np.nan)
+
+    valid = np.flatnonzero(np.isfinite(p))
+
+    if not len(valid):
+        return output
+
+    order = valid[np.argsort(p[valid])]
+
+    adjusted = p[order] * len(order) / np.arange(1, len(order)+1)
+
+    adjusted = np.minimum.accumulate(adjusted[::-1])[::-1]
+
+    output[order] = np.minimum(adjusted, 1)
+
+    return output
+
+
+def save_parquet(df, path):
+    path = Path(path)
+    tmp = path.with_suffix(".tmp.parquet")
+    df.to_parquet(tmp, index=False)
+    os.replace(tmp, path)
+
+
+# ============================================================
+# 3. CHECKPOINT AND FROZEN ARTIFACT VERIFICATION
+# ============================================================
+
+print("\n[1/12] Verifying frozen research protocol...")
+
+c17 = checkpoint("17")
+c19 = checkpoint("19")
+c20 = checkpoint("20")
+c23 = checkpoint("23")
+c26 = checkpoint("26")
+c27c = checkpoint("27C")
+c27d = checkpoint("27D")
+c27e = checkpoint("27E")
+c27f = checkpoint("27F")
+
+check("Protocol locked", c26["Final_Protocol_Locked"])
+
+check(
+    "Cell 27G authorized",
+    c27f.get("Cell27G_Authorized", False)
+)
+
+for stage, cp in [
+    ("27C", c27c),
+    ("27D", c27d),
+    ("27E", c27e),
+    ("27F", c27f)
+]:
+    check(
+        f"{stage} integrity",
+        cp.get("All_Integrity_Checks_Passed", False)
+    )
+
+    for flag in [
+        "Base_Models_Retrained",
+        "Calibrators_Refitted",
+        "Conformal_Thresholds_Refitted",
+        "Threshold_Optimization_Performed",
+        "Feature_Selection_Changed"
+    ]:
+        if flag in cp:
+            check(f"{stage}: {flag}", not cp[flag])
+
+protocol_path = verified(
+    PROTOCOL_DIR / "Final_Research_Protocol.json",
+    c26["Protocol_SHA256"]
+)
+
+manifest_path = verified(
+    PROTOCOL_DIR / "Frozen_Artifact_Manifest.json",
+    c26["Manifest_SHA256"]
+)
+
+protocol = read_json(protocol_path)
+manifest = read_json(manifest_path)
+
+frozen_rows = []
+
+for artifact in manifest["Artifacts"]:
+    path = verified(
+        artifact["Path"],
+        artifact["SHA256"]
+    )
+
+    check(
+        f"Size verified: {path.name}",
+        path.stat().st_size == artifact["Size_Bytes"]
+    )
+
+    frozen_rows.append({
+        "Path": artifact["Path"],
+        "SHA256": artifact["SHA256"],
+        "Passed": True
+    })
+
+frozen_audit = pd.DataFrame(frozen_rows)
+
+print("Frozen artifacts verified:", len(frozen_audit))
+
+# ============================================================
+# 4. MODEL REGISTRY
+# ============================================================
+
+registry_path = verified(
+    BASE / "07_Results" / "Model_Selection"
+    / "Selected_Model_Registry.json",
+    c17["Model_Registry_SHA256"]
+)
+
+registry = read_json(registry_path)
+
+records = {
+    r["Model_ID"]: r
+    for r in registry["Models"]
+    if r["Model_ID"] in MODELS
+}
+
+check("Approved models available", set(records) == set(MODELS))
+
+check(
+    "Approved model IDs match final protocol",
+    set(MODELS) == set(protocol["Approved_Models"])
+)
+
+for mid, record in records.items():
+    verified(record["Model_Path"], record["Model_SHA256"])
+
+    check(
+        f"{mid} original measurement scenario",
+        record["Measurement_Scenario"] == "Original"
+    )
+
+FEATURES = list(dict.fromkeys(
+    feature
+    for mid in MODELS
+    for feature in records[mid]["Features"]
+))
+
+CAT = [
+    "Sex", "Education", "Diabetes_Status",
+    "Hypertension_History", "Heart_Failure",
+    "Coronary_Heart_Disease", "Angina",
+    "Heart_Attack", "Stroke", "Health_Insurance",
+    "Routine_Healthcare", "Smoking_Status"
+]
+
+CAT = [f for f in CAT if f in FEATURES]
+
+NUM = [f for f in FEATURES if f not in CAT]
+
+FEATURE_SETS = {
+    records[mid]["Feature_Set"]: records[mid]["Features"]
+    for mid in MODELS
+}
+
+print("Unique predictors:", len(FEATURES))
+
+# ============================================================
+# 5. LOAD ANALYTICAL DATA
+# ============================================================
+
+print("\n[2/12] Loading analytical partitions...")
+
+dev_path = (
+    BASE / "02_Processed_Data"
+    / "Modeling_Partitions" / "Development.parquet"
+)
+
+hist_path = (
+    BASE / "02_Processed_Data"
+    / "Modeling_Partitions" / "Conformal_Calibration.parquet"
+)
+
+temp_path = verified(
+    c27c["Temporal_Evaluation_Data_Path"],
+    c27c["Temporal_Evaluation_Data_SHA256"]
+)
+
+harm_path = (
+    BASE / "02_Processed_Data" / "Harmonized_Data"
+    / "NHANES_2015_2023_Harmonized_Adults.parquet"
+)
+
+dev = pd.read_parquet(dev_path).reset_index(drop=True)
+hist = pd.read_parquet(hist_path).reset_index(drop=True)
+temp = pd.read_parquet(temp_path).reset_index(drop=True)
+
+demographic_columns = [
+    "Age", "Sex", "Race_Ethnicity"
+]
+
+required = list(dict.fromkeys(
+    FEATURES + demographic_columns
+))
+
+harm = pd.read_parquet(
+    harm_path,
+    columns=["Participant_ID"] + required
+)
+
+check("Unique harmonized IDs", harm["Participant_ID"].is_unique)
+
+temp = temp.drop(
+    columns=[c for c in required if c in temp.columns]
+).merge(
+    harm,
+    on="Participant_ID",
+    how="left",
+    validate="one_to_one",
+    indicator=True
+)
+
+check("Temporal predictor matching", temp["_merge"].eq("both").all())
+
+temp = temp.drop(columns="_merge").reset_index(drop=True)
+
+del harm
+
+DATA = {
+    "Development": dev,
+    "Historical_Assessment": hist,
+    "Temporal_Test": temp
+}
+
+EXPECTED_N = {
+    "Development": 5347,
+    "Historical_Assessment": 2496,
+    "Temporal_Test": 5910
+}
+
+for name, df in DATA.items():
+    check(f"{name} sample size", len(df) == EXPECTED_N[name])
+
+    check(f"{name} unique IDs", df["Participant_ID"].is_unique)
+
+    check(
+        f"{name} binary outcome",
+        df["Albuminuria"].isin([0, 1]).all()
+    )
+
+    check(
+        f"{name} feature schema",
+        set(FEATURES).issubset(df.columns)
+    )
+
+COMPARISONS = [
+    ("Development", "Historical_Assessment"),
+    ("Development", "Temporal_Test"),
+    ("Historical_Assessment", "Temporal_Test")
+]
+
+for a, b in COMPARISONS:
+    check(
+        f"No participant overlap: {a} vs {b}",
+        not set(DATA[a]["Participant_ID"]).intersection(
+            DATA[b]["Participant_ID"]
+        )
+    )
+
+# ============================================================
+# 6. SURVEY WEIGHTS
+# ============================================================
+
+hist_pred_path = verified(
+    BASE / "07_Results" / "Calibration_Assessment"
+    / "Assessment_Predictions"
+    / "Cell19_Assessment_Predictions.parquet",
+    c19["Assessment_Predictions_SHA256"]
+)
+
+hist_pred = pd.read_parquet(hist_pred_path)
+
+check("Historical prediction IDs unique",
+      hist_pred["Participant_ID"].is_unique)
+
+hist_pred = (
+    hist_pred.set_index("Participant_ID")
+    .loc[hist["Participant_ID"]]
+    .reset_index()
+)
+
+check(
+    "Historical outcome agreement",
+    np.array_equal(hist["Albuminuria"], hist_pred["Albuminuria"])
+)
+
+WEIGHTS = {
+    "Development": dev["MEC_Weight"].to_numpy(float),
+
+    "Historical_Assessment":
+        hist_pred["Partition_Adjusted_Weight"].to_numpy(float),
+
+    "Temporal_Test": np.where(
+        temp["Eligible_Common_Weighted"].astype(bool),
+        temp["Phlebotomy_Weight"].to_numpy(float),
+        0.0
+    )
+}
+
+for name, w in WEIGHTS.items():
+    check(
+        f"{name} valid weights",
+        np.isfinite(w).all() and (w >= 0).all() and w.sum() > 0
+    )
+
+check(
+    "Temporal common domain N",
+    int((WEIGHTS["Temporal_Test"] > 0).sum()) == 5680
+)
+
+partition_summary = pd.DataFrame([
+    {
+        "Partition": name,
+        "N": len(df),
+        "Positive_N": int(df["Albuminuria"].sum()),
+        "Weighted_Eligible_N": int((WEIGHTS[name] > 0).sum()),
+        "Kish_ESS": ess(WEIGHTS[name]),
+        "Unweighted_Prevalence": df["Albuminuria"].mean(),
+        "Weighted_Prevalence": wmean(
+            df["Albuminuria"], WEIGHTS[name]
+        )
+    }
+    for name, df in DATA.items()
+])
+
+display(partition_summary)
+
+# ============================================================
+# 7. DISTRIBUTION SHIFT FUNCTIONS
+# ============================================================
+
+def psi_js(a, b):
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+
+    if a.sum() <= 0 or b.sum() <= 0:
+        return np.nan, np.nan
+
+    p = np.maximum(a / a.sum(), 1e-6)
+    q = np.maximum(b / b.sum(), 1e-6)
+
+    p /= p.sum()
+    q /= q.sum()
+
+    return (
+        float(np.sum((q-p)*np.log(q/p))),
+        float(jensenshannon(p, q, base=2)**2)
+    )
+
+
+def psi_category(value):
+    if not np.isfinite(value):
+        return "Unavailable"
+
+    if value < 0.10:
+        return "Low"
+
+    if value < 0.25:
+        return "Moderate"
+
+    return "High"
+
+
+def make_edges(x):
+    x = np.asarray(x, dtype=float)
+    x = x[np.isfinite(x)]
+
+    if len(x) == 0:
+        return np.array([-np.inf, np.inf])
+
+    q = np.unique(np.quantile(x, np.linspace(0, 1, 11)))
+
+    if len(q) == 1:
+        return np.array([
+            -np.inf, q[0], np.nextafter(q[0], np.inf), np.inf
+        ])
+
+    return np.r_[-np.inf, q[1:-1], np.inf]
+
+
+BINS = {f: make_edges(dev[f]) for f in NUM}
+
+
+def weighted_ks(a, b, wa, wb):
+    points = np.unique(np.r_[a, b])
+
+    ia = np.argsort(a)
+    ib = np.argsort(b)
+
+    ca = np.r_[0, np.cumsum(wa[ia]) / wa.sum()]
+    cb = np.r_[0, np.cumsum(wb[ib]) / wb.sum()]
+
+    fa = ca[np.searchsorted(a[ia], points, side="right")]
+    fb = cb[np.searchsorted(b[ib], points, side="right")]
+
+    return float(np.max(np.abs(fa-fb)))
+
+
+def numeric_shift(x, z, wx, wz, edges, weighted):
+    x = np.asarray(x, dtype=float)
+    z = np.asarray(z, dtype=float)
+
+    ix = np.isfinite(x) & (wx > 0)
+    iz = np.isfinite(z) & (wz > 0)
+
+    a, wa = x[ix], wx[ix]
+    b, wb = z[iz], wz[iz]
+
+    result = {
+        "Reference_Nonmissing_N": len(a),
+        "Target_Nonmissing_N": len(b)
+    }
+
+    if len(a) < 2 or len(b) < 2:
+        return result
+
+    ma, mb = wmean(a, wa), wmean(b, wb)
+
+    va = wmean((a-ma)**2, wa)
+    vb = wmean((b-mb)**2, wb)
+
+    pooled = np.sqrt((va+vb)/2)
+
+    wd = wasserstein_distance(
+        a, b, u_weights=wa, v_weights=wb
+    )
+
+    psi, js = psi_js(
+        np.histogram(a, bins=edges, weights=wa)[0],
+        np.histogram(b, bins=edges, weights=wb)[0]
+    )
+
+    if weighted:
+        ks = weighted_ks(a, b, wa, wb)
+        p = np.nan
+    else:
+        test = ks_2samp(a, b)
+        ks, p = test.statistic, test.pvalue
+
+    result.update({
+        "Reference_Mean": ma,
+        "Target_Mean": mb,
+        "Reference_SD": np.sqrt(va),
+        "Target_SD": np.sqrt(vb),
+        "PSI": psi,
+        "JS_Divergence": js,
+        "KS_Statistic": ks,
+        "P_Value": p,
+        "Wasserstein_Distance": wd,
+        "Normalized_Wasserstein":
+            wd / np.sqrt(va) if va > 0 else np.nan,
+        "SMD": (mb-ma)/pooled if pooled > 0 else np.nan
+    })
+
+    return result
+
+
+def categorical_shift(x, z, wx, wz, weighted):
+    x = pd.Series(x).reset_index(drop=True)
+    z = pd.Series(z).reset_index(drop=True)
+
+    ix = x.notna().to_numpy() & (wx > 0)
+    iz = z.notna().to_numpy() & (wz > 0)
+
+    a = x[ix].astype(str).to_numpy()
+    b = z[iz].astype(str).to_numpy()
+
+    wa, wb = wx[ix], wz[iz]
+
+    levels = sorted(set(a).union(b))
+
+    result = {
+        "Reference_Nonmissing_N": len(a),
+        "Target_Nonmissing_N": len(b)
+    }
+
+    if not len(a) or not len(b):
+        return result
+
+    ca = np.array([wa[a == level].sum() for level in levels])
+    cb = np.array([wb[b == level].sum() for level in levels])
+
+    psi, js = psi_js(ca, cb)
+
+    p = np.nan
+    cramer = np.nan
+    sparse = np.nan
+
+    if not weighted and len(levels) > 1:
+        table = np.vstack([ca, cb])
+
+        chi2, p, _, expected = chi2_contingency(
+            table, correction=False
+        )
+
+        cramer = np.sqrt(chi2 / table.sum())
+        sparse = int((expected < 5).sum())
+
+    result.update({
+        "PSI": psi,
+        "JS_Divergence": js,
+        "P_Value": p,
+        "Cramers_V": cramer,
+        "Sparse_Expected_Cells": sparse
+    })
+
+    return result
+
+
+# Unit tests
+
+test_psi, test_js = psi_js([10, 20, 30], [10, 20, 30])
+
+check("Identical PSI test", np.isclose(test_psi, 0))
+check("Identical JS test", np.isclose(test_js, 0))
+check("Kish ESS test", np.isclose(ess(np.ones(10)), 10))
+
+check(
+    "Weighted KS test",
+    np.isclose(
+        weighted_ks(
+            np.array([1, 2, 3]),
+            np.array([1, 2, 3]),
+            np.ones(3), np.ones(3)
+        ), 0
+    )
+)
+
+# ============================================================
+# 8. TEMPORAL SHIFT ANALYSIS
+# ============================================================
+
+print("\n[3/12] Measuring distribution and missingness shift...")
+
+shift_rows = []
+missing_rows = []
+
+for a, b in COMPARISONS:
+    source, target = DATA[a], DATA[b]
+    comparison = f"{a}_vs_{b}"
+
+    for evaluation in ["Unweighted", "Survey_Weighted"]:
+        weighted = evaluation == "Survey_Weighted"
+
+        wx = WEIGHTS[a] if weighted else np.ones(len(source))
+        wz = WEIGHTS[b] if weighted else np.ones(len(target))
+
+        for feature in FEATURES:
+            base = {
+                "Comparison": comparison,
+                "Evaluation": evaluation,
+                "Feature": feature,
+                "Feature_Type":
+                    "Categorical" if feature in CAT else "Numerical"
+            }
+
+            if feature in CAT:
+                metrics = categorical_shift(
+                    source[feature], target[feature],
+                    wx, wz, weighted
+                )
+            else:
+                metrics = numeric_shift(
+                    source[feature], target[feature],
+                    wx, wz, BINS[feature], weighted
+                )
+
+            shift_rows.append({
+                **base,
+                **metrics,
+                "PSI_Category":
+                    psi_category(metrics.get("PSI", np.nan))
+            })
+
+            mx = wmean(source[feature].isna(), wx)
+            mz = wmean(target[feature].isna(), wz)
+
+            missing_rows.append({
+                **base,
+                "Reference_Missingness": mx,
+                "Target_Missingness": mz,
+                "Missingness_Difference": mz-mx,
+                "Absolute_Missingness_Difference": abs(mz-mx)
+            })
+
+shift = pd.DataFrame(shift_rows)
+missingness = pd.DataFrame(missing_rows)
+
+shift["BH_Adjusted_P_Value"] = np.nan
+
+for _, idx in shift.groupby(
+    ["Comparison", "Evaluation"]
+).groups.items():
+
+    shift.loc[idx, "BH_Adjusted_P_Value"] = bh_adjust(
+        shift.loc[idx, "P_Value"]
+    )
+
+shift["Design_Adjusted_Inference"] = False
+
+shift_summary = (
+    shift.groupby(["Comparison", "Evaluation", "PSI_Category"])
+    .size().reset_index(name="Feature_Count")
+)
+
+PRIMARY_COMPARISON = "Historical_Assessment_vs_Temporal_Test"
+
+primary_shift = shift.loc[
+    shift["Comparison"].eq(PRIMARY_COMPARISON)
+    & shift["Evaluation"].eq("Survey_Weighted")
+].sort_values("PSI", ascending=False)
+
+save_parquet(shift, ARTIFACTS / "Distribution_Shift.parquet")
+
+display(primary_shift.head(15))
+
+# ============================================================
+# 9. ADVERSARIAL VALIDATION WITH RESUME
+# ============================================================
+
+print("\n[4/12] Running adversarial validation...")
+
+ADV_DIR = ARTIFACTS / "Adversarial_Validation"
+ADV_DIR.mkdir(exist_ok=True)
+
+
+def adversarial_estimator(features, algorithm, missing_only):
+    if algorithm == "Logistic_Regression":
+        clf = LogisticRegression(max_iter=3000, random_state=SEED)
+    else:
+        clf = RandomForestClassifier(
+            n_estimators=200,
+            min_samples_leaf=10,
+            max_features="sqrt",
+            random_state=SEED,
+            n_jobs=2
+        )
+
+    if missing_only:
+        return clf
+
+    numeric = [f for f in features if f not in CAT]
+    categorical = [f for f in features if f in CAT]
+
+    transformers = []
+
+    if numeric:
+        steps = [("imputer", SimpleImputer(strategy="median"))]
+
+        if algorithm == "Logistic_Regression":
+            steps.append(("scaler", StandardScaler()))
+
+        transformers.append(("num", Pipeline(steps), numeric))
+
+    if categorical:
+        transformers.append((
+            "cat",
+            Pipeline([
+                ("imputer", SimpleImputer(
+                    strategy="constant", fill_value=-999
+                )),
+                ("encoder", OneHotEncoder(
+                    handle_unknown="ignore",
+                    sparse_output=False
+                ))
+            ]),
+            categorical
+        ))
+
+    return Pipeline([
+        ("preprocessing", ColumnTransformer(transformers)),
+        ("classifier", clf)
+    ])
+
+
+adv_rows = []
+adv_predictions = []
+
+data_hashes = {
+    "Development": sha(dev_path),
+    "Historical_Assessment": sha(hist_path),
+    "Temporal_Test": sha(temp_path),
+    "Harmonized": sha(harm_path)
+}
+
+for a, b in COMPARISONS:
+    source, target = DATA[a], DATA[b]
+    comparison = f"{a}_vs_{b}"
+
+    y_cycle = np.r_[
+        np.zeros(len(source), dtype=int),
+        np.ones(len(target), dtype=int)
+    ]
+
+    ids = np.r_[source["Participant_ID"], target["Participant_ID"]]
+
+    folds = list(StratifiedKFold(
+        n_splits=5,
+        shuffle=True,
+        random_state=SEED
+    ).split(np.zeros(len(y_cycle)), y_cycle))
+
+    fold_ids = np.zeros(len(y_cycle), dtype=int)
+
+    for i, (_, val) in enumerate(folds, 1):
+        fold_ids[val] = i
+
+    for set_name, features in FEATURE_SETS.items():
+
+        X = pd.concat(
+            [source[features], target[features]],
+            ignore_index=True
+        ).astype(float)
+
+        for input_type in ["Predictor_Values", "Missingness_Only"]:
+
+            missing_only = input_type == "Missingness_Only"
+
+            X_input = X.isna().astype(float) if missing_only else X
+
+            for algorithm in ["Logistic_Regression", "Random_Forest"]:
+
+                run = "__".join([
+                    comparison, set_name, input_type, algorithm
+                ])
+
+                out = ADV_DIR / f"{run}.parquet"
+                meta = ADV_DIR / f"{run}.json"
+
+                sig = signature({
+                    "Version": VERSION,
+                    "Run": run,
+                    "Features": features,
+                    "Seed": SEED,
+                    "Data_Hashes": data_hashes
+                })
+
+                cached = False
+
+                if RESUME and out.exists() and meta.exists():
+                    m = read_json(meta)
+
+                    cached = (
+                        m.get("Signature") == sig
+                        and m.get("SHA256") == sha(out)
+                    )
+
+                if cached:
+                    pred = pd.read_parquet(out)
+                    print("Resumed:", run)
+                else:
+                    estimator = adversarial_estimator(
+                        features, algorithm, missing_only
+                    )
+
+                    p = cross_val_predict(
+                        estimator,
+                        X_input,
+                        y_cycle,
+                        cv=folds,
+                        method="predict_proba",
+                        n_jobs=1
+                    )[:, 1]
+
+                    pred = pd.DataFrame({
+                        "Participant_ID": ids,
+                        "Observed_Cycle": y_cycle,
+                        "OOF_Probability": p,
+                        "CV_Fold": fold_ids
+                    })
+
+                    save_parquet(pred, out)
+
+                    write_json({
+                        "Signature": sig,
+                        "SHA256": sha(out)
+                    }, meta)
+
+                    print("Completed:", run)
+
+                check(
+                    f"Adversarial alignment: {run}",
+                    np.array_equal(pred["Participant_ID"], ids)
+                    and np.array_equal(pred["Observed_Cycle"], y_cycle)
+                    and np.array_equal(pred["CV_Fold"], fold_ids)
+                )
+
+                p = pred["OOF_Probability"].to_numpy()
+
+                fold_auc = [
+                    roc_auc_score(y_cycle[val], p[val])
+                    for _, val in folds
+                ]
+
+                adv_rows.append({
+                    "Comparison": comparison,
+                    "Feature_Set": set_name,
+                    "Input_Type": input_type,
+                    "Algorithm": algorithm,
+                    "N": len(y_cycle),
+                    "Predictors": len(features),
+                    "OOF_AUROC": roc_auc_score(y_cycle, p),
+                    "OOF_AUPRC": average_precision_score(y_cycle, p),
+                    "Fold_AUROC_Mean": np.mean(fold_auc),
+                    "Fold_AUROC_SD": np.std(fold_auc, ddof=1),
+                    "Target_Cycle_Proportion": y_cycle.mean(),
+                    "Outcome_Used_As_Predictor": False,
+                    "Screening_Model_Modified": False
+                })
+
+                adv_predictions.append(pred.assign(
+                    Comparison=comparison,
+                    Feature_Set=set_name,
+                    Input_Type=input_type,
+                    Algorithm=algorithm
+                ))
+
+adversarial = pd.DataFrame(adv_rows)
+
+save_parquet(
+    pd.concat(adv_predictions, ignore_index=True),
+    ARTIFACTS / "Adversarial_Predictions.parquet"
+)
+
+check(
+    "All adversarial configurations completed",
+    len(adversarial) == len(COMPARISONS)*len(FEATURE_SETS)*4
+)
+
+display(adversarial)
+
+# ============================================================
+# 10. SHAP HELPERS
+# ============================================================
+
+def dense(X):
+    if hasattr(X, "toarray"):
+        X = X.toarray()
+
+    return np.asarray(X, dtype=np.float64)
+
+
+def feature_mapping(preprocessing, features):
+    names = preprocessing.get_feature_names_out()
+    ordered = sorted(features, key=len, reverse=True)
+
+    mapping = []
+
+    for name in names:
+        clean = name.split("__", 1)[-1]
+
+        matches = [
+            f for f in ordered
+            if clean == f or clean.startswith(f + "_")
+        ]
+
+        if not matches:
+            raise ValueError(f"Unmapped encoded feature: {name}")
+
+        mapping.append(matches[0])
+
+    return mapping
+
+
+def grouped_values(values, mapping, features):
+    result = np.zeros((len(values), len(features)))
+
+    for j, feature in enumerate(features):
+        idx = [i for i, f in enumerate(mapping) if f == feature]
+
+        if not idx:
+            raise ValueError(f"No encoded columns: {feature}")
+
+        result[:, j] = values[:, idx].sum(axis=1)
+
+    return result
+
+
+def normalize_explanation(explanation, n, d):
+    values = np.asarray(explanation.values)
+    bases = np.asarray(explanation.base_values)
+
+    if values.ndim == 3:
+        assert values.shape[-1] == 2
+
+        values = values[:, :, 1]
+
+        if bases.ndim == 2:
+            bases = bases[:, 1]
+        elif bases.ndim == 1 and bases.size == 2:
+            bases = bases[1]
+
+    if bases.ndim == 0 or bases.size == 1:
+        bases = np.repeat(float(bases.ravel()[0]), n)
+    else:
+        bases = bases.reshape(-1)
+
+    assert values.shape == (n, d)
+    assert bases.shape == (n,)
+
+    return values, bases
+
+
+def native_output(model, X, algorithm):
+    if "Random_Forest" in algorithm:
+        return model.predict_proba(X)[:, 1]
+
+    if "XGBoost" in algorithm:
+        return model.predict(X, output_margin=True)
+
+    if "LightGBM" in algorithm:
+        return model.predict(X, raw_score=True)
+
+    if "Logistic" in algorithm:
+        return model.decision_function(X)
+
+    raise ValueError(algorithm)
+
+
+# ============================================================
+# 11. TEMPORAL SHAP
+# ============================================================
+
+print("\n[5/12] Computing temporal SHAP explanations...")
+
+shap_audit_rows = []
+shap_paths = {}
+
+for mid in MODELS:
+    record = records[mid]
+    features = record["Features"]
+    algorithm = record["Algorithm"]
+
+    model_path = verified(
+        record["Model_Path"], record["Model_SHA256"]
+    )
+
+    out = SHAP_DIR / f"{mid}_Temporal_SHAP.parquet"
+    meta_path = SHAP_DIR / f"{mid}_Temporal_SHAP_Metadata.json"
+
+    old_dev_path = OLD_SHAP / f"{mid}_Development_SHAP.parquet"
+    old_hist_path = OLD_SHAP / f"{mid}_Assessment_SHAP.parquet"
+
+    check(f"{mid} historical SHAP exists",
+          old_dev_path.exists() and old_hist_path.exists())
+
+    old_dev = pd.read_parquet(old_dev_path)
+    old_hist = pd.read_parquet(old_hist_path)
+
+    sig = signature({
+        "Version": VERSION,
+        "Model_SHA256": record["Model_SHA256"],
+        "Data_Hashes": data_hashes,
+        "Historical_SHAP_SHA256": sha(old_hist_path),
+        "Development_SHAP_SHA256": sha(old_dev_path),
+        "SHAP_Version": shap.__version__,
+        "Features": features,
+        "Precision": "float64"
+    })
+
+    cached = False
+
+    if RESUME and out.exists() and meta_path.exists():
+        meta = read_json(meta_path)
+
+        cached = (
+            meta.get("Signature") == sig
+            and meta.get("Output_SHA256") == sha(out)
+            and meta.get("Additivity_Passed", False)
+        )
+
+    if cached:
+        table = pd.read_parquet(out)
+        print("Resumed SHAP:", mid)
+
+    else:
+        print("\nExplaining:", mid, algorithm)
+
+        pipeline = joblib.load(model_path)
+
+        preprocessing = pipeline[:-1]
+        model = pipeline.steps[-1][1]
+
+        X = temp[features].astype(float)
+
+        encoded = dense(preprocessing.transform(X))
+
+        mapping = feature_mapping(preprocessing, features)
+
+        check(
+            f"{mid} encoded dimensions",
+            len(mapping) == encoded.shape[1]
+        )
+
+        reproduced = pipeline.predict_proba(X)[:, 1]
+
+        frozen = temp[f"{mid}__Original"].to_numpy(float)
+
+        max_diff = float(np.max(np.abs(reproduced-frozen)))
+
+        check(
+            f"{mid} frozen prediction reproduction",
+            np.allclose(reproduced, frozen, atol=1e-8, rtol=0),
+            max_diff
+        )
+
+        native = native_output(model, encoded, algorithm)
+
+        if "Logistic" in algorithm:
+
+            # Recover the original linear SHAP reference.
+            # Linear independent SHAP = coefficient * (x - E[x]).
+            # The historical SHAP artifact permits recovery of
+            # the grouped feature-specific reference contribution.
+
+            old_ids = old_dev["Participant_ID"]
+
+            reference = (
+                dev.set_index("Participant_ID")
+                .loc[old_ids, features]
+                .astype(float)
+            )
+
+            reference_encoded = dense(
+                preprocessing.transform(reference)
+            )
+
+            coefficients = np.asarray(model.coef_).reshape(-1)
+
+            raw_reference = reference_encoded * coefficients
+
+            grouped_reference = grouped_values(
+                raw_reference, mapping, features
+            )
+
+            old_values = old_dev[
+                [f"SHAP__{f}" for f in features]
+            ].to_numpy(float)
+
+            offsets = grouped_reference - old_values
+
+            offsets_mean = offsets.mean(axis=0)
+
+            check(
+                f"{mid} historical linear reference recovery",
+                np.allclose(
+                    offsets,
+                    offsets_mean[None, :],
+                    atol=1e-5,
+                    rtol=0
+                )
+            )
+
+            values = grouped_values(
+                encoded * coefficients, mapping, features
+            ) - offsets_mean
+
+            base = float(old_dev["Base_Value"].mean())
+
+            bases = np.repeat(base, len(encoded))
+
+            method = "Linear_Independent"
+            scale = "Log_Odds"
+
+        else:
+            explainer = shap.TreeExplainer(
+                model,
+                feature_perturbation="tree_path_dependent",
+                model_output="raw"
+            )
+
+            value_batches = []
+            base_batches = []
+
+            for start in range(0, len(encoded), BATCH_SIZE):
+                end = min(start+BATCH_SIZE, len(encoded))
+
+                batch = encoded[start:end]
+
+                explanation = explainer(
+                    batch, check_additivity=False
+                )
+
+                v, bv = normalize_explanation(
+                    explanation,
+                    len(batch),
+                    encoded.shape[1]
+                )
+
+                value_batches.append(
+                    grouped_values(v, mapping, features)
+                )
+
+                base_batches.append(bv)
+
+                print(
+                    f"{mid}: {end}/{len(encoded)}",
+                    end="\r"
+                )
+
+            print()
+
+            values = np.vstack(value_batches)
+            bases = np.concatenate(base_batches)
+
+            method = "Tree_Path_Dependent"
+
+            scale = (
+                "Probability"
+                if "Random_Forest" in algorithm
+                else "Log_Odds"
+            )
+
+        reconstructed = bases + values.sum(axis=1)
+
+        errors = np.abs(native-reconstructed)
+
+        tolerance = 1e-4 if scale == "Probability" else 1e-3
+
+        check(
+            f"{mid} temporal SHAP additivity",
+            np.isfinite(errors).all()
+            and (errors <= tolerance).all(),
+            float(errors.max())
+        )
+
+        # Ensure the explanation reference remains comparable
+        # with Cell 23.
+
+        check(
+            f"{mid} historical SHAP reference compatibility",
+            np.allclose(
+                bases,
+                float(old_hist["Base_Value"].mean()),
+                atol=tolerance,
+                rtol=0
+            )
+        )
+
+        table = pd.DataFrame(
+            values,
+            columns=[f"SHAP__{f}" for f in features]
+        )
+
+        table.insert(0, "Participant_ID", temp["Participant_ID"])
+
+        table["Albuminuria"] = temp["Albuminuria"]
+        table["Base_Value"] = bases
+        table["Model_Output"] = native
+        table["Reconstructed_Output"] = reconstructed
+        table["Additivity_Error"] = errors
+        table["Output_Scale"] = scale
+        table["Explanation_Method"] = method
+        table["Model_ID"] = mid
+        table["Partition"] = "Temporal_Test"
+
+        save_parquet(table, out)
+
+        write_json({
+            "Version": VERSION,
+            "Signature": sig,
+            "Model_ID": mid,
+            "N": len(table),
+            "Output_Scale": scale,
+            "Explanation_Method": method,
+            "Maximum_Additivity_Error": float(errors.max()),
+            "Maximum_Frozen_Probability_Difference": max_diff,
+            "Additivity_Tolerance": tolerance,
+            "Additivity_Passed": True,
+            "Output_SHA256": sha(out)
+        }, meta_path)
+
+        del pipeline, model, encoded
+
+    meta = read_json(meta_path)
+
+    check(
+        f"{mid} SHAP artifact alignment",
+        np.array_equal(table["Participant_ID"], temp["Participant_ID"])
+    )
+
+    check(
+        f"{mid} SHAP artifact hash",
+        sha(out) == meta["Output_SHA256"]
+    )
+
+    check(
+        f"{mid} final additivity verification",
+        table["Additivity_Error"].le(
+            meta["Additivity_Tolerance"]
+        ).all()
+    )
+
+    shap_paths[mid] = out
+
+    shap_audit_rows.append({
+        **meta,
+        "Resumed": cached,
+        "Path": relative(out)
+    })
+
+shap_audit = pd.DataFrame(shap_audit_rows)
+
+display(shap_audit)
+
+# ============================================================
+# 12. GLOBAL SHAP IMPORTANCE
+# ============================================================
+
+print("\n[6/12] Comparing SHAP importance across cycles...")
+
+importance_rows = []
+historical_audit_rows = []
+SHAP_CACHE = {}
+
+for mid in MODELS:
+    features = records[mid]["Features"]
+
+    paths = {
+        "Development":
+            OLD_SHAP / f"{mid}_Development_SHAP.parquet",
+
+        "Historical_Assessment":
+            OLD_SHAP / f"{mid}_Assessment_SHAP.parquet",
+
+        "Temporal_Test":
+            shap_paths[mid]
+    }
+
+    temporal_scale = shap_audit.loc[
+        shap_audit["Model_ID"].eq(mid), "Output_Scale"
+    ].iloc[0]
+
+    for partition, path in paths.items():
+        table = pd.read_parquet(path)
+
+        cols = [f"SHAP__{f}" for f in features]
+
+        check(
+            f"{mid} {partition} unique IDs",
+            table["Participant_ID"].is_unique
+        )
+
+        check(
+            f"{mid} {partition} finite SHAP",
+            np.isfinite(table[cols].to_numpy(float)).all()
+        )
+
+        # Normalize naming only, not SHAP values.
+
+        scale = (
+            table["Output_Scale"].astype(str)
+            .str.lower().str.replace(r"[^a-z0-9]", "", regex=True)
+        )
+
+        expected = "".join(
+            c for c in temporal_scale.lower() if c.isalnum()
+        )
+
+        check(
+            f"{mid} {partition} output scale",
+            scale.eq(expected).all(),
+            scale.unique()
+        )
+
+        tolerance = (
+            1e-4 if temporal_scale == "Probability" else 1e-3
+        )
+
+        check(
+            f"{mid} {partition} additivity",
+            table["Additivity_Error"].le(tolerance).all()
+        )
+
+        methods = (
+            table["Explanation_Method"].astype(str)
+            .str.lower()
+        )
+
+        if "Logistic" in records[mid]["Algorithm"]:
+            compatible = methods.str.contains("linear").all()
+        else:
+            compatible = (
+                methods.str.contains("tree")
+                & methods.str.contains("path")
+            ).all()
+
+        check(
+            f"{mid} {partition} method compatibility",
+            compatible
+        )
+
+        lookup = pd.Series(
+            WEIGHTS[partition],
+            index=DATA[partition]["Participant_ID"]
+        )
+
+        w = table["Participant_ID"].map(lookup).to_numpy(float)
+
+        check(
+            f"{mid} {partition} survey weight alignment",
+            np.isfinite(w).all()
+        )
+
+        SHAP_CACHE[(mid, partition)] = table
+
+        historical_audit_rows.append({
+            "Model_ID": mid,
+            "Partition": partition,
+            "N": len(table),
+            "Output_Scale": temporal_scale,
+            "Maximum_Additivity_Error":
+                table["Additivity_Error"].max(),
+            "SHA256": sha(path)
+        })
+
+        for evaluation in ["Unweighted", "Survey_Weighted"]:
+            weights = np.ones(len(table)) if evaluation == "Unweighted" else w
+
+            means = np.array([
+                wmean(np.abs(table[col]), weights)
+                for col in cols
+            ])
+
+            total = means.sum()
+
+            for j, feature in enumerate(features):
+                importance_rows.append({
+                    "Model_ID": mid,
+                    "Partition": partition,
+                    "Evaluation": evaluation,
+                    "Feature": feature,
+                    "N": int((weights > 0).sum()),
+                    "Kish_ESS": ess(weights),
+                    "Output_Scale": temporal_scale,
+                    "Mean_Absolute_SHAP": means[j],
+                    "Mean_Signed_SHAP":
+                        wmean(table[f"SHAP__{feature}"], weights),
+                    "Importance_Percentage":
+                        100*means[j]/total if total > 0 else np.nan
+                })
+
+importance = pd.DataFrame(importance_rows)
+
+importance["Rank"] = importance.groupby(
+    ["Model_ID", "Partition", "Evaluation"]
+)["Mean_Absolute_SHAP"].rank(
+    ascending=False, method="average"
+)
+
+historical_shap_audit = pd.DataFrame(historical_audit_rows)
+
+# ============================================================
+# 13. SHAP RANK STABILITY
+# ============================================================
+
+stability_rows = []
+change_rows = []
+
+for mid in MODELS:
+    for evaluation in ["Unweighted", "Survey_Weighted"]:
+
+        selected = importance.loc[
+            importance["Model_ID"].eq(mid)
+            & importance["Evaluation"].eq(evaluation)
+        ]
+
+        for a, b in COMPARISONS:
+            first = selected.loc[selected["Partition"].eq(a)]
+            second = selected.loc[selected["Partition"].eq(b)]
+
+            merged = first.merge(
+                second,
+                on="Feature",
+                suffixes=("_Reference", "_Target"),
+                validate="one_to_one"
+            )
+
+            top5a = set(first.nlargest(5, "Mean_Absolute_SHAP")["Feature"])
+            top5b = set(second.nlargest(5, "Mean_Absolute_SHAP")["Feature"])
+
+            top10a = set(first.nlargest(10, "Mean_Absolute_SHAP")["Feature"])
+            top10b = set(second.nlargest(10, "Mean_Absolute_SHAP")["Feature"])
+
+            comparison = f"{a}_vs_{b}"
+
+            stability_rows.append({
+                "Model_ID": mid,
+                "Evaluation": evaluation,
+                "Comparison": comparison,
+                "Features": len(merged),
+                "Spearman_Rank_Correlation": rho(
+                    merged["Mean_Absolute_SHAP_Reference"],
+                    merged["Mean_Absolute_SHAP_Target"]
+                ),
+                "Top5_Overlap": len(top5a & top5b),
+                "Top10_Overlap": len(top10a & top10b),
+                "Top10_Jaccard":
+                    len(top10a & top10b)/len(top10a | top10b)
+            })
+
+            for row in merged.itertuples(index=False):
+                change_rows.append({
+                    "Model_ID": mid,
+                    "Evaluation": evaluation,
+                    "Comparison": comparison,
+                    "Feature": row.Feature,
+                    "Reference_Importance":
+                        row.Mean_Absolute_SHAP_Reference,
+                    "Target_Importance":
+                        row.Mean_Absolute_SHAP_Target,
+                    "Reference_Importance_Percentage":
+                        row.Importance_Percentage_Reference,
+                    "Target_Importance_Percentage":
+                        row.Importance_Percentage_Target,
+                    "Importance_Percentage_Point_Change":
+                        row.Importance_Percentage_Target
+                        - row.Importance_Percentage_Reference,
+                    "Reference_Rank": row.Rank_Reference,
+                    "Target_Rank": row.Rank_Target,
+                    "Rank_Change":
+                        row.Rank_Target-row.Rank_Reference
+                })
+
+stability = pd.DataFrame(stability_rows)
+importance_changes = pd.DataFrame(change_rows)
+
+display(stability)
+
+# ============================================================
+# 14. FROZEN CONFORMAL DECISIONS
+# ============================================================
+
+print("\n[7/12] Loading frozen conformal decisions...")
+
+conformal_path = verified(
+    c27d["Temporal_Conformal_Predictions_Path"],
+    c27d["Temporal_Conformal_Predictions_SHA256"]
+)
+
+conformal = pd.read_parquet(conformal_path)
+
+check(
+    "Conformal prediction IDs unique",
+    conformal["Participant_ID"].is_unique
+)
+
+conformal = (
+    conformal.set_index("Participant_ID")
+    .loc[temp["Participant_ID"]]
+    .reset_index()
+)
+
+check(
+    "Conformal outcome alignment",
+    np.array_equal(conformal["Albuminuria"], temp["Albuminuria"])
+)
+
+conformal_registry_path = verified(
+    BASE / "06_Uncertainty" / "Conformal_Prediction"
+    / "Conformal_Registry.json",
+    c20["Conformal_Registry_SHA256"]
+)
+
+conformal_registry = read_json(conformal_registry_path)
+
+configs = pd.DataFrame(conformal_registry["Configurations"])
+
+configs = configs.loc[
+    configs["Model_ID"].isin(MODELS)
+    & configs["Probability_Scenario"].eq(SCENARIO)
+    & np.isclose(configs["Alpha"], ALPHA)
+].copy()
+
+check("Primary conformal configurations", len(configs) == 10)
+
+# ============================================================
+# 15. ERROR, UNCERTAINTY AND SUBGROUP EXPLANATIONS
+# ============================================================
+
+print("\n[8/12] Explaining errors and uncertainty...")
+
+y = temp["Albuminuria"].to_numpy(int)
+
+group_rows = []
+
+# Demographic categories are used for descriptive explanation
+# summaries, not to change any model.
+
+temp["Age_Group"] = pd.cut(
+    temp["Age"],
+    bins=[19, 39, 59, np.inf],
+    labels=["20-39", "40-59", "60+"]
+)
+
+temp["Sex_Group"] = temp["Sex"].map({
+    1: "Male",
+    2: "Female"
+})
+
+temp["Race_Group"] = temp["Race_Ethnicity"].map({
+    1: "Mexican American",
+    2: "Other Hispanic",
+    3: "Non-Hispanic White",
+    4: "Non-Hispanic Black",
+    6: "Non-Hispanic Asian",
+    7: "Other or Multiracial"
+})
+
+
+def summarize_group(mid, table, mask, weights,
+                    group_type, group, evaluation):
+
+    mask = np.asarray(mask, dtype=bool) & (weights > 0)
+
+    n = int(mask.sum())
+
+    if n == 0:
+        return []
+
+    w = weights[mask]
+    effective_n = ess(w)
+
+    features = records[mid]["Features"]
+
+    means = np.array([
+        wmean(
+            np.abs(table.loc[mask, f"SHAP__{f}"]),
+            w
+        )
+        for f in features
+    ])
+
+    total = means.sum()
+
+    return [
+        {
+            "Model_ID": mid,
+            "Group_Type": group_type,
+            "Group": group,
+            "Evaluation": evaluation,
+            "Feature": feature,
+            "N": n,
+            "Positive_N": int(y[mask].sum()),
+            "Kish_ESS": effective_n,
+            "Reliable_Group": n >= 30 and effective_n >= 30,
+            "Mean_Absolute_SHAP": means[j],
+            "Mean_Signed_SHAP": wmean(
+                table.loc[mask, f"SHAP__{feature}"], w
+            ),
+            "Importance_Percentage":
+                100*means[j]/total if total > 0 else np.nan
+        }
+        for j, feature in enumerate(features)
+    ]
+
+
+for mid in MODELS:
+    table = (
+        SHAP_CACHE[(mid, "Temporal_Test")]
+        .set_index("Participant_ID")
+        .loc[temp["Participant_ID"]]
+        .reset_index()
+    )
+
+    p = temp[f"{mid}__{SCENARIO}"].to_numpy(float)
+
+    check(
+        f"{mid} calibrated probability alignment",
+        np.allclose(
+            p,
+            conformal[f"{mid}__{SCENARIO}"],
+            atol=1e-12,
+            rtol=0
+        )
+    )
+
+    predicted = (p >= 0.5).astype(int)
+    screening = (p >= SCREENING_THRESHOLD).astype(int)
+
+    groups = {
+        "Classification_Error": {
+            "Correct": predicted == y,
+            "Incorrect": predicted != y,
+            "True_Positive": (y == 1) & (predicted == 1),
+            "True_Negative": (y == 0) & (predicted == 0),
+            "False_Positive": (y == 0) & (predicted == 1),
+            "False_Negative": (y == 1) & (predicted == 0)
+        },
+
+        "Screening_Error": {
+            "True_Positive": (y == 1) & (screening == 1),
+            "True_Negative": (y == 0) & (screening == 0),
+            "False_Positive": (y == 0) & (screening == 1),
+            "False_Negative": (y == 1) & (screening == 0)
+        },
+
+        "Confidence": {
+            "Confidence_GE_0.80": np.maximum(p, 1-p) >= 0.80,
+            "Confidence_LT_0.80": np.maximum(p, 1-p) < 0.80
+        }
+    }
+
+    for row in configs.loc[
+        configs["Model_ID"].eq(mid)
+    ].itertuples(index=False):
+
+        col = f"{row.Configuration_ID}__Set_Code"
+
+        code = conformal[col].to_numpy(int)
+
+        reproduced_code = (
+            (p <= row.Q0).astype(int)
+            + 2*((1-p) <= row.Q1).astype(int)
+        )
+
+        check(
+            f"Frozen set reproduction: {row.Configuration_ID}",
+            np.array_equal(code, reproduced_code)
+        )
+
+        accepted = np.isin(code, [1, 2])
+
+        covered = (
+            ((y == 0) & np.isin(code, [1, 3]))
+            | ((y == 1) & np.isin(code, [2, 3]))
+        )
+
+        groups[f"Conformal_{row.Method}"] = {
+            "Accepted": accepted,
+            "Deferred": ~accepted,
+            "Negative_Singleton": code == 1,
+            "Positive_Singleton": code == 2,
+            "Ambiguous": code == 3,
+            "Empty": code == 0,
+            "Covered": covered,
+            "Not_Covered": ~covered,
+            "Positive_Deferred": (y == 1) & ~accepted,
+            "Positive_Missed": (y == 1) & (code == 1)
+        }
+
+    for column in ["Age_Group", "Sex_Group", "Race_Group"]:
+
+        values = temp[column].astype("string")
+
+        groups[column] = {
+            str(group): values.eq(group).fillna(False).to_numpy(bool)
+            for group in values.dropna().unique()
+        }
+
+    for evaluation in ["Unweighted", "Common_Domain_Weighted"]:
+
+        weights = (
+            np.ones(len(temp))
+            if evaluation == "Unweighted"
+            else WEIGHTS["Temporal_Test"]
+        )
+
+        for group_type, masks in groups.items():
+            for group, mask in masks.items():
+                group_rows.extend(summarize_group(
+                    mid, table, mask, weights,
+                    group_type, group, evaluation
+                ))
+
+group_importance = pd.DataFrame(group_rows)
+
+group_importance["Rank"] = group_importance.groupby([
+    "Model_ID", "Evaluation", "Group_Type", "Group"
+])["Mean_Absolute_SHAP"].rank(
+    ascending=False, method="average"
+)
+
+error_shap = group_importance.loc[
+    group_importance["Group_Type"].isin([
+        "Classification_Error", "Screening_Error"
+    ])
+].copy()
+
+uncertainty_shap = group_importance.loc[
+    group_importance["Group_Type"].str.startswith("Conformal_")
+    | group_importance["Group_Type"].eq("Confidence")
+].copy()
+
+subgroup_shap = group_importance.loc[
+    group_importance["Group_Type"].isin([
+        "Age_Group", "Sex_Group", "Race_Group"
+    ])
+].copy()
+
+# ============================================================
+# 16. SUBGROUP SHAP STABILITY
+# ============================================================
+
+subgroup_stability_rows = []
+
+for keys, table in subgroup_shap.groupby([
+    "Model_ID", "Evaluation", "Group_Type", "Group"
+]):
+
+    mid, evaluation, grouping, group = keys
+
+    global_evaluation = (
+        "Unweighted"
+        if evaluation == "Unweighted"
+        else "Survey_Weighted"
+    )
+
+    overall = importance.loc[
+        importance["Model_ID"].eq(mid)
+        & importance["Partition"].eq("Temporal_Test")
+        & importance["Evaluation"].eq(global_evaluation)
+    ]
+
+    merged = table.merge(
+        overall[["Feature", "Mean_Absolute_SHAP"]],
+        on="Feature",
+        suffixes=("_Group", "_Overall"),
+        validate="one_to_one"
+    )
+
+    top_group = set(
+        table.nlargest(10, "Mean_Absolute_SHAP")["Feature"]
+    )
+
+    top_overall = set(
+        overall.nlargest(10, "Mean_Absolute_SHAP")["Feature"]
+    )
+
+    subgroup_stability_rows.append({
+        "Model_ID": mid,
+        "Evaluation": evaluation,
+        "Grouping": grouping,
+        "Group": group,
+        "N": table["N"].iloc[0],
+        "Kish_ESS": table["Kish_ESS"].iloc[0],
+        "Reliable_Group": table["Reliable_Group"].iloc[0],
+        "Spearman_vs_Overall": rho(
+            merged["Mean_Absolute_SHAP_Group"],
+            merged["Mean_Absolute_SHAP_Overall"]
+        ),
+        "Top10_Overlap": len(top_group & top_overall)
+    })
+
+subgroup_stability = pd.DataFrame(subgroup_stability_rows)
+
+# ============================================================
+# 17. ACCEPTED VS DEFERRED EXPLANATIONS
+# ============================================================
+
+comparison_rows = []
+
+for mid in MODELS:
+    for evaluation in ["Unweighted", "Common_Domain_Weighted"]:
+        for method in ["Marginal", "Mondrian"]:
+
+            selected = uncertainty_shap.loc[
+                uncertainty_shap["Model_ID"].eq(mid)
+                & uncertainty_shap["Evaluation"].eq(evaluation)
+                & uncertainty_shap["Group_Type"].eq(
+                    f"Conformal_{method}"
+                )
+            ]
+
+            accepted = selected.loc[selected["Group"].eq("Accepted")]
+            deferred = selected.loc[selected["Group"].eq("Deferred")]
+
+            merged = accepted.merge(
+                deferred,
+                on="Feature",
+                suffixes=("_Accepted", "_Deferred"),
+                validate="one_to_one"
+            )
+
+            for row in merged.itertuples(index=False):
+                comparison_rows.append({
+                    "Model_ID": mid,
+                    "Evaluation": evaluation,
+                    "Conformal_Method": method,
+                    "Feature": row.Feature,
+                    "Accepted_N": row.N_Accepted,
+                    "Deferred_N": row.N_Deferred,
+                    "Accepted_Mean_Absolute_SHAP":
+                        row.Mean_Absolute_SHAP_Accepted,
+                    "Deferred_Mean_Absolute_SHAP":
+                        row.Mean_Absolute_SHAP_Deferred,
+                    "Absolute_SHAP_Difference":
+                        row.Mean_Absolute_SHAP_Deferred
+                        - row.Mean_Absolute_SHAP_Accepted,
+                    "Importance_PP_Difference":
+                        row.Importance_Percentage_Deferred
+                        - row.Importance_Percentage_Accepted,
+                    "Reliable_Comparison":
+                        bool(row.Reliable_Group_Accepted
+                             and row.Reliable_Group_Deferred)
+                })
+
+accepted_deferred = pd.DataFrame(comparison_rows)
+
+# ============================================================
+# 18. DISTRIBUTION SHIFT AND SHAP RELATIONSHIP
+# ============================================================
+
+print("\n[9/12] Linking temporal shift with SHAP importance...")
+
+shift_importance = importance_changes.merge(
+    shift[[
+        "Comparison", "Evaluation", "Feature",
+        "PSI", "PSI_Category", "JS_Divergence",
+        "KS_Statistic", "SMD", "Normalized_Wasserstein"
+    ]],
+    on=["Comparison", "Evaluation", "Feature"],
+    validate="many_to_one",
+    how="left"
+)
+
+shift_importance["Absolute_Rank_Change"] = (
+    shift_importance["Rank_Change"].abs()
+)
+
+shift_importance["Absolute_Importance_Change"] = (
+    shift_importance["Importance_Percentage_Point_Change"].abs()
+)
+
+shift_importance["Weighted_PSI_Component"] = (
+    shift_importance["PSI"]
+    * shift_importance["Reference_Importance_Percentage"]/100
+)
+
+correlation_rows = []
+exposure_rows = []
+
+for keys, table in shift_importance.groupby([
+    "Model_ID", "Evaluation", "Comparison"
+]):
+
+    mid, evaluation, comparison = keys
+
+    for shift_metric in [
+        "PSI", "JS_Divergence", "KS_Statistic"
+    ]:
+
+        for importance_metric in [
+            "Reference_Importance_Percentage",
+            "Absolute_Rank_Change",
+            "Absolute_Importance_Change"
+        ]:
+
+            correlation_rows.append({
+                "Model_ID": mid,
+                "Evaluation": evaluation,
+                "Comparison": comparison,
+                "Shift_Metric": shift_metric,
+                "Importance_Metric": importance_metric,
+                "Features": int(
+                    (
+                        table[shift_metric].notna()
+                        & table[importance_metric].notna()
+                    ).sum()
+                ),
+                "Spearman_Correlation": rho(
+                    table[shift_metric],
+                    table[importance_metric]
+                ),
+                "Descriptive_Only": True
+            })
+
+    exposure_rows.append({
+        "Model_ID": mid,
+        "Evaluation": evaluation,
+        "Comparison": comparison,
+        "Importance_Weighted_PSI":
+            table["Weighted_PSI_Component"].sum(min_count=1),
+        "Available_Importance_Percentage":
+            table.loc[
+                table["PSI"].notna(),
+                "Reference_Importance_Percentage"
+            ].sum(),
+        "High_Shift_Features":
+            int(table["PSI_Category"].eq("High").sum()),
+        "Importance_In_High_Shift_Features":
+            table.loc[
+                table["PSI_Category"].eq("High"),
+                "Reference_Importance_Percentage"
+            ].sum(),
+        "Exploratory_Index": True
+    })
+
+shift_correlations = pd.DataFrame(correlation_rows)
+shift_exposure = pd.DataFrame(exposure_rows)
+
+# ============================================================
+# 19. PERFORMANCE AND SHIFT LINK
+# ============================================================
+
+def performance_metrics(y, p, w):
+    y = np.asarray(y, dtype=int)
+    p = np.asarray(p, dtype=float)
+    w = np.asarray(w, dtype=float)
+
+    valid = w > 0
+
+    y, p, w = y[valid], p[valid], w[valid]
+
+    return {
+        "AUROC": roc_auc_score(y, p, sample_weight=w),
+        "AUPRC": average_precision_score(y, p, sample_weight=w),
+        "Brier_Score": wmean((y-p)**2, w)
+    }
+
+
+performance_rows = []
+
+for mid in MODELS:
+    hp = hist_pred[f"{mid}__{SCENARIO}"].to_numpy(float)
+    tp = temp[f"{mid}__{SCENARIO}"].to_numpy(float)
+
+    for evaluation in ["Unweighted", "Survey_Weighted"]:
+
+        wh = (
+            np.ones(len(hist))
+            if evaluation == "Unweighted"
+            else WEIGHTS["Historical_Assessment"]
+        )
+
+        wt = (
+            np.ones(len(temp))
+            if evaluation == "Unweighted"
+            else WEIGHTS["Temporal_Test"]
+        )
+
+        h = performance_metrics(hist["Albuminuria"], hp, wh)
+        t = performance_metrics(temp["Albuminuria"], tp, wt)
+
+        exposure = shift_exposure.loc[
+            shift_exposure["Model_ID"].eq(mid)
+            & shift_exposure["Evaluation"].eq(evaluation)
+            & shift_exposure["Comparison"].eq(PRIMARY_COMPARISON)
+        ].iloc[0]
+
+        stable = stability.loc[
+            stability["Model_ID"].eq(mid)
+            & stability["Evaluation"].eq(evaluation)
+            & stability["Comparison"].eq(PRIMARY_COMPARISON)
+        ].iloc[0]
+
+        performance_rows.append({
+            "Model_ID": mid,
+            "Evaluation": evaluation,
+            "Historical_AUROC": h["AUROC"],
+            "Temporal_AUROC": t["AUROC"],
+            "AUROC_Change": t["AUROC"]-h["AUROC"],
+            "Historical_AUPRC": h["AUPRC"],
+            "Temporal_AUPRC": t["AUPRC"],
+            "AUPRC_Change": t["AUPRC"]-h["AUPRC"],
+            "Historical_Brier": h["Brier_Score"],
+            "Temporal_Brier": t["Brier_Score"],
+            "Brier_Change": t["Brier_Score"]-h["Brier_Score"],
+            "Importance_Weighted_PSI":
+                exposure["Importance_Weighted_PSI"],
+            "Importance_In_High_Shift_Features":
+                exposure["Importance_In_High_Shift_Features"],
+            "SHAP_Rank_Stability":
+                stable["Spearman_Rank_Correlation"],
+            "Top10_SHAP_Overlap": stable["Top10_Overlap"],
+            "Descriptive_Only": True
+        })
+
+performance_shift = pd.DataFrame(performance_rows)
+
+display(performance_shift)
+
+# ============================================================
+# 20. PUBLICATION FIGURES
+# ============================================================
+
+print("\n[10/12] Generating publication figures...")
+
+plt.rcParams.update({
+    "font.family": "DejaVu Sans",
+    "font.size": 11,
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "savefig.dpi": 300
+})
+
+figure_rows = []
+
+
+def save_figure(fig, name):
+    png = FIGURES / f"{name}.png"
+    pdf = FIGURES / f"{name}.pdf"
+
+    fig.savefig(png, dpi=300, bbox_inches="tight")
+    fig.savefig(pdf, bbox_inches="tight")
+
+    figure_rows.append({
+        "Figure": name,
+        "PNG_Path": relative(png),
+        "PDF_Path": relative(pdf),
+        "PNG_SHA256": sha(png),
+        "PDF_SHA256": sha(pdf)
+    })
+
+    plt.show()
+    plt.close(fig)
+
+
+# Figure 1 — Distribution shift
+
+plot = primary_shift.nlargest(20, "PSI").sort_values("PSI")
+
+fig, ax = plt.subplots(figsize=(9, 8))
+
+ax.barh(plot["Feature"], plot["PSI"])
+
+ax.axvline(0.10, linestyle="--", label="Moderate shift")
+ax.axvline(0.25, linestyle=":", label="High shift")
+
+ax.set_xlabel("Population Stability Index")
+ax.set_title("Temporal predictor distribution shift")
+ax.legend()
+
+save_figure(fig, "Fig01_Temporal_PSI")
+
+
+# Figure 2 — Missingness shift
+
+plot = missingness.loc[
+    missingness["Comparison"].eq(PRIMARY_COMPARISON)
+    & missingness["Evaluation"].eq("Survey_Weighted")
+].nlargest(20, "Absolute_Missingness_Difference")
+
+plot = plot.sort_values("Missingness_Difference")
+
+fig, ax = plt.subplots(figsize=(9, 8))
+
+ax.barh(plot["Feature"], 100*plot["Missingness_Difference"])
+
+ax.axvline(0, color="black", linewidth=0.8)
+
+ax.set_xlabel("Missingness change (percentage points)")
+ax.set_title("Temporal missingness shift")
+
+save_figure(fig, "Fig02_Missingness_Shift")
+
+
+# Figure 3 — Adversarial validation
+
+plot = adversarial.loc[
+    adversarial["Comparison"].eq(PRIMARY_COMPARISON)
+].copy()
+
+plot["Configuration"] = (
+    plot["Feature_Set"] + " | "
+    + plot["Input_Type"] + " | "
+    + plot["Algorithm"]
+)
+
+plot = plot.sort_values("OOF_AUROC")
+
+fig, ax = plt.subplots(figsize=(10, 9))
+
+ax.barh(plot["Configuration"], plot["OOF_AUROC"])
+
+ax.axvline(0.5, linestyle="--", color="black")
+
+ax.set_xlim(0, 1)
+ax.set_xlabel("Out-of-fold AUROC")
+ax.set_title("Adversarial validation of temporal shift")
+
+save_figure(fig, "Fig03_Adversarial_Validation")
+
+
+# Figures 4–5 — Global SHAP importance across cycles
+
+for mid in PRIMARY_MODELS:
+
+    selected = importance.loc[
+        importance["Model_ID"].eq(mid)
+        & importance["Evaluation"].eq("Survey_Weighted")
+    ]
+
+    top = selected.loc[
+        selected["Partition"].eq("Temporal_Test")
+    ].nlargest(12, "Mean_Absolute_SHAP")["Feature"]
+
+    plot = selected.loc[selected["Feature"].isin(top)].pivot(
+        index="Feature",
+        columns="Partition",
+        values="Importance_Percentage"
+    )
+
+    plot = plot.reindex(list(reversed(top.tolist())))
+
+    fig, ax = plt.subplots(figsize=(10, 8))
+
+    plot[[
+        "Development",
+        "Historical_Assessment",
+        "Temporal_Test"
+    ]].plot.barh(ax=ax)
+
+    ax.set_xlabel("Relative SHAP importance (%)")
+    ax.set_ylabel("")
+    ax.set_title(f"{mid}: SHAP importance across cycles")
+
+    save_figure(fig, f"Global_SHAP_{mid}")
+
+
+# Figures 6–7 — SHAP rank stability
+
+for mid in PRIMARY_MODELS:
+
+    plot = importance_changes.loc[
+        importance_changes["Model_ID"].eq(mid)
+        & importance_changes["Evaluation"].eq("Survey_Weighted")
+        & importance_changes["Comparison"].eq(PRIMARY_COMPARISON)
+    ]
+
+    fig, ax = plt.subplots(figsize=(7, 7))
+
+    ax.scatter(plot["Reference_Rank"], plot["Target_Rank"])
+
+    limit = len(plot)+1
+
+    ax.plot([0, limit], [0, limit], linestyle="--")
+
+    for row in plot.nsmallest(5, "Target_Rank").itertuples():
+        ax.annotate(
+            row.Feature,
+            (row.Reference_Rank, row.Target_Rank),
+            xytext=(4, 4),
+            textcoords="offset points",
+            fontsize=8
+        )
+
+    ax.set_xlabel("Historical SHAP rank")
+    ax.set_ylabel("Temporal SHAP rank")
+    ax.set_title(f"{mid}: temporal SHAP rank stability")
+
+    save_figure(fig, f"SHAP_Rank_Stability_{mid}")
+
+
+# Figures 8–11 — Accepted versus deferred
+
+for mid in PRIMARY_MODELS:
+    for method in ["Marginal", "Mondrian"]:
+
+        plot = accepted_deferred.loc[
+            accepted_deferred["Model_ID"].eq(mid)
+            & accepted_deferred["Evaluation"].eq(
+                "Common_Domain_Weighted"
+            )
+            & accepted_deferred["Conformal_Method"].eq(method)
+            & accepted_deferred["Reliable_Comparison"]
+        ].copy()
+
+        if plot.empty:
+            continue
+
+        plot["Absolute_Difference"] = (
+            plot["Importance_PP_Difference"].abs()
+        )
+
+        plot = plot.nlargest(
+            12, "Absolute_Difference"
+        ).sort_values("Importance_PP_Difference")
+
+        fig, ax = plt.subplots(figsize=(9, 7))
+
+        ax.barh(
+            plot["Feature"],
+            plot["Importance_PP_Difference"]
+        )
+
+        ax.axvline(0, color="black", linewidth=0.8)
+
+        ax.set_xlabel(
+            "Deferred minus accepted importance (percentage points)"
+        )
+
+        ax.set_title(f"{mid}: {method} uncertainty explanations")
+
+        save_figure(fig, f"Accepted_Deferred_{mid}_{method}")
+
+
+# Figures 12–13 — Shift versus feature importance
+
+for mid in PRIMARY_MODELS:
+
+    plot = shift_importance.loc[
+        shift_importance["Model_ID"].eq(mid)
+        & shift_importance["Evaluation"].eq("Survey_Weighted")
+        & shift_importance["Comparison"].eq(PRIMARY_COMPARISON)
+    ]
+
+    fig, ax = plt.subplots(figsize=(8, 6))
+
+    ax.scatter(
+        plot["PSI"],
+        plot["Reference_Importance_Percentage"]
+    )
+
+    ax.axvline(0.25, linestyle="--")
+
+    selected = pd.concat([
+        plot.nlargest(3, "PSI"),
+        plot.nlargest(3, "Reference_Importance_Percentage")
+    ]).drop_duplicates("Feature")
+
+    for row in selected.itertuples():
+        ax.annotate(
+            row.Feature,
+            (row.PSI, row.Reference_Importance_Percentage),
+            xytext=(4, 4),
+            textcoords="offset points",
+            fontsize=8
+        )
+
+    ax.set_xlabel("Temporal PSI")
+    ax.set_ylabel("Historical SHAP importance (%)")
+    ax.set_title(f"{mid}: distribution shift and model reliance")
+
+    save_figure(fig, f"Shift_Importance_{mid}")
+
+
+# Figures 14–15 — Subgroup explanation stability
+
+for mid in PRIMARY_MODELS:
+
+    plot = subgroup_stability.loc[
+        subgroup_stability["Model_ID"].eq(mid)
+        & subgroup_stability["Evaluation"].eq(
+            "Common_Domain_Weighted"
+        )
+        & subgroup_stability["Reliable_Group"]
+    ].sort_values("Spearman_vs_Overall")
+
+    fig, ax = plt.subplots(figsize=(9, 7))
+
+    ax.barh(
+        plot["Grouping"] + ": " + plot["Group"],
+        plot["Spearman_vs_Overall"]
+    )
+
+    ax.set_xlim(-1, 1)
+    ax.set_xlabel("Spearman correlation with overall SHAP ranking")
+    ax.set_title(f"{mid}: subgroup explanation stability")
+
+    save_figure(fig, f"Subgroup_SHAP_Stability_{mid}")
+
+
+# Figures 16–17 — Screening errors
+
+for mid in PRIMARY_MODELS:
+
+    selected = error_shap.loc[
+        error_shap["Model_ID"].eq(mid)
+        & error_shap["Evaluation"].eq("Common_Domain_Weighted")
+        & error_shap["Group_Type"].eq("Screening_Error")
+        & error_shap["Group"].isin([
+            "True_Positive", "False_Negative"
+        ])
+        & error_shap["Reliable_Group"]
+    ]
+
+    if selected["Group"].nunique() != 2:
+        continue
+
+    plot = selected.pivot(
+        index="Feature",
+        columns="Group",
+        values="Importance_Percentage"
+    )
+
+    plot["Difference"] = (
+        plot["False_Negative"]-plot["True_Positive"]
+    ).abs()
+
+    plot = plot.nlargest(12, "Difference")
+
+    fig, ax = plt.subplots(figsize=(9, 7))
+
+    plot[[
+        "True_Positive", "False_Negative"
+    ]].plot.barh(ax=ax)
+
+    ax.set_xlabel("Relative SHAP importance (%)")
+    ax.set_ylabel("")
+    ax.set_title(f"{mid}: detected versus missed positive cases")
+
+    save_figure(fig, f"Screening_Error_SHAP_{mid}")
+
+figure_registry = pd.DataFrame(figure_rows)
+
+# ============================================================
+# 21. FINAL VALIDATION
+# ============================================================
+
+print("\n[11/12] Running final integrity checks...")
+
+check(
+    "Expected distribution shift rows",
+    len(shift) == len(COMPARISONS)*2*len(FEATURES)
+)
+
+check(
+    "Nonnegative PSI",
+    shift["PSI"].dropna().ge(-1e-12).all()
+)
+
+check(
+    "Valid JS divergence",
+    shift["JS_Divergence"].dropna().between(0, 1+1e-12).all()
+)
+
+check(
+    "Valid KS statistics",
+    shift["KS_Statistic"].dropna().between(0, 1+1e-12).all()
+)
+
+check(
+    "All temporal models explained",
+    set(shap_audit["Model_ID"]) == set(MODELS)
+)
+
+check(
+    "Expected temporal SHAP explanations",
+    int(shap_audit["N"].sum()) == len(MODELS)*len(temp)
+)
+
+totals = importance.groupby([
+    "Model_ID", "Partition", "Evaluation"
+])["Importance_Percentage"].sum()
+
+check(
+    "Global importance sums to 100%",
+    np.allclose(totals, 100, atol=1e-8)
+)
+
+check(
+    "Protocol unchanged",
+    sha(protocol_path) == c26["Protocol_SHA256"]
+)
+
+check(
+    "Manifest unchanged",
+    sha(manifest_path) == c26["Manifest_SHA256"]
+)
+
+for artifact in manifest["Artifacts"]:
+    check(
+        f"Post-analysis frozen integrity: {artifact['Path']}",
+        sha(resolve(artifact["Path"])) == artifact["SHA256"]
+    )
+
+# ============================================================
+# 22. METHODOLOGICAL NOTES
+# ============================================================
+
+notes = pd.DataFrame([
+    {
+        "Topic": "Temporal validation",
+        "Description":
+            "All renal screening models remained frozen."
+    },
+    {
+        "Topic": "Distribution shift",
+        "Description":
+            "Numerical PSI uses development-derived bins. "
+            "Missingness is analyzed separately."
+    },
+    {
+        "Topic": "PSI categories",
+        "Description":
+            "0.10 and 0.25 are descriptive heuristic thresholds."
+    },
+    {
+        "Topic": "Survey weighting",
+        "Description":
+            "Temporal weighted analyses use the common "
+            "phlebotomy-eligible domain. Historical analyses "
+            "use the corresponding earlier-cycle weights."
+    },
+    {
+        "Topic": "Target population",
+        "Description":
+            "Weighted comparisons are conditional on observed "
+            "UACR and applicable survey eligibility."
+    },
+    {
+        "Topic": "Statistical tests",
+        "Description":
+            "Unweighted KS and chi-square p-values are exploratory "
+            "and do not account for complex survey design."
+    },
+    {
+        "Topic": "Weighted KS",
+        "Description":
+            "Weighted empirical CDF distance is descriptive; "
+            "no naive weighted KS p-value is reported."
+    },
+    {
+        "Topic": "Adversarial validation",
+        "Description":
+            "Cycle classifiers are diagnostic models, not "
+            "renal screening models. Participant-level CV "
+            "does not account for survey clustering."
+    },
+    {
+        "Topic": "SHAP",
+        "Description":
+            "SHAP explains frozen base-model outputs, "
+            "not calibrated probabilities directly."
+    },
+    {
+        "Topic": "SHAP output scales",
+        "Description":
+            "Random forest explanations use probability scale; "
+            "boosting and logistic models use log-odds scale."
+    },
+    {
+        "Topic": "Linear SHAP",
+        "Description":
+            "The original grouped linear reference contribution "
+            "is recovered from historical SHAP artifacts."
+    },
+    {
+        "Topic": "SHAP grouping",
+        "Description":
+            "Signed encoded SHAP values are summed within "
+            "original predictors before absolute aggregation."
+    },
+    {
+        "Topic": "SHAP weighting",
+        "Description":
+            "Survey weights are applied to SHAP aggregation, "
+            "not to the SHAP explainer."
+    },
+    {
+        "Topic": "Development SHAP",
+        "Description":
+            "Development explanations use the previously saved "
+            "Cell 23 sample rather than all development records."
+    },
+    {
+        "Topic": "Subgroup analysis",
+        "Description":
+            "Groups with N or Kish ESS below 30 are flagged. "
+            "This is a descriptive reliability heuristic."
+    },
+    {
+        "Topic": "Uncertainty explanations",
+        "Description":
+            "Frozen conformal decisions define accepted and "
+            "deferred groups. SHAP does not directly explain "
+            "the conformal decision mechanism."
+    },
+    {
+        "Topic": "Screening threshold",
+        "Description":
+            "The fixed 0.10 threshold is illustrative and "
+            "was not optimized on temporal outcomes."
+    },
+    {
+        "Topic": "Shift exposure",
+        "Description":
+            "Importance-weighted PSI is an exploratory index, "
+            "not a validated predictor of performance degradation."
+    },
+    {
+        "Topic": "Causal interpretation",
+        "Description":
+            "Associations between shift, SHAP and performance "
+            "do not establish causal explanations."
+    },
+    {
+        "Topic": "Statistical inference",
+        "Description":
+            "Formal survey-adjusted inference is reserved for Cell 27H."
+    }
+])
+
+# ============================================================
+# 23. EXPORT RESULTS
+# ============================================================
+
+print("\n[12/12] Saving reports and analytical artifacts...")
+
+validation = pd.DataFrame(AUDIT)
+
+summary = pd.DataFrame([
+    {"Metric": "Temporal participants", "Value": len(temp)},
+    {"Metric": "Common weighted domain", "Value": 5680},
+    {"Metric": "Models explained", "Value": len(MODELS)},
+    {"Metric": "Unique predictors", "Value": len(FEATURES)},
+    {
+        "Metric": "Temporal SHAP explanations",
+        "Value": int(shap_audit["N"].sum())
+    },
+    {
+        "Metric": "Distribution shift configurations",
+        "Value": len(shift)
+    },
+    {
+        "Metric": "Adversarial validation configurations",
+        "Value": len(adversarial)
+    },
+    {
+        "Metric": "SHAP stability comparisons",
+        "Value": len(stability)
+    },
+    {
+        "Metric": "Frozen artifacts verified",
+        "Value": len(frozen_audit)
+    },
+    {
+        "Metric": "Automated checks passed",
+        "Value": int(validation["Passed"].sum())
+    },
+    {
+        "Metric": "Automated checks total",
+        "Value": len(validation)
+    },
+    {
+        "Metric": "Publication figures",
+        "Value": len(figure_registry)
+    }
+])
+
+primary_stability = stability.loc[
+    stability["Model_ID"].isin(PRIMARY_MODELS)
+    & stability["Comparison"].eq(PRIMARY_COMPARISON)
+    & stability["Evaluation"].eq("Survey_Weighted")
+].copy()
+
+primary_importance = importance.loc[
+    importance["Model_ID"].isin(PRIMARY_MODELS)
+    & importance["Partition"].eq("Temporal_Test")
+    & importance["Evaluation"].eq("Survey_Weighted")
+].sort_values(["Model_ID", "Rank"])
+
+SHEETS = {
+    "Summary": summary,
+    "Partition_Summary": partition_summary,
+    "Distribution_Shift": shift,
+    "Primary_Temporal_Shift": primary_shift,
+    "Shift_Summary": shift_summary,
+    "Missingness_Shift": missingness,
+    "Adversarial_Validation": adversarial,
+    "Global_SHAP_Importance": importance,
+    "Primary_SHAP_Importance": primary_importance,
+    "SHAP_Stability": stability,
+    "Primary_SHAP_Stability": primary_stability,
+    "Importance_Changes": importance_changes,
+    "Error_Explainability": error_shap,
+    "Uncertainty_Explainability": uncertainty_shap,
+    "Subgroup_Explainability": subgroup_shap,
+    "Subgroup_SHAP_Stability": subgroup_stability,
+    "Accepted_Deferred": accepted_deferred,
+    "Shift_Importance": shift_importance,
+    "Shift_Correlations": shift_correlations,
+    "Shift_Exposure": shift_exposure,
+    "Performance_Shift_Link": performance_shift,
+    "Temporal_SHAP_Audit": shap_audit,
+    "Historical_SHAP_Audit": historical_shap_audit,
+    "Frozen_Artifact_Audit": frozen_audit,
+    "Automated_Validation": validation,
+    "Figure_Registry": figure_registry,
+    "Methodological_Notes": notes
+}
+
+report_path = RESULT / "27G_Temporal_Shift_and_SHAP.xlsx"
+
+temporary_report = RESULT / "27G_Temporal_Shift_and_SHAP.tmp.xlsx"
+
+with pd.ExcelWriter(
+    temporary_report, engine="openpyxl"
+) as writer:
+
+    for sheet_name, table in SHEETS.items():
+        table.to_excel(
+            writer,
+            sheet_name=sheet_name[:31],
+            index=False
+        )
+
+        table.to_csv(
+            RESULT / f"Cell27G_{sheet_name}.csv",
+            index=False
+        )
+
+        ws = writer.sheets[sheet_name[:31]]
+
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = ws.dimensions
+
+        for column in ws.columns:
+            letter = column[0].column_letter
+
+            max_length = max(
+                len(str(cell.value)) if cell.value is not None else 0
+                for cell in list(column)[:200]
+            )
+
+            ws.column_dimensions[letter].width = min(
+                max(max_length+2, 12),
+                55
+            )
+
+os.replace(temporary_report, report_path)
+
+output_artifacts = []
+
+for name, table in [
+    ("Global_SHAP_Importance", importance),
+    ("SHAP_Stability", stability),
+    ("Distribution_Shift", shift),
+    ("Missingness_Shift", missingness),
+    ("Adversarial_Validation", adversarial),
+    ("Group_SHAP_Importance", group_importance),
+    ("Shift_Importance", shift_importance),
+    ("Performance_Shift_Link", performance_shift)
+]:
+
+    path = ARTIFACTS / f"Cell27G_{name}.parquet"
+
+    save_parquet(table, path)
+
+    output_artifacts.append({
+        "Artifact": name,
+        "Path": relative(path),
+        "SHA256": sha(path),
+        "Rows": len(table)
+    })
+
+for mid, path in shap_paths.items():
+    output_artifacts.append({
+        "Artifact": f"{mid}_Temporal_SHAP",
+        "Path": relative(path),
+        "SHA256": sha(path),
+        "Rows": len(temp)
+    })
+
+registry_out = RESULT / "Temporal_SHAP_Registry.json"
+
+write_json({
+    "Version": VERSION,
+    "Models": MODELS,
+    "Primary_Models": PRIMARY_MODELS,
+    "Probability_Scenario": SCENARIO,
+    "Primary_Alpha": ALPHA,
+    "Screening_Threshold": SCREENING_THRESHOLD,
+    "Temporal_N": len(temp),
+    "Common_Weighted_N": 5680,
+    "Data_Hashes": data_hashes,
+    "Output_Artifacts": output_artifacts,
+    "Final_Protocol_SHA256": c26["Protocol_SHA256"],
+    "Base_Models_Retrained": False,
+    "Calibrators_Refitted": False,
+    "Conformal_Thresholds_Refitted": False,
+    "Feature_Selection_Changed": False,
+    "Temporal_Test_Optimization": False
+}, registry_out)
+
+# ============================================================
+# 24. FINAL CHECKPOINT
+# ============================================================
+
+all_passed = bool(validation["Passed"].all())
+
+checkpoint_out = {
+    "Stage": "27G",
+    "Version": VERSION,
+
+    "Execution_Date_UTC":
+        datetime.now(timezone.utc).isoformat(),
+
+    "Status": "Completed" if all_passed else "Review_Required",
+
+    "All_Integrity_Checks_Passed": all_passed,
+
+    "All_Automated_Validation_Checks_Passed": all_passed,
+
+    "All_Additivity_Checks_Passed":
+        bool(shap_audit["Additivity_Passed"].all()),
+
+    "Temporal_Test_Loaded": True,
+    "Temporal_Outcomes_Loaded": True,
+    "Temporal_Cohort_N": len(temp),
+    "Common_Weighted_Comparison_N": 5680,
+
+    "Models_Evaluated": MODELS,
+    "Primary_Models": PRIMARY_MODELS,
+
+    "Temporal_SHAP_Explanations":
+        int(shap_audit["N"].sum()),
+
+    "Distribution_Shift_Configurations": len(shift),
+
+    "Adversarial_Configurations": len(adversarial),
+
+    "SHAP_Stability_Comparisons": len(stability),
+
+    "Base_Models_Retrained": False,
+    "Preprocessing_Refitted": False,
+    "Calibrators_Refitted": False,
+    "Conformal_Thresholds_Refitted": False,
+    "Model_Selection_Changed": False,
+    "Calibration_Selection_Changed": False,
+    "Feature_Selection_Changed": False,
+    "Threshold_Optimization_Performed": False,
+
+    "Diagnostic_Cycle_Classifiers_Trained": True,
+
+    "Formal_Statistical_Inference_Performed": False,
+
+    "Final_Protocol_Locked": True,
+    "Frozen_Protocol_Modified": False,
+    "Original_Data_Modified": False,
+
+    "Cell27H_Authorized": all_passed,
+
+    "Final_Protocol_SHA256": c26["Protocol_SHA256"],
+    "Manifest_SHA256": c26["Manifest_SHA256"],
+
+    "Report_Path": relative(report_path),
+    "Report_SHA256": sha(report_path),
+
+    "Temporal_SHAP_Registry_Path": relative(registry_out),
+    "Temporal_SHAP_Registry_SHA256": sha(registry_out),
+
+    "Excel_Worksheets": len(SHEETS),
+    "Publication_Figures": len(figure_registry),
+
+    "Automated_Checks": len(validation),
+
+    "Automated_Checks_Passed":
+        int(validation["Passed"].sum()),
+
+    "Execution_Minutes": (time.time()-START)/60
+}
+
+write_json(
+    checkpoint_out,
+    CP / "Cell_27G_Checkpoint.json"
+)
+
+# ============================================================
+# 25. FINAL OUTPUT
+# ============================================================
+
+print("\n" + "="*75)
+print("CELL 27G COMPLETED SUCCESSFULLY")
+print("="*75)
+
+display(summary)
+
+print("\nPRIMARY SHAP STABILITY")
+display(primary_stability)
+
+print("\nTOP TEMPORAL DISTRIBUTION SHIFTS")
+display(primary_shift.head(15))
+
+print("\nPRIMARY TEMPORAL SHAP IMPORTANCE")
+display(
+    primary_importance.groupby("Model_ID").head(10)
+)
+
+print("\nPERFORMANCE AND DISTRIBUTION SHIFT")
+display(performance_shift)
+
+print("\nReport:", report_path)
+
+print("Figures:", FIGURES)
+
+print(
+    "Checkpoint:",
+    CP / "Cell_27G_Checkpoint.json"
+)
+
+print(
+    "Execution time:",
+    round((time.time()-START)/60, 2),
+    "minutes"
+)
+
+print(
+    "Cell 27H authorized:",
+    checkpoint_out["Cell27H_Authorized"]
+)
+
+print("="*75)

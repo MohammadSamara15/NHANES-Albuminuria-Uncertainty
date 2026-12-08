@@ -1,0 +1,7526 @@
+
+# ============================================================
+# CELL 27E — INDEPENDENT TEMPORAL SELECTIVE PREDICTION
+# AND CLINICAL DECISION UTILITY
+#
+# Version: 27E.1.0
+#
+# Historical reference: NHANES 2017-2020
+# Independent temporal test: NHANES 2021-2023
+#
+# NO model retraining
+# NO probability recalibration
+# NO conformal threshold refitting
+# NO test-set threshold optimization
+# NO monetary cost assumptions
+# ============================================================
+
+import json
+import hashlib
+import os
+import time
+import warnings
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from pathlib import Path
+from datetime import datetime, timezone
+from itertools import product
+from IPython.display import display
+
+START_TIME = time.time()
+VERSION = '27E.1.0'
+
+# ============================================================
+# 1. ANALYSIS SETTINGS
+# ============================================================
+
+MODEL_IDS = ['M1', 'M2', 'M3', 'M4', 'M6']
+PRIMARY_MODELS = ['M2', 'M4']
+
+SCENARIOS = [
+    'Original',
+    'Unweighted_Calibration',
+    'Weighted_Calibration'
+]
+
+METHODS = ['Marginal', 'Mondrian']
+
+EVALUATIONS = [
+    'Unweighted',
+    'Model_Specific_Weighted',
+    'Common_Domain_Weighted'
+]
+
+PRIMARY_SCENARIO = 'Unweighted_Calibration'
+PRIMARY_EVALUATION = 'Common_Domain_Weighted'
+PRIMARY_METHOD = 'Marginal'
+PRIMARY_ALPHA = 0.10
+
+CONFIDENCE_THRESHOLDS = np.round(
+    np.arange(0.50, 1.001, 0.01), 2
+)
+
+DCA_THRESHOLDS = np.round(
+    np.arange(0.05, 0.301, 0.01), 2
+)
+
+REPORTING_THRESHOLDS = [
+    0.05, 0.10, 0.15, 0.20, 0.25, 0.30
+]
+
+EXPECTED_TEMPORAL_N = 5910
+EXPECTED_COMMON_N = 5680
+EXPECTED_HISTORICAL_N = 2496
+
+MATCHED_COVERAGE_TOLERANCE = 0.01
+
+MODEL_LABELS = {
+    'M1': 'Random Forest - Set A',
+    'M2': 'Random Forest - Set B',
+    'M3': 'XGBoost - Set C',
+    'M4': 'LightGBM - Shift Reduced',
+    'M6': 'Logistic Regression - Set B'
+}
+
+MODEL_COLORS = {
+    'M1': '#7F7F7F',
+    'M2': '#0072B2',
+    'M3': '#D55E00',
+    'M4': '#009E73',
+    'M6': '#CC79A7'
+}
+
+POLICY_COLORS = {
+    'Marginal': '#0072B2',
+    'Mondrian': '#D55E00',
+    'Probability': '#009E73',
+    'Refer_All': '#777777',
+    'Refer_None': '#000000'
+}
+
+# ============================================================
+# 2. GOOGLE DRIVE AND DIRECTORIES
+# ============================================================
+
+BASE_DIR = Path(
+    '/content/drive/MyDrive/NHANES_Research'
+)
+
+if not BASE_DIR.exists():
+
+    from google.colab import drive
+
+    drive.mount('/content/drive')
+
+assert BASE_DIR.exists(), (
+    'NHANES_Research directory not found.'
+)
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+PROTOCOL_DIR = (
+    BASE_DIR
+    / '06_Uncertainty'
+    / 'Final_Research_Protocol'
+)
+
+REPORT_DIR = (
+    BASE_DIR
+    / '07_Results'
+    / 'Temporal_Validation'
+    / '27E_Selective_Prediction_and_DCA'
+)
+
+FIGURE_DIR = (
+    BASE_DIR
+    / '08_Figures'
+    / 'Temporal_Validation'
+    / '27E_Selective_Prediction_and_DCA'
+)
+
+ARTIFACT_DIR = REPORT_DIR / 'Decision_Artifacts'
+
+UNCERTAINTY_DIR = (
+    BASE_DIR
+    / '06_Uncertainty'
+    / 'Temporal_Decision_Utility'
+)
+
+for directory in [
+    REPORT_DIR,
+    FIGURE_DIR,
+    ARTIFACT_DIR,
+    UNCERTAINTY_DIR
+]:
+
+    directory.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+print('=' * 75)
+print('CELL 27E — TEMPORAL SELECTIVE PREDICTION AND DCA')
+print('VERSION:', VERSION)
+print('=' * 75)
+
+# ============================================================
+# 3. UTILITY FUNCTIONS
+# ============================================================
+
+def load_json(path):
+
+    with open(path, encoding='utf-8') as f:
+
+        return json.load(f)
+
+
+def file_hash(path):
+
+    digest = hashlib.sha256()
+
+    with open(path, 'rb') as f:
+
+        for block in iter(
+            lambda: f.read(1024 * 1024),
+            b''
+        ):
+
+            digest.update(block)
+
+    return digest.hexdigest()
+
+
+def resolve_path(path):
+
+    path = Path(path)
+
+    if not path.is_absolute():
+
+        path = BASE_DIR / path
+
+    return path
+
+
+def relative_path(path):
+
+    return str(
+        Path(path).relative_to(BASE_DIR)
+    )
+
+
+def assert_hash(path, expected):
+
+    path = Path(path)
+
+    assert path.exists(), (
+        f'Missing artifact: {path}'
+    )
+
+    actual = file_hash(path)
+
+    assert actual == expected, (
+        f'Hash mismatch: {path}\n'
+        f'Expected: {expected}\n'
+        f'Actual: {actual}'
+    )
+
+    return actual
+
+
+def clean_json(value):
+
+    if isinstance(value, dict):
+
+        return {
+            str(k): clean_json(v)
+            for k, v in value.items()
+        }
+
+    if isinstance(value, (list, tuple)):
+
+        return [
+            clean_json(v)
+            for v in value
+        ]
+
+    if isinstance(value, np.generic):
+
+        return clean_json(value.item())
+
+    if value is pd.NA:
+
+        return None
+
+    if isinstance(value, float):
+
+        if not np.isfinite(value):
+
+            return None
+
+    return value
+
+
+def save_json(data, path):
+
+    temporary = path.with_suffix('.tmp')
+
+    with open(
+        temporary,
+        'w',
+        encoding='utf-8'
+    ) as f:
+
+        json.dump(
+            clean_json(data),
+            f,
+            indent=4,
+            allow_nan=False,
+            default=str
+        )
+
+    os.replace(temporary, path)
+
+
+def save_parquet(data, path):
+
+    temporary = path.with_suffix(
+        '.tmp.parquet'
+    )
+
+    data.to_parquet(
+        temporary,
+        index=False
+    )
+
+    os.replace(temporary, path)
+
+
+def require_true(data, key):
+
+    assert data.get(key) is True, (
+        f'Required flag failed: {key}'
+    )
+
+
+def require_false(data, key):
+
+    assert data.get(key) is False, (
+        f'Required flag failed: {key}'
+    )
+
+
+def safe_ratio(a, b):
+
+    if not np.isfinite(b) or b <= 0:
+
+        return np.nan
+
+    return float(a / b)
+
+
+def validate_probability(p):
+
+    p = np.asarray(p, dtype=float)
+
+    assert np.isfinite(p).all()
+    assert ((p >= 0) & (p <= 1)).all()
+
+    return p
+
+
+def validate_binary(y):
+
+    y = np.asarray(y, dtype=float)
+
+    assert np.isfinite(y).all()
+    assert np.isin(y, [0, 1]).all()
+
+    return y.astype(np.int8)
+
+
+def validate_weights(w):
+
+    w = np.asarray(w, dtype=float)
+
+    assert np.isfinite(w).all()
+    assert (w > 0).all()
+
+    return w
+
+
+def weighted_mean(x, w):
+
+    x = np.asarray(x, dtype=float)
+    w = np.asarray(w, dtype=float)
+
+    return safe_ratio(
+        np.sum(x * w),
+        np.sum(w)
+    )
+
+
+def kish_ess(w):
+
+    w = np.asarray(w, dtype=float)
+
+    if len(w) == 0:
+
+        return 0.0
+
+    return safe_ratio(
+        w.sum() ** 2,
+        np.sum(w ** 2)
+    )
+
+
+def conditional_rate(event, condition, w):
+
+    event = np.asarray(event, dtype=bool)
+    condition = np.asarray(condition, dtype=bool)
+
+    return safe_ratio(
+        w[event & condition].sum(),
+        w[condition].sum()
+    )
+
+
+def equal_or_nan(a, b, tolerance=1e-8):
+
+    if np.isnan(a) and np.isnan(b):
+
+        return True
+
+    if not np.isfinite([a, b]).all():
+
+        return False
+
+    return abs(a - b) <= tolerance
+
+
+# ============================================================
+# 4. VERIFY PREVIOUS CHECKPOINTS
+# ============================================================
+
+CHECKPOINT_STAGES = [
+    '20', '21', '22', '26', '27C', '27D'
+]
+
+checkpoint_paths = {
+
+    stage: (
+        CHECKPOINT_DIR
+        / f'Cell_{stage}_Checkpoint.json'
+    )
+
+    for stage in CHECKPOINT_STAGES
+}
+
+checkpoints = {
+
+    stage: load_json(path)
+
+    for stage, path in checkpoint_paths.items()
+}
+
+checkpoint_hashes = {
+
+    stage: file_hash(path)
+
+    for stage, path in checkpoint_paths.items()
+}
+
+cp20 = checkpoints['20']
+cp21 = checkpoints['21']
+cp22 = checkpoints['22']
+cp26 = checkpoints['26']
+cp27c = checkpoints['27C']
+cp27d = checkpoints['27D']
+
+for stage in ['20', '21', '22', '27C', '27D']:
+
+    require_true(
+        checkpoints[stage],
+        'All_Integrity_Checks_Passed'
+    )
+
+    require_true(
+        checkpoints[stage],
+        'All_Unit_Tests_Passed'
+    )
+
+require_true(
+    cp26,
+    'Final_Protocol_Locked'
+)
+
+for key in [
+    'All_Automated_Validation_Checks_Passed',
+    'All_Historical_Set_Reproduction_Checks_Passed',
+    'All_Historical_Metric_Reproduction_Checks_Passed',
+    'All_Coverage_Identity_Checks_Passed',
+    'All_Nesting_Checks_Passed',
+    'Independent_Coverage_Evaluated',
+    'Final_Protocol_Locked',
+    'Cell27E_Authorized'
+]:
+
+    require_true(cp27d, key)
+
+for key in [
+    'Base_Models_Retrained',
+    'Calibrators_Refitted',
+    'Conformal_Thresholds_Refitted',
+    'Model_Selection_Changed',
+    'Calibration_Selection_Changed',
+    'Feature_Selection_Changed',
+    'Threshold_Optimization_Performed'
+]:
+
+    require_false(cp27d, key)
+
+assert set(
+    cp27d['Models_Evaluated']
+) == set(MODEL_IDS)
+
+for stage in ['27F', '27G', '27H', '27I']:
+
+    assert not (
+        CHECKPOINT_DIR
+        / f'Cell_{stage}_Checkpoint.json'
+    ).exists(), (
+        f'Later stage already exists: {stage}'
+    )
+
+print('[OK] Previous checkpoints verified.')
+
+# ============================================================
+# 5. VERIFY FROZEN PROTOCOL AND ARTIFACTS
+# ============================================================
+
+protocol_path = (
+    PROTOCOL_DIR
+    / 'Final_Research_Protocol.json'
+)
+
+manifest_path = (
+    PROTOCOL_DIR
+    / 'Frozen_Artifact_Manifest.json'
+)
+
+assert_hash(
+    protocol_path,
+    cp26['Protocol_SHA256']
+)
+
+assert_hash(
+    manifest_path,
+    cp26['Manifest_SHA256']
+)
+
+protocol = load_json(protocol_path)
+manifest = load_json(manifest_path)
+
+assert set(
+    protocol['Approved_Models']
+) == set(MODEL_IDS)
+
+assert set(
+    protocol['Primary_Models']
+) == set(PRIMARY_MODELS)
+
+integrity_records = []
+
+for record in manifest['Artifacts']:
+
+    path = resolve_path(record['Path'])
+
+    actual = assert_hash(
+        path,
+        record['SHA256']
+    )
+
+    assert path.stat().st_size == (
+        record['Size_Bytes']
+    )
+
+    integrity_records.append({
+
+        'Artifact': record['Path'],
+        'SHA256': actual,
+        'Passed': True
+    })
+
+integrity_df = pd.DataFrame(
+    integrity_records
+)
+
+assert len(integrity_df) == 39
+
+print(
+    '[OK] Frozen artifacts verified:',
+    len(integrity_df)
+)
+
+# ============================================================
+# 6. VERIFY SOURCE ARTIFACTS
+# ============================================================
+
+temporal_path = resolve_path(
+    cp27d['Temporal_Conformal_Predictions_Path']
+)
+
+conformal_performance_path = resolve_path(
+    cp27d['Performance_Path']
+)
+
+temporal_registry_path = resolve_path(
+    cp27d['Temporal_Conformal_Registry_Path']
+)
+
+historical_path = (
+    BASE_DIR
+    / '07_Results'
+    / 'Conformal_Prediction'
+    / 'Conformal_Predictions'
+    / 'Cell20_Conformal_Predictions.parquet'
+)
+
+historical_selective_path = (
+    BASE_DIR
+    / '07_Results'
+    / 'Selective_Prediction'
+    / 'Selective_Predictions'
+    / 'Cell21_Selective_Predictions.parquet'
+)
+
+historical_rc_path = (
+    BASE_DIR
+    / '07_Results'
+    / 'Selective_Prediction'
+    / 'Selective_Predictions'
+    / 'Cell21_Full_Risk_Coverage_Curves.parquet'
+)
+
+conformal_registry_path = (
+    BASE_DIR
+    / '06_Uncertainty'
+    / 'Conformal_Prediction'
+    / 'Conformal_Registry.json'
+)
+
+source_artifacts = [
+
+    (
+        temporal_path,
+        cp27d['Temporal_Conformal_Predictions_SHA256']
+    ),
+
+    (
+        conformal_performance_path,
+        cp27d['Performance_SHA256']
+    ),
+
+    (
+        temporal_registry_path,
+        cp27d['Temporal_Conformal_Registry_SHA256']
+    ),
+
+    (
+        historical_path,
+        cp20['Conformal_Predictions_SHA256']
+    ),
+
+    (
+        historical_selective_path,
+        cp21['Selective_Predictions_SHA256']
+    ),
+
+    (
+        conformal_registry_path,
+        cp20['Conformal_Registry_SHA256']
+    )
+]
+
+for path, expected_hash in source_artifacts:
+
+    assert_hash(
+        path,
+        expected_hash
+    )
+
+# Locate the historical risk-coverage artifact
+# using its expected name and recorded SHA256.
+# This accommodates earlier directory layouts.
+
+if not historical_rc_path.exists():
+
+    candidates = list(
+
+        (
+            BASE_DIR
+            / '07_Results'
+            / 'Selective_Prediction'
+        ).rglob(
+            'Cell21_Full_Risk_Coverage_Curves.parquet'
+        )
+    )
+
+    candidates = [
+
+        path for path in candidates
+
+        if file_hash(path) == (
+            cp21['Risk_Coverage_Curves_SHA256']
+        )
+    ]
+
+    assert len(candidates) == 1, (
+        'Historical risk-coverage artifact '
+        'could not be uniquely identified.'
+    )
+
+    historical_rc_path = candidates[0]
+
+assert_hash(
+    historical_rc_path,
+    cp21['Risk_Coverage_Curves_SHA256']
+)
+
+source_artifacts.append((
+
+    historical_rc_path,
+
+    cp21['Risk_Coverage_Curves_SHA256']
+))
+
+temporal_registry = load_json(
+    temporal_registry_path
+)
+
+conformal_registry = load_json(
+    conformal_registry_path
+)
+
+assert temporal_registry[
+    'Primary_Probability_Scenario'
+] == PRIMARY_SCENARIO
+
+assert np.isclose(
+
+    temporal_registry['Primary_Alpha'],
+
+    PRIMARY_ALPHA
+)
+
+assert temporal_registry[
+    'Primary_Method'
+] == PRIMARY_METHOD
+
+ALPHA_LEVELS = sorted(
+
+    float(a)
+
+    for a in temporal_registry[
+        'Alpha_Levels'
+    ]
+)
+
+configurations = pd.DataFrame(
+
+    temporal_registry['Configurations']
+)
+
+assert len(configurations) == 150
+
+assert set(
+    configurations['Model_ID']
+) == set(MODEL_IDS)
+
+assert not configurations[
+    'Configuration_ID'
+].duplicated().any()
+
+print('[OK] Source artifacts verified.')
+
+# ============================================================
+# 7. LOAD HISTORICAL AND TEMPORAL DATA
+# ============================================================
+
+temporal = pd.read_parquet(
+    temporal_path
+)
+
+historical = pd.read_parquet(
+    historical_path
+)
+
+historical_selective = pd.read_parquet(
+    historical_selective_path
+)
+
+previous_conformal_results = pd.read_parquet(
+    conformal_performance_path
+)
+
+assert len(temporal) == EXPECTED_TEMPORAL_N
+assert len(historical) == EXPECTED_HISTORICAL_N
+
+for data in [
+    temporal,
+    historical,
+    historical_selective
+]:
+
+    assert data['Participant_ID'].notna().all()
+
+    assert not data[
+        'Participant_ID'
+    ].duplicated().any()
+
+assert set(
+    temporal['Participant_ID']
+).isdisjoint(
+    set(historical['Participant_ID'])
+)
+
+assert set(
+    historical['Participant_ID']
+) == set(
+    historical_selective['Participant_ID']
+)
+
+historical_selective = (
+
+    historical_selective
+
+    .set_index('Participant_ID')
+
+    .loc[historical['Participant_ID']]
+
+    .reset_index()
+)
+
+temporal['Albuminuria'] = validate_binary(
+    temporal['Albuminuria']
+)
+
+historical['Albuminuria'] = validate_binary(
+    historical['Albuminuria']
+)
+
+assert np.array_equal(
+
+    temporal['Albuminuria'].to_numpy(),
+
+    temporal['UACR'].ge(30).astype(int).to_numpy()
+)
+
+assert np.array_equal(
+
+    historical['Albuminuria'].to_numpy(),
+
+    historical_selective[
+        'Albuminuria'
+    ].to_numpy()
+)
+
+probability_columns = [
+
+    f'{model_id}__{scenario}'
+
+    for model_id in MODEL_IDS
+
+    for scenario in SCENARIOS
+]
+
+for column in probability_columns:
+
+    validate_probability(
+        temporal[column]
+    )
+
+    validate_probability(
+        historical[column]
+    )
+
+    assert np.array_equal(
+
+        historical[column].to_numpy(),
+
+        historical_selective[column].to_numpy()
+    )
+
+for column in [
+    'Eligible_Unweighted',
+    'Eligible_MEC_Weighted',
+    'Eligible_Phlebotomy_Weighted',
+    'Eligible_Common_Weighted'
+]:
+
+    assert temporal[column].notna().all()
+
+    assert temporal[column].isin(
+        [True, False, 0, 1]
+    ).all()
+
+    temporal[column] = (
+        temporal[column].astype(bool)
+    )
+
+assert temporal[
+    'Eligible_Unweighted'
+].all()
+
+assert temporal[
+    'Eligible_Common_Weighted'
+].sum() == EXPECTED_COMMON_N
+
+assert temporal[
+    'Eligible_Phlebotomy_Weighted'
+].sum() == EXPECTED_COMMON_N
+
+assert temporal[
+    'Eligible_MEC_Weighted'
+].sum() == EXPECTED_TEMPORAL_N
+
+DATASETS = {
+
+    '2017-2020': historical,
+
+    '2021-2023': temporal
+}
+
+print('[OK] Historical and temporal cohorts loaded.')
+
+print('Historical N:', len(historical))
+print('Temporal N:', len(temporal))
+print('Common weighted N:', EXPECTED_COMMON_N)
+
+# ============================================================
+# 8. EVALUATION DOMAINS
+# ============================================================
+
+def get_domain(data, cycle, model_id, evaluation):
+
+    if evaluation == 'Unweighted':
+
+        mask = np.ones(
+            len(data),
+            dtype=bool
+        )
+
+        weights = np.ones(
+            len(data),
+            dtype=float
+        )
+
+        weight_name = 'None'
+
+    elif cycle == '2017-2020':
+
+        weight_name = 'Partition_Adjusted_Weight'
+
+        weights = data[
+            weight_name
+        ].to_numpy(dtype=float)
+
+        mask = weights > 0
+
+    elif evaluation == 'Common_Domain_Weighted':
+
+        mask = data[
+            'Eligible_Common_Weighted'
+        ].to_numpy(dtype=bool)
+
+        weight_name = 'Phlebotomy_Weight'
+
+        weights = data[
+            weight_name
+        ].to_numpy(dtype=float)
+
+    elif evaluation == 'Model_Specific_Weighted':
+
+        if model_id == 'M1':
+
+            mask = data[
+                'Eligible_MEC_Weighted'
+            ].to_numpy(dtype=bool)
+
+            weight_name = 'MEC_Weight'
+
+        else:
+
+            mask = data[
+                'Eligible_Phlebotomy_Weighted'
+            ].to_numpy(dtype=bool)
+
+            weight_name = 'Phlebotomy_Weight'
+
+        weights = data[
+            weight_name
+        ].to_numpy(dtype=float)
+
+    else:
+
+        raise ValueError(evaluation)
+
+    weights = validate_weights(
+        weights[mask]
+    )
+
+    return mask, weights, weight_name
+
+
+# ============================================================
+# 9. SELECTIVE PREDICTION FUNCTIONS
+# ============================================================
+
+# Decision encoding:
+# -1 = Deferred
+#  0 = Negative
+#  1 = Positive
+
+def conventional_decision(p):
+
+    p = validate_probability(p)
+
+    return (p >= 0.50).astype(np.int8)
+
+
+def prediction_confidence(p):
+
+    p = validate_probability(p)
+
+    return np.maximum(
+        p,
+        1 - p
+    )
+
+
+def confidence_decision(p, threshold):
+
+    prediction = conventional_decision(p)
+
+    confidence = prediction_confidence(p)
+
+    return np.where(
+
+        confidence >= threshold,
+
+        prediction,
+
+        -1
+
+    ).astype(np.int8)
+
+
+def conformal_decision(codes):
+
+    codes = np.asarray(
+        codes,
+        dtype=np.uint8
+    )
+
+    assert np.isin(
+        codes,
+        [0, 1, 2, 3]
+    ).all()
+
+    decision = np.full(
+        len(codes),
+        -1,
+        dtype=np.int8
+    )
+
+    decision[codes == 1] = 0
+    decision[codes == 2] = 1
+
+    return decision
+
+
+def selective_metrics(y, decision, w):
+
+    y = validate_binary(y)
+    w = validate_weights(w)
+
+    decision = np.asarray(
+        decision,
+        dtype=np.int8
+    )
+
+    assert len(y) == len(decision) == len(w)
+
+    assert np.isin(
+        decision,
+        [-1, 0, 1]
+    ).all()
+
+    accepted = decision != -1
+    deferred = ~accepted
+
+    positive = y == 1
+    negative = y == 0
+
+    incorrect = (
+        accepted
+        & (decision != y)
+    )
+
+    correct = (
+        accepted
+        & (decision == y)
+    )
+
+    false_negative = (
+        positive
+        & (decision == 0)
+    )
+
+    false_positive = (
+        negative
+        & (decision == 1)
+    )
+
+    risk = conditional_rate(
+        incorrect,
+        accepted,
+        w
+    )
+
+    return {
+
+        'N': len(y),
+
+        'Positive_N': int(positive.sum()),
+
+        'Negative_N': int(negative.sum()),
+
+        'Kish_ESS': kish_ess(w),
+
+        'Observed_Prevalence':
+            weighted_mean(y, w),
+
+        'Decision_Coverage':
+            weighted_mean(accepted, w),
+
+        'Deferral_Rate':
+            weighted_mean(deferred, w),
+
+        'Selective_Risk': risk,
+
+        'Selective_Accuracy':
+            conditional_rate(
+                correct,
+                accepted,
+                w
+            ),
+
+        'Accepted_N':
+            int(accepted.sum()),
+
+        'Deferred_N':
+            int(deferred.sum()),
+
+        'Incorrect_Accepted_N':
+            int(incorrect.sum()),
+
+        'Correct_Accepted_N':
+            int(correct.sum()),
+
+        'Accepted_Kish_ESS':
+            kish_ess(w[accepted]),
+
+        'Positive_Class_Deferral_Rate':
+            conditional_rate(
+                deferred,
+                positive,
+                w
+            ),
+
+        'Negative_Class_Deferral_Rate':
+            conditional_rate(
+                deferred,
+                negative,
+                w
+            ),
+
+        'Positive_Class_Selective_Risk':
+            conditional_rate(
+                false_negative,
+                positive & accepted,
+                w
+            ),
+
+        'Negative_Class_Selective_Risk':
+            conditional_rate(
+                false_positive,
+                negative & accepted,
+                w
+            ),
+
+        'False_Negative_Rate_All_Positive':
+            conditional_rate(
+                false_negative,
+                positive,
+                w
+            ),
+
+        'False_Positive_Rate_All_Negative':
+            conditional_rate(
+                false_positive,
+                negative,
+                w
+            ),
+
+        'False_Negative_N':
+            int(false_negative.sum()),
+
+        'False_Positive_N':
+            int(false_positive.sum()),
+
+        'NPV_Among_Negative_Decisions':
+            conditional_rate(
+                negative,
+                decision == 0,
+                w
+            ),
+
+        'PPV_Among_Positive_Decisions':
+            conditional_rate(
+                positive,
+                decision == 1,
+                w
+            )
+    }
+
+
+# ============================================================
+# 10. EXACT TIE-AWARE RISK-COVERAGE CURVES
+# ============================================================
+
+# Participants with identical confidence are grouped.
+# Within a tied group, proportional inclusion is used.
+# This avoids arbitrary ordering of tied observations.
+#
+# AURC is calculated by analytically integrating
+# the risk function within each confidence group.
+
+def risk_coverage_curve(y, p, w):
+
+    y = validate_binary(y)
+    p = validate_probability(p)
+    w = validate_weights(w)
+
+    prediction = conventional_decision(p)
+    confidence = prediction_confidence(p)
+
+    errors = (
+        prediction != y
+    ).astype(float)
+
+    frame = pd.DataFrame({
+
+        'Confidence': confidence,
+
+        'Weight': w,
+
+        'Error_Weight': w * errors
+    })
+
+    grouped = (
+
+        frame.groupby(
+            'Confidence',
+            as_index=False
+        )
+
+        .agg(
+
+            Group_Weight=(
+                'Weight', 'sum'
+            ),
+
+            Group_Error_Weight=(
+                'Error_Weight', 'sum'
+            ),
+
+            Group_N=(
+                'Weight', 'size'
+            )
+        )
+
+        .sort_values(
+            'Confidence',
+            ascending=False
+        )
+
+        .reset_index(drop=True)
+    )
+
+    total_weight = float(w.sum())
+
+    cumulative_weight = 0.0
+    cumulative_error = 0.0
+
+    area = 0.0
+    records = []
+
+    for row in grouped.itertuples():
+
+        group_weight = float(
+            row.Group_Weight
+        )
+
+        group_error = float(
+            row.Group_Error_Weight
+        )
+
+        group_risk = (
+            group_error / group_weight
+        )
+
+        left_weight = cumulative_weight
+        left_error = cumulative_error
+
+        right_weight = (
+            left_weight + group_weight
+        )
+
+        right_error = (
+            left_error + group_error
+        )
+
+        if left_weight == 0:
+
+            segment_area = (
+
+                group_risk
+
+                * group_weight
+
+                / total_weight
+            )
+
+        else:
+
+            segment_area = (
+
+                group_risk * group_weight
+
+                + (
+
+                    left_error
+
+                    - group_risk * left_weight
+
+                )
+
+                * np.log1p(
+
+                    group_weight / left_weight
+                )
+
+            ) / total_weight
+
+        area += segment_area
+
+        cumulative_weight = right_weight
+        cumulative_error = right_error
+
+        records.append({
+
+            'Confidence_Threshold':
+                float(row.Confidence),
+
+            'Decision_Coverage':
+                cumulative_weight / total_weight,
+
+            'Selective_Risk':
+                cumulative_error / cumulative_weight,
+
+            'Group_N':
+                int(row.Group_N),
+
+            'Group_Weight':
+                group_weight,
+
+            'Group_Error_Weight':
+                group_error,
+
+            'Cumulative_Weight':
+                cumulative_weight,
+
+            'Cumulative_Error_Weight':
+                cumulative_error
+        })
+
+    curve = pd.DataFrame(records)
+
+    baseline_error = weighted_mean(
+        errors,
+        w
+    )
+
+    if baseline_error >= 1:
+
+        oracle_aurc = 1.0
+
+    else:
+
+        oracle_aurc = (
+
+            baseline_error
+
+            + (1 - baseline_error)
+
+            * np.log1p(-baseline_error)
+        )
+
+    excess_aurc = area - oracle_aurc
+
+    assert area >= -1e-10
+    assert area <= 1 + 1e-10
+
+    assert excess_aurc >= -1e-10
+
+    return curve, {
+
+        'AURC': float(area),
+
+        'Oracle_AURC':
+            float(oracle_aurc),
+
+        'Excess_AURC':
+            float(max(0, excess_aurc)),
+
+        'Baseline_Error':
+            float(baseline_error),
+
+        'Confidence_Groups':
+            len(grouped),
+
+        'N': len(y),
+
+        'Kish_ESS': kish_ess(w)
+    }
+
+
+def interpolated_risk_at_coverage(
+    curve,
+    target_coverage
+):
+
+    if target_coverage <= 0:
+
+        return np.nan
+
+    target_coverage = min(
+        1.0,
+        float(target_coverage)
+    )
+
+    total_weight = float(
+
+        curve[
+            'Cumulative_Weight'
+        ].iloc[-1]
+    )
+
+    target_weight = (
+        target_coverage
+        * total_weight
+    )
+
+    cumulative = curve[
+        'Cumulative_Weight'
+    ].to_numpy()
+
+    index = np.searchsorted(
+
+        cumulative,
+
+        target_weight,
+
+        side='left'
+    )
+
+    index = min(
+        index,
+        len(curve) - 1
+    )
+
+    row = curve.iloc[index]
+
+    previous_weight = (
+
+        row['Cumulative_Weight']
+
+        - row['Group_Weight']
+    )
+
+    previous_error = (
+
+        row['Cumulative_Error_Weight']
+
+        - row['Group_Error_Weight']
+    )
+
+    fraction = np.clip(
+
+        (
+
+            target_weight
+
+            - previous_weight
+        )
+
+        / row['Group_Weight'],
+
+        0,
+
+        1
+    )
+
+    accepted_error = (
+
+        previous_error
+
+        + fraction
+
+        * row['Group_Error_Weight']
+    )
+
+    return safe_ratio(
+
+        accepted_error,
+
+        target_weight
+    )
+
+
+# ============================================================
+# 11. SCREENING POLICY METRICS
+# ============================================================
+
+# Policy A:
+# Refer positive predictions only.
+#
+# Policy B:
+# Refer positive and deferred predictions.
+#
+# Policy B is the prespecified primary
+# uncertainty-aware referral policy.
+
+def referral_decision(decision, policy):
+
+    decision = np.asarray(decision)
+
+    assert np.isin(
+        decision,
+        [-1, 0, 1]
+    ).all()
+
+    if policy == 'Refer_Positive_Only':
+
+        return decision == 1
+
+    if policy == 'Refer_Positive_And_Deferred':
+
+        return decision != 0
+
+    raise ValueError(policy)
+
+
+def screening_metrics(y, refer, w):
+
+    y = validate_binary(y)
+    w = validate_weights(w)
+
+    refer = np.asarray(
+        refer,
+        dtype=bool
+    )
+
+    assert len(y) == len(refer) == len(w)
+
+    positive = y == 1
+    negative = y == 0
+
+    tp = positive & refer
+    fp = negative & refer
+
+    fn = positive & ~refer
+    tn = negative & ~refer
+
+    total = float(w.sum())
+
+    tp_w = float(w[tp].sum())
+    fp_w = float(w[fp].sum())
+    fn_w = float(w[fn].sum())
+    tn_w = float(w[tn].sum())
+
+    return {
+
+        'N': len(y),
+
+        'Positive_N': int(positive.sum()),
+
+        'Negative_N': int(negative.sum()),
+
+        'Kish_ESS': kish_ess(w),
+
+        'Observed_Prevalence':
+            weighted_mean(y, w),
+
+        'Referral_Rate':
+            weighted_mean(refer, w),
+
+        'Nonreferral_Rate':
+            weighted_mean(~refer, w),
+
+        'Sensitivity':
+            safe_ratio(tp_w, tp_w + fn_w),
+
+        'Specificity':
+            safe_ratio(tn_w, tn_w + fp_w),
+
+        'PPV':
+            safe_ratio(tp_w, tp_w + fp_w),
+
+        'NPV':
+            safe_ratio(tn_w, tn_w + fn_w),
+
+        'Missed_Positive_Rate':
+            safe_ratio(fn_w, tp_w + fn_w),
+
+        'False_Positive_Rate':
+            safe_ratio(fp_w, fp_w + tn_w),
+
+        'TP_N': int(tp.sum()),
+
+        'FP_N': int(fp.sum()),
+
+        'FN_N': int(fn.sum()),
+
+        'TN_N': int(tn.sum()),
+
+        'Referred_N': int(refer.sum()),
+
+        'Not_Referred_N':
+            int((~refer).sum()),
+
+        'TP_Proportion': tp_w / total,
+
+        'FP_Proportion': fp_w / total,
+
+        'FN_Proportion': fn_w / total,
+
+        'TN_Proportion': tn_w / total,
+
+        'Referrals_Per_1000':
+            1000 * (tp_w + fp_w) / total,
+
+        'Detected_Positives_Per_1000':
+            1000 * tp_w / total,
+
+        'Missed_Positives_Per_1000':
+            1000 * fn_w / total,
+
+        'Noncase_Referrals_Per_1000':
+            1000 * fp_w / total,
+
+        'Referrals_Per_Detected_Positive':
+            safe_ratio(
+                tp_w + fp_w,
+                tp_w
+            )
+    }
+
+
+# ============================================================
+# 12. DECISION CURVE ANALYSIS
+# ============================================================
+
+# Net Benefit:
+#
+# NB = TP / N - FP / N * pt / (1 - pt)
+#
+# For weighted analysis:
+# TP and FP are weighted proportions.
+#
+# All eligible participants remain in the denominator.
+#
+# Conformal referral policies are fixed.
+# They are NOT optimized at each threshold probability.
+#
+# Threshold probabilities represent relative
+# clinical harm-benefit preferences, not monetary costs.
+
+def net_benefit_from_metrics(
+    metrics,
+    threshold
+):
+
+    threshold = float(threshold)
+
+    assert 0 < threshold < 1
+
+    odds = threshold / (1 - threshold)
+
+    return float(
+
+        metrics['TP_Proportion']
+
+        - metrics['FP_Proportion'] * odds
+    )
+
+
+def refer_all_net_benefit(
+    prevalence,
+    threshold
+):
+
+    return float(
+
+        prevalence
+
+        - (1 - prevalence)
+
+        * threshold
+
+        / (1 - threshold)
+    )
+
+
+def dca_record(
+    screening,
+    threshold,
+    metadata
+):
+
+    nb = net_benefit_from_metrics(
+        screening,
+        threshold
+    )
+
+    prevalence = screening[
+        'Observed_Prevalence'
+    ]
+
+    nb_all = refer_all_net_benefit(
+
+        prevalence,
+
+        threshold
+    )
+
+    nb_none = 0.0
+
+    best_reference = max(
+        nb_all,
+        nb_none
+    )
+
+    return {
+
+        **metadata,
+
+        'Threshold_Probability':
+            float(threshold),
+
+        **screening,
+
+        'Net_Benefit': nb,
+
+        'Refer_All_Net_Benefit':
+            nb_all,
+
+        'Refer_None_Net_Benefit':
+            nb_none,
+
+        'NB_Minus_Refer_All':
+            nb - nb_all,
+
+        'NB_Minus_Refer_None':
+            nb,
+
+        'NB_Minus_Best_Default':
+            nb - best_reference,
+
+        'Better_Than_Both_Defaults':
+            bool(
+                nb > best_reference
+            ),
+
+        'Net_Benefit_Per_1000':
+            1000 * nb,
+
+        'Net_Reduction_In_Referrals_Per_1000':
+
+            1000
+
+            * (nb - nb_all)
+
+            * (1 - threshold)
+
+            / threshold
+    }
+
+
+# ============================================================
+# 13. UNIT TESTS
+# ============================================================
+
+test_y = np.array([0, 0, 1, 1])
+
+test_w = np.ones(4)
+
+test_decision = np.array([
+    0, -1, 1, 0
+])
+
+test_selective = selective_metrics(
+
+    test_y,
+
+    test_decision,
+
+    test_w
+)
+
+assert np.isclose(
+
+    test_selective['Decision_Coverage'],
+
+    0.75
+)
+
+assert np.isclose(
+
+    test_selective['Selective_Risk'],
+
+    1 / 3
+)
+
+assert np.isclose(
+
+    test_selective['Deferral_Rate'],
+
+    0.25
+)
+
+assert np.array_equal(
+
+    conformal_decision(
+        [0, 1, 2, 3]
+    ),
+
+    [-1, 0, 1, -1]
+)
+
+assert np.array_equal(
+
+    confidence_decision(
+        [0.10, 0.50, 0.90],
+        0.80
+    ),
+
+    [0, -1, 1]
+)
+
+test_referral = referral_decision(
+
+    test_decision,
+
+    'Refer_Positive_And_Deferred'
+)
+
+assert np.array_equal(
+
+    test_referral,
+
+    [False, True, True, False]
+)
+
+test_screening = screening_metrics(
+
+    test_y,
+
+    test_referral,
+
+    test_w
+)
+
+assert np.isclose(
+    test_screening['Sensitivity'],
+    0.50
+)
+
+assert np.isclose(
+    test_screening['Specificity'],
+    0.50
+)
+
+assert np.isclose(
+    test_screening['Referral_Rate'],
+    0.50
+)
+
+assert np.isclose(
+
+    net_benefit_from_metrics(
+        test_screening,
+        0.20
+    ),
+
+    0.1875
+)
+
+all_screening = screening_metrics(
+
+    test_y,
+
+    np.ones(4, dtype=bool),
+
+    test_w
+)
+
+assert np.isclose(
+
+    net_benefit_from_metrics(
+        all_screening,
+        0.20
+    ),
+
+    refer_all_net_benefit(
+        0.50,
+        0.20
+    )
+)
+
+none_screening = screening_metrics(
+
+    test_y,
+
+    np.zeros(4, dtype=bool),
+
+    test_w
+)
+
+assert net_benefit_from_metrics(
+
+    none_screening,
+
+    0.20
+
+) == 0
+
+perfect_curve, perfect_aurc = (
+
+    risk_coverage_curve(
+
+        test_y,
+
+        [0.10, 0.20, 0.80, 0.90],
+
+        test_w
+    )
+)
+
+assert np.isclose(
+    perfect_aurc['AURC'],
+    0
+)
+
+tied_curve, tied_aurc = (
+
+    risk_coverage_curve(
+
+        test_y,
+
+        [0.50, 0.50, 0.50, 0.50],
+
+        test_w
+    )
+)
+
+assert np.isclose(
+    tied_aurc['AURC'],
+    0.50
+)
+
+assert np.isclose(
+
+    interpolated_risk_at_coverage(
+        tied_curve,
+        0.25
+    ),
+
+    0.50
+)
+
+scaled_screening = screening_metrics(
+
+    test_y,
+
+    test_referral,
+
+    test_w * 100
+)
+
+for metric in [
+
+    'Sensitivity',
+
+    'Specificity',
+
+    'Referral_Rate',
+
+    'TP_Proportion',
+
+    'FP_Proportion',
+
+    'Kish_ESS'
+]:
+
+    assert np.isclose(
+
+        test_screening[metric],
+
+        scaled_screening[metric]
+    )
+
+# Test invariance to arbitrary ordering within ties.
+
+permutation = np.array([2, 0, 3, 1])
+
+_, permuted_aurc = risk_coverage_curve(
+
+    test_y[permutation],
+
+    np.full(4, 0.50)[permutation],
+
+    test_w[permutation]
+)
+
+assert np.isclose(
+
+    tied_aurc['AURC'],
+
+    permuted_aurc['AURC']
+)
+
+print('[OK] All unit tests passed.')
+
+# ============================================================
+# 14. REPRODUCE FROZEN CONFORMAL DECISIONS
+# ============================================================
+
+decision_cache = {
+    cycle: {}
+    for cycle in DATASETS
+}
+
+reproduction_records = []
+
+for config in configurations.to_dict(
+    orient='records'
+):
+
+    config_id = config['Configuration_ID']
+
+    model_id = config['Model_ID']
+
+    scenario = config[
+        'Probability_Scenario'
+    ]
+
+    probability_column = (
+        f'{model_id}__{scenario}'
+    )
+
+    set_column = (
+        f'{config_id}__Set_Code'
+    )
+
+    decision_column = (
+        f'{config_id}__Decision'
+    )
+
+    for cycle, data in DATASETS.items():
+
+        p = data[
+            probability_column
+        ].to_numpy(dtype=float)
+
+        reproduced_codes = (
+
+            (p <= float(config['Q0']))
+
+            .astype(np.uint8)
+
+            + 2 * (
+
+                (1 - p)
+
+                <= float(config['Q1'])
+
+            ).astype(np.uint8)
+        )
+
+        original_codes = data[
+            set_column
+        ].to_numpy(dtype=np.uint8)
+
+        decision = conformal_decision(
+            original_codes
+        )
+
+        if cycle == '2017-2020':
+
+            old_decision = historical_selective[
+                decision_column
+            ].to_numpy(dtype=np.int8)
+
+        else:
+
+            old_decision = data[
+                decision_column
+            ].to_numpy(dtype=np.int8)
+
+        code_errors = int(
+
+            (
+                reproduced_codes
+                != original_codes
+            ).sum()
+        )
+
+        decision_errors = int(
+
+            (
+                decision
+                != old_decision
+            ).sum()
+        )
+
+        reproduction_records.append({
+
+            'Cycle': cycle,
+
+            'Configuration_ID':
+                config_id,
+
+            'Set_Disagreement_N':
+                code_errors,
+
+            'Decision_Disagreement_N':
+                decision_errors,
+
+            'Passed':
+
+                code_errors == 0
+
+                and decision_errors == 0
+        })
+
+        decision_cache[
+            cycle
+        ][config_id] = decision
+
+reproduction_df = pd.DataFrame(
+    reproduction_records
+)
+
+assert len(reproduction_df) == 300
+
+assert reproduction_df['Passed'].all()
+
+print(
+    '[OK] Frozen decisions reproduced:',
+    len(reproduction_df)
+)
+
+# ============================================================
+# 15. CONVENTIONAL SELECTIVE PREDICTION
+# ============================================================
+
+baseline_records = []
+
+confidence_records = []
+
+aurc_records = []
+
+risk_curve_frames = []
+
+curve_cache = {}
+
+domain_records = []
+
+for cycle, data in DATASETS.items():
+
+    print('\nConventional selective prediction:', cycle)
+
+    for model_id, scenario, evaluation in product(
+
+        MODEL_IDS,
+
+        SCENARIOS,
+
+        EVALUATIONS
+    ):
+
+        mask, w, weight_name = get_domain(
+
+            data,
+
+            cycle,
+
+            model_id,
+
+            evaluation
+        )
+
+        y = data.loc[
+            mask,
+            'Albuminuria'
+        ].to_numpy()
+
+        p = data.loc[
+
+            mask,
+
+            f'{model_id}__{scenario}'
+
+        ].to_numpy(dtype=float)
+
+        metadata = {
+
+            'Cycle': cycle,
+
+            'Model_ID': model_id,
+
+            'Probability_Scenario':
+                scenario,
+
+            'Evaluation':
+                evaluation,
+
+            'Applicable_Weight':
+                weight_name
+        }
+
+        conventional = conventional_decision(p)
+
+        baseline_records.append({
+
+            **metadata,
+
+            **selective_metrics(
+                y,
+                conventional,
+                w
+            )
+        })
+
+        ids = data.loc[
+            mask,
+            'Participant_ID'
+        ].to_numpy(dtype=np.int64)
+
+        domain_records.append({
+
+            **metadata,
+
+            'N': len(y),
+
+            'Kish_ESS': kish_ess(w),
+
+            'Participant_ID_SHA256':
+
+                hashlib.sha256(
+
+                    np.sort(ids).tobytes()
+
+                ).hexdigest()
+        })
+
+        curve, aurc = risk_coverage_curve(
+            y,
+            p,
+            w
+        )
+
+        curve_cache[
+
+            (
+                cycle,
+                model_id,
+                scenario,
+                evaluation
+            )
+
+        ] = curve
+
+        aurc_records.append({
+
+            **metadata,
+
+            **aurc
+        })
+
+        curve_output = curve.assign(
+            **metadata
+        )
+
+        risk_curve_frames.append(
+            curve_output
+        )
+
+        for threshold in CONFIDENCE_THRESHOLDS:
+
+            decision = confidence_decision(
+
+                p,
+
+                threshold
+            )
+
+            confidence_records.append({
+
+                **metadata,
+
+                'Confidence_Threshold':
+                    float(threshold),
+
+                **selective_metrics(
+
+                    y,
+
+                    decision,
+
+                    w
+                )
+            })
+
+baseline_df = pd.DataFrame(
+    baseline_records
+)
+
+confidence_df = pd.DataFrame(
+    confidence_records
+)
+
+aurc_df = pd.DataFrame(
+    aurc_records
+)
+
+risk_curves_df = pd.concat(
+
+    risk_curve_frames,
+
+    ignore_index=True
+)
+
+domain_df = pd.DataFrame(
+    domain_records
+)
+
+assert len(baseline_df) == 90
+assert len(aurc_df) == 90
+
+assert len(confidence_df) == (
+
+    90 * len(CONFIDENCE_THRESHOLDS)
+)
+
+print('[OK] Conventional selective prediction completed.')
+
+# ============================================================
+# 16. CONFORMAL SELECTIVE PREDICTION
+# ============================================================
+
+conformal_records = []
+
+screening_records = []
+
+POLICIES = [
+
+    'Refer_Positive_Only',
+
+    'Refer_Positive_And_Deferred'
+]
+
+for cycle, data in DATASETS.items():
+
+    print('\nConformal selective prediction:', cycle)
+
+    for config in configurations.to_dict(
+        orient='records'
+    ):
+
+        config_id = config[
+            'Configuration_ID'
+        ]
+
+        model_id = config['Model_ID']
+
+        scenario = config[
+            'Probability_Scenario'
+        ]
+
+        method = config['Method']
+
+        alpha = float(config['Alpha'])
+
+        decision_all = decision_cache[
+            cycle
+        ][config_id]
+
+        for evaluation in EVALUATIONS:
+
+            mask, w, weight_name = get_domain(
+
+                data,
+
+                cycle,
+
+                model_id,
+
+                evaluation
+            )
+
+            y = data.loc[
+                mask,
+                'Albuminuria'
+            ].to_numpy()
+
+            decision = decision_all[mask]
+
+            metadata = {
+
+                'Cycle': cycle,
+
+                'Configuration_ID':
+                    config_id,
+
+                'Model_ID':
+                    model_id,
+
+                'Probability_Scenario':
+                    scenario,
+
+                'Conformal_Method':
+                    method,
+
+                'Alpha':
+                    alpha,
+
+                'Evaluation':
+                    evaluation,
+
+                'Applicable_Weight':
+                    weight_name
+            }
+
+            metrics = selective_metrics(
+
+                y,
+
+                decision,
+
+                w
+            )
+
+            conformal_records.append({
+
+                **metadata,
+
+                **metrics
+            })
+
+            for policy in POLICIES:
+
+                refer = referral_decision(
+
+                    decision,
+
+                    policy
+                )
+
+                screening = screening_metrics(
+
+                    y,
+
+                    refer,
+
+                    w
+                )
+
+                screening_records.append({
+
+                    **metadata,
+
+                    'Referral_Policy':
+                        policy,
+
+                    **screening
+                })
+
+conformal_df = pd.DataFrame(
+    conformal_records
+)
+
+screening_df = pd.DataFrame(
+    screening_records
+)
+
+assert len(conformal_df) == 900
+assert len(screening_df) == 1800
+
+print('[OK] Conformal selective prediction completed.')
+
+# ============================================================
+# 17. REPRODUCE CELL 27D SELECTIVE METRICS
+# ============================================================
+
+metric_mapping = {
+
+    'Decision_Coverage':
+        'Singleton_Rate',
+
+    'Deferral_Rate':
+        'Deferral_Rate',
+
+    'Selective_Risk':
+        'Selective_Risk',
+
+    'Selective_Accuracy':
+        'Selective_Accuracy',
+
+    'Positive_Class_Deferral_Rate':
+        'Positive_Class_Deferral_Rate',
+
+    'Negative_Class_Deferral_Rate':
+        'Negative_Class_Deferral_Rate',
+
+    'False_Negative_Rate_All_Positive':
+        'False_Negative_Rate_All_Positive',
+
+    'False_Positive_Rate_All_Negative':
+        'False_Positive_Rate_All_Negative',
+
+    'NPV_Among_Negative_Decisions':
+        'NPV_Among_Negative_Singletons',
+
+    'PPV_Among_Positive_Decisions':
+        'PPV_Among_Positive_Singletons'
+}
+
+join_keys = [
+
+    'Cycle',
+
+    'Configuration_ID',
+
+    'Evaluation'
+]
+
+previous_index = (
+
+    previous_conformal_results
+
+    .set_index(join_keys)
+)
+
+assert previous_index.index.is_unique
+
+metric_reproduction_records = []
+
+for row in conformal_df.to_dict(
+    orient='records'
+):
+
+    key = tuple(
+        row[k]
+        for k in join_keys
+    )
+
+    previous = previous_index.loc[key]
+
+    for new_metric, old_metric in (
+        metric_mapping.items()
+    ):
+
+        a = float(row[new_metric])
+
+        b = float(previous[old_metric])
+
+        passed = equal_or_nan(a, b)
+
+        metric_reproduction_records.append({
+
+            'Cycle': row['Cycle'],
+
+            'Configuration_ID':
+                row['Configuration_ID'],
+
+            'Evaluation':
+                row['Evaluation'],
+
+            'Metric':
+                new_metric,
+
+            'Cell27D_Value':
+                b,
+
+            'Cell27E_Value':
+                a,
+
+            'Absolute_Error':
+
+                abs(a - b)
+
+                if np.isfinite([a, b]).all()
+
+                else np.nan,
+
+            'Passed':
+                bool(passed)
+        })
+
+metric_reproduction_df = pd.DataFrame(
+
+    metric_reproduction_records
+)
+
+metric_reproduction_df.to_csv(
+
+    REPORT_DIR
+    / 'Cell27E_Metric_Reproduction.csv',
+
+    index=False
+)
+
+assert len(metric_reproduction_df) == 9000
+
+assert metric_reproduction_df[
+    'Passed'
+].all(), (
+
+    metric_reproduction_df.loc[
+
+        ~metric_reproduction_df['Passed']
+
+    ].head(30).to_string(index=False)
+)
+
+print(
+    '[OK] Cell 27D metrics reproduced:',
+    len(metric_reproduction_df)
+)
+
+# ============================================================
+# 18. HISTORICAL CELL 21 AURC REPRODUCTION
+# ============================================================
+
+historical_selective_report = (
+
+    BASE_DIR
+
+    / '07_Results'
+
+    / 'Selective_Prediction'
+
+    / '21_Selective_Prediction.xlsx'
+)
+
+assert historical_selective_report.exists()
+
+historical_selective_report_hash = file_hash(
+
+    historical_selective_report
+)
+
+if 'Report_SHA256' in cp21:
+
+    assert_hash(
+
+        historical_selective_report,
+
+        cp21['Report_SHA256']
+    )
+
+previous_aurc = pd.read_excel(
+
+    historical_selective_report,
+
+    sheet_name='AURC_Results'
+)
+
+# Explicit schema aliases only.
+
+aliases = {
+
+    'Evaluation_Strategy': 'Evaluation',
+
+    'Evaluation_Type': 'Evaluation',
+
+    'Scenario': 'Probability_Scenario'
+}
+
+for old, new in aliases.items():
+
+    if old in previous_aurc.columns:
+
+        if new not in previous_aurc.columns:
+
+            previous_aurc = (
+
+                previous_aurc.rename(
+
+                    columns={old: new}
+                )
+            )
+
+required_aurc_columns = {
+
+    'Model_ID',
+
+    'Probability_Scenario',
+
+    'Evaluation',
+
+    'AURC'
+}
+
+assert required_aurc_columns.issubset(
+
+    previous_aurc.columns
+
+), (
+
+    'Unexpected Cell 21 AURC schema: '
+
+    f'{previous_aurc.columns.tolist()}'
+)
+
+aurc_reproduction_records = []
+
+historical_aurc = aurc_df.loc[
+
+    aurc_df['Cycle'].eq('2017-2020')
+
+    & ~aurc_df['Evaluation'].eq(
+        'Common_Domain_Weighted'
+    )
+]
+
+for row in historical_aurc.to_dict(
+    orient='records'
+):
+
+    old_evaluation = (
+
+        'Unweighted'
+
+        if row['Evaluation'] == 'Unweighted'
+
+        else 'Survey_Weighted'
+    )
+
+    old = previous_aurc.loc[
+
+        previous_aurc[
+            'Model_ID'
+        ].eq(row['Model_ID'])
+
+        & previous_aurc[
+            'Probability_Scenario'
+        ].eq(row['Probability_Scenario'])
+
+        & previous_aurc[
+            'Evaluation'
+        ].eq(old_evaluation)
+    ]
+
+    assert len(old) == 1, (
+
+        'Historical AURC row not uniquely found: '
+
+        f'{row["Model_ID"]}, '
+
+        f'{row["Probability_Scenario"]}, '
+
+        f'{old_evaluation}'
+    )
+
+    old = old.iloc[0]
+
+    a = float(row['AURC'])
+
+    b = float(old['AURC'])
+
+    aurc_reproduction_records.append({
+
+        'Model_ID':
+            row['Model_ID'],
+
+        'Probability_Scenario':
+            row['Probability_Scenario'],
+
+        'Evaluation':
+            row['Evaluation'],
+
+        'Cell21_AURC':
+            b,
+
+        'Cell27E_AURC':
+            a,
+
+        'Absolute_Error':
+            abs(a - b),
+
+        'Passed':
+            equal_or_nan(a, b)
+    })
+
+aurc_reproduction_df = pd.DataFrame(
+
+    aurc_reproduction_records
+)
+
+aurc_reproduction_df.to_csv(
+
+    REPORT_DIR
+    / 'Cell27E_AURC_Reproduction.csv',
+
+    index=False
+)
+
+assert len(aurc_reproduction_df) == 30
+
+assert aurc_reproduction_df['Passed'].all(), (
+
+    'Historical AURC reproduction failed. '
+
+    'Inspect the saved diagnostic CSV before '
+
+    'changing the integration method or tolerance.\n'
+
+    + aurc_reproduction_df.loc[
+
+        ~aurc_reproduction_df['Passed']
+
+    ].to_string(index=False)
+)
+
+print('[OK] Historical AURC reproduced: 30/30')
+
+# ============================================================
+# 19. MATCHED-COVERAGE COMPARISONS
+# ============================================================
+
+# Two comparisons are provided:
+#
+# 1. Nearest fixed confidence threshold.
+# 2. Exact target coverage using tie-aware
+#    proportional inclusion.
+#
+# Both are retrospective descriptive comparisons.
+# They do not select a deployment threshold.
+
+confidence_groups = {
+
+    key: group.copy()
+
+    for key, group in confidence_df.groupby([
+
+        'Cycle',
+
+        'Model_ID',
+
+        'Probability_Scenario',
+
+        'Evaluation'
+    ])
+}
+
+matched_records = []
+
+for row in conformal_df.to_dict(
+    orient='records'
+):
+
+    key = (
+
+        row['Cycle'],
+
+        row['Model_ID'],
+
+        row['Probability_Scenario'],
+
+        row['Evaluation']
+    )
+
+    target_coverage = row[
+        'Decision_Coverage'
+    ]
+
+    candidates = confidence_groups[
+        key
+    ].copy()
+
+    candidates['Coverage_Error'] = (
+
+        candidates['Decision_Coverage']
+
+        - target_coverage
+
+    ).abs()
+
+    nearest = (
+
+        candidates.sort_values(
+
+            [
+
+                'Coverage_Error',
+
+                'Confidence_Threshold'
+            ],
+
+            ascending=[True, True]
+
+        ).iloc[0]
+    )
+
+    exact_risk = (
+
+        interpolated_risk_at_coverage(
+
+            curve_cache[key],
+
+            target_coverage
+        )
+    )
+
+    matched_records.append({
+
+        'Cycle': row['Cycle'],
+
+        'Configuration_ID':
+            row['Configuration_ID'],
+
+        'Model_ID':
+            row['Model_ID'],
+
+        'Probability_Scenario':
+            row['Probability_Scenario'],
+
+        'Conformal_Method':
+            row['Conformal_Method'],
+
+        'Alpha':
+            row['Alpha'],
+
+        'Evaluation':
+            row['Evaluation'],
+
+        'Conformal_Decision_Coverage':
+            target_coverage,
+
+        'Conformal_Selective_Risk':
+            row['Selective_Risk'],
+
+        'Nearest_Confidence_Threshold':
+            float(
+                nearest['Confidence_Threshold']
+            ),
+
+        'Nearest_Confidence_Coverage':
+            float(
+                nearest['Decision_Coverage']
+            ),
+
+        'Nearest_Confidence_Risk':
+            float(
+                nearest['Selective_Risk']
+            ),
+
+        'Absolute_Coverage_Mismatch':
+            float(
+                nearest['Coverage_Error']
+            ),
+
+        'Coverage_Match_Within_1pp':
+
+            bool(
+
+                nearest['Coverage_Error']
+
+                <= MATCHED_COVERAGE_TOLERANCE
+            ),
+
+        'Exact_Matched_Confidence_Risk':
+            exact_risk,
+
+        'Conformal_Minus_Exact_Confidence_Risk':
+
+            row['Selective_Risk']
+
+            - exact_risk,
+
+        'Conformal_Minus_Nearest_Confidence_Risk':
+
+            row['Selective_Risk']
+
+            - float(
+                nearest['Selective_Risk']
+            ),
+
+        'Threshold_Optimization_Performed':
+            False,
+
+        'Deployment_Threshold_Selected':
+            False,
+
+        'Comparison_Type':
+
+            'Retrospective_Descriptive'
+    })
+
+matched_df = pd.DataFrame(
+    matched_records
+)
+
+assert len(matched_df) == 900
+
+print('[OK] Matched-coverage comparisons completed.')
+
+# ============================================================
+# 20. PROBABILITY-BASED DECISION CURVES
+# ============================================================
+
+dca_records = []
+
+for cycle, data in DATASETS.items():
+
+    print('\nProbability-based DCA:', cycle)
+
+    for model_id, scenario, evaluation in product(
+
+        MODEL_IDS,
+
+        SCENARIOS,
+
+        EVALUATIONS
+    ):
+
+        mask, w, weight_name = get_domain(
+
+            data,
+
+            cycle,
+
+            model_id,
+
+            evaluation
+        )
+
+        y = data.loc[
+            mask,
+            'Albuminuria'
+        ].to_numpy()
+
+        p = data.loc[
+
+            mask,
+
+            f'{model_id}__{scenario}'
+
+        ].to_numpy(dtype=float)
+
+        metadata = {
+
+            'Cycle': cycle,
+
+            'Model_ID': model_id,
+
+            'Probability_Scenario':
+                scenario,
+
+            'Evaluation':
+                evaluation,
+
+            'Applicable_Weight':
+                weight_name,
+
+            'Policy_Type':
+                'Probability_Threshold',
+
+            'Conformal_Method':
+                'Not_Applicable',
+
+            'Alpha':
+                np.nan,
+
+            'Configuration_ID':
+                'Not_Applicable',
+
+            'Referral_Policy':
+                'Refer_If_Probability_GE_Threshold'
+        }
+
+        for threshold in DCA_THRESHOLDS:
+
+            refer = p >= threshold
+
+            screening = screening_metrics(
+
+                y,
+
+                refer,
+
+                w
+            )
+
+            dca_records.append(
+
+                dca_record(
+
+                    screening,
+
+                    threshold,
+
+                    metadata
+                )
+            )
+
+# ============================================================
+# 21. CONFORMAL POLICY DECISION CURVES
+# ============================================================
+
+# The referral decisions remain fixed across
+# threshold probabilities.
+#
+# Only the relative false-positive penalty
+# changes along the decision curve.
+
+screening_metric_columns = [
+
+    'N',
+
+    'Positive_N',
+
+    'Negative_N',
+
+    'Kish_ESS',
+
+    'Observed_Prevalence',
+
+    'Referral_Rate',
+
+    'Nonreferral_Rate',
+
+    'Sensitivity',
+
+    'Specificity',
+
+    'PPV',
+
+    'NPV',
+
+    'Missed_Positive_Rate',
+
+    'False_Positive_Rate',
+
+    'TP_N',
+
+    'FP_N',
+
+    'FN_N',
+
+    'TN_N',
+
+    'Referred_N',
+
+    'Not_Referred_N',
+
+    'TP_Proportion',
+
+    'FP_Proportion',
+
+    'FN_Proportion',
+
+    'TN_Proportion',
+
+    'Referrals_Per_1000',
+
+    'Detected_Positives_Per_1000',
+
+    'Missed_Positives_Per_1000',
+
+    'Noncase_Referrals_Per_1000',
+
+    'Referrals_Per_Detected_Positive'
+]
+
+for row in screening_df.to_dict(
+    orient='records'
+):
+
+    screening = {
+
+        column: row[column]
+
+        for column in screening_metric_columns
+    }
+
+    metadata = {
+
+        'Cycle':
+            row['Cycle'],
+
+        'Model_ID':
+            row['Model_ID'],
+
+        'Probability_Scenario':
+            row['Probability_Scenario'],
+
+        'Evaluation':
+            row['Evaluation'],
+
+        'Applicable_Weight':
+            row['Applicable_Weight'],
+
+        'Policy_Type':
+            'Fixed_Conformal_Policy',
+
+        'Conformal_Method':
+            row['Conformal_Method'],
+
+        'Alpha':
+            row['Alpha'],
+
+        'Configuration_ID':
+            row['Configuration_ID'],
+
+        'Referral_Policy':
+            row['Referral_Policy']
+    }
+
+    for threshold in DCA_THRESHOLDS:
+
+        dca_records.append(
+
+            dca_record(
+
+                screening,
+
+                threshold,
+
+                metadata
+            )
+        )
+
+dca_df = pd.DataFrame(dca_records)
+
+expected_dca_rows = (
+
+    (90 + 1800)
+
+    * len(DCA_THRESHOLDS)
+)
+
+assert len(dca_df) == expected_dca_rows
+
+print(
+    '[OK] Decision curve evaluations:',
+    len(dca_df)
+)
+
+# ============================================================
+# 22. PRIMARY RESULT SELECTION
+# ============================================================
+
+def primary_filter(frame):
+
+    return frame.loc[
+
+        frame['Model_ID'].isin(
+            PRIMARY_MODELS
+        )
+
+        & frame[
+            'Probability_Scenario'
+        ].eq(PRIMARY_SCENARIO)
+
+        & frame[
+            'Evaluation'
+        ].eq(PRIMARY_EVALUATION)
+
+    ].copy()
+
+
+primary_aurc_df = primary_filter(
+    aurc_df
+)
+
+primary_conformal_df = primary_filter(
+
+    conformal_df
+)
+
+primary_conformal_df = (
+
+    primary_conformal_df.loc[
+
+        np.isclose(
+
+            primary_conformal_df['Alpha'],
+
+            PRIMARY_ALPHA
+        )
+    ].copy()
+)
+
+primary_matched_df = primary_filter(
+
+    matched_df
+)
+
+primary_matched_df = (
+
+    primary_matched_df.loc[
+
+        np.isclose(
+
+            primary_matched_df['Alpha'],
+
+            PRIMARY_ALPHA
+        )
+    ].copy()
+)
+
+primary_screening_df = primary_filter(
+
+    screening_df
+)
+
+primary_screening_df = (
+
+    primary_screening_df.loc[
+
+        np.isclose(
+
+            primary_screening_df['Alpha'],
+
+            PRIMARY_ALPHA
+        )
+    ].copy()
+)
+
+primary_dca_df = primary_filter(
+    dca_df
+)
+
+primary_dca_df = primary_dca_df.loc[
+
+    primary_dca_df[
+        'Policy_Type'
+    ].eq('Probability_Threshold')
+
+    | np.isclose(
+
+        primary_dca_df['Alpha'],
+
+        PRIMARY_ALPHA
+    )
+
+].copy()
+
+primary_endpoint_dca_df = (
+
+    primary_dca_df.loc[
+
+        primary_dca_df[
+            'Policy_Type'
+        ].eq('Probability_Threshold')
+
+        | (
+
+            primary_dca_df[
+                'Conformal_Method'
+            ].eq(PRIMARY_METHOD)
+
+            & primary_dca_df[
+                'Referral_Policy'
+            ].eq(
+                'Refer_Positive_And_Deferred'
+            )
+        )
+    ].copy()
+)
+
+primary_temporal_dca_df = (
+
+    primary_dca_df.loc[
+
+        primary_dca_df[
+            'Cycle'
+        ].eq('2021-2023')
+
+    ].copy()
+)
+
+primary_dca_selected_df = (
+
+    primary_temporal_dca_df.loc[
+
+        primary_temporal_dca_df[
+            'Threshold_Probability'
+        ].isin(REPORTING_THRESHOLDS)
+
+    ].copy()
+)
+
+# ============================================================
+# 23. SCREENING POLICY COMPARISON
+# ============================================================
+
+# Compare Marginal and Mondrian under
+# the same referral policy, alpha,
+# probability scenario and evaluation domain.
+
+screening_index = screening_df.set_index([
+
+    'Cycle',
+
+    'Model_ID',
+
+    'Probability_Scenario',
+
+    'Conformal_Method',
+
+    'Alpha',
+
+    'Evaluation',
+
+    'Referral_Policy'
+])
+
+assert screening_index.index.is_unique
+
+policy_comparison_records = []
+
+for cycle, model_id, scenario, alpha, evaluation, policy in product(
+
+    DATASETS.keys(),
+
+    MODEL_IDS,
+
+    SCENARIOS,
+
+    ALPHA_LEVELS,
+
+    EVALUATIONS,
+
+    POLICIES
+):
+
+    marginal = screening_index.loc[(
+
+        cycle,
+
+        model_id,
+
+        scenario,
+
+        'Marginal',
+
+        alpha,
+
+        evaluation,
+
+        policy
+    )]
+
+    mondrian = screening_index.loc[(
+
+        cycle,
+
+        model_id,
+
+        scenario,
+
+        'Mondrian',
+
+        alpha,
+
+        evaluation,
+
+        policy
+    )]
+
+    additional_referrals = (
+
+        mondrian['Referrals_Per_1000']
+
+        - marginal['Referrals_Per_1000']
+    )
+
+    additional_detected = (
+
+        mondrian['Detected_Positives_Per_1000']
+
+        - marginal['Detected_Positives_Per_1000']
+    )
+
+    additional_noncase_referrals = (
+
+        mondrian['Noncase_Referrals_Per_1000']
+
+        - marginal['Noncase_Referrals_Per_1000']
+    )
+
+    policy_comparison_records.append({
+
+        'Cycle': cycle,
+
+        'Model_ID': model_id,
+
+        'Probability_Scenario':
+            scenario,
+
+        'Alpha': alpha,
+
+        'Evaluation':
+            evaluation,
+
+        'Referral_Policy':
+            policy,
+
+        'Marginal_Sensitivity':
+            marginal['Sensitivity'],
+
+        'Mondrian_Sensitivity':
+            mondrian['Sensitivity'],
+
+        'Sensitivity_Difference':
+
+            mondrian['Sensitivity']
+
+            - marginal['Sensitivity'],
+
+        'Marginal_Referral_Rate':
+            marginal['Referral_Rate'],
+
+        'Mondrian_Referral_Rate':
+            mondrian['Referral_Rate'],
+
+        'Additional_Referrals_Per_1000':
+            additional_referrals,
+
+        'Additional_Detected_Positives_Per_1000':
+            additional_detected,
+
+        'Additional_Noncase_Referrals_Per_1000':
+            additional_noncase_referrals,
+
+        'Reduction_In_Missed_Positives_Per_1000':
+
+            marginal['Missed_Positives_Per_1000']
+
+            - mondrian['Missed_Positives_Per_1000'],
+
+        'Additional_Referrals_Per_Additional_Detected':
+
+            additional_referrals / additional_detected
+
+            if additional_detected > 0
+
+            and additional_referrals >= 0
+
+            else np.nan,
+
+        'Actual_Additional_Referrals_N':
+
+            int(
+
+                mondrian['Referred_N']
+
+                - marginal['Referred_N']
+            ),
+
+        'Actual_Additional_Detected_N':
+
+            int(
+
+                mondrian['TP_N']
+
+                - marginal['TP_N']
+            ),
+
+        'Formal_Inference_Performed':
+            False
+    })
+
+policy_comparison_df = pd.DataFrame(
+
+    policy_comparison_records
+)
+
+primary_policy_comparison_df = primary_filter(
+
+    policy_comparison_df
+)
+
+primary_policy_comparison_df = (
+
+    primary_policy_comparison_df.loc[
+
+        np.isclose(
+
+            primary_policy_comparison_df['Alpha'],
+
+            PRIMARY_ALPHA
+        )
+
+        & primary_policy_comparison_df[
+            'Referral_Policy'
+        ].eq(
+            'Refer_Positive_And_Deferred'
+        )
+    ].copy()
+)
+
+# ============================================================
+# 24. CONFORMAL VS PROBABILITY-BASED SCREENING
+# ============================================================
+
+probability_dca = dca_df.loc[
+
+    dca_df['Policy_Type'].eq(
+        'Probability_Threshold'
+    )
+].copy()
+
+fixed_policy_dca = dca_df.loc[
+
+    dca_df['Policy_Type'].eq(
+        'Fixed_Conformal_Policy'
+    )
+].copy()
+
+comparison_keys = [
+
+    'Cycle',
+
+    'Model_ID',
+
+    'Probability_Scenario',
+
+    'Evaluation',
+
+    'Threshold_Probability'
+]
+
+comparison_metrics = [
+
+    'Net_Benefit',
+
+    'Referral_Rate',
+
+    'Sensitivity',
+
+    'Specificity',
+
+    'Referrals_Per_1000',
+
+    'Detected_Positives_Per_1000',
+
+    'Missed_Positives_Per_1000'
+]
+
+probability_comparison = probability_dca[
+
+    comparison_keys
+
+    + comparison_metrics
+
+].rename(
+
+    columns={
+
+        column: f'Probability_{column}'
+
+        for column in comparison_metrics
+    }
+)
+
+conformal_probability_df = (
+
+    fixed_policy_dca.merge(
+
+        probability_comparison,
+
+        on=comparison_keys,
+
+        how='left',
+
+        validate='many_to_one'
+    )
+)
+
+assert len(conformal_probability_df) == (
+
+    len(fixed_policy_dca)
+)
+
+for metric in comparison_metrics:
+
+    conformal_probability_df[
+
+        f'Conformal_Minus_Probability_{metric}'
+
+    ] = (
+
+        conformal_probability_df[metric]
+
+        - conformal_probability_df[
+            f'Probability_{metric}'
+        ]
+    )
+
+primary_conformal_probability_df = (
+
+    primary_filter(
+        conformal_probability_df
+    )
+)
+
+primary_conformal_probability_df = (
+
+    primary_conformal_probability_df.loc[
+
+        np.isclose(
+
+            primary_conformal_probability_df[
+                'Alpha'
+            ],
+
+            PRIMARY_ALPHA
+        )
+
+        & primary_conformal_probability_df[
+            'Referral_Policy'
+        ].eq(
+            'Refer_Positive_And_Deferred'
+        )
+    ].copy()
+)
+
+# ============================================================
+# 25. NET BENEFIT SUMMARY ACROSS THRESHOLDS
+# ============================================================
+
+dca_group_columns = [
+
+    'Cycle',
+
+    'Model_ID',
+
+    'Probability_Scenario',
+
+    'Evaluation',
+
+    'Policy_Type',
+
+    'Conformal_Method',
+
+    'Alpha',
+
+    'Referral_Policy'
+]
+
+dca_summary_records = []
+
+for key, group in dca_df.groupby(
+
+    dca_group_columns,
+
+    dropna=False
+):
+
+    group = group.sort_values(
+        'Threshold_Probability'
+    )
+
+    x = group[
+        'Threshold_Probability'
+    ].to_numpy()
+
+    nb = group[
+        'Net_Benefit'
+    ].to_numpy()
+
+    improvement = group[
+        'NB_Minus_Best_Default'
+    ].to_numpy()
+
+    better = group[
+        'Better_Than_Both_Defaults'
+    ].to_numpy(dtype=bool)
+
+    favorable_thresholds = x[better]
+
+    trapezoid = (
+
+        np.trapezoid
+
+        if hasattr(np, 'trapezoid')
+
+        else np.trapz
+    )
+
+    area = trapezoid(nb, x)
+
+    normalized_area = area / (
+        x[-1] - x[0]
+    )
+
+    dca_summary_records.append({
+
+        **dict(
+            zip(dca_group_columns, key)
+        ),
+
+        'Thresholds_Evaluated':
+            len(group),
+
+        'Thresholds_Better_Than_Both_Defaults':
+            int(better.sum()),
+
+        'Fraction_Of_Grid_Better_Than_Both':
+
+            float(better.mean()),
+
+        'Favorable_Threshold_Grid':
+
+            ', '.join(
+
+                f'{v:.2f}'
+
+                for v in favorable_thresholds
+            ),
+
+        'Minimum_Net_Benefit':
+            float(nb.min()),
+
+        'Maximum_Net_Benefit':
+            float(nb.max()),
+
+        'Mean_Grid_Net_Benefit':
+            float(nb.mean()),
+
+        'Integrated_Net_Benefit':
+            float(area),
+
+        'Normalized_Integrated_Net_Benefit':
+            float(normalized_area),
+
+        'Mean_NB_Minus_Best_Default':
+            float(improvement.mean()),
+
+        'Descriptive_Summary_Only':
+            True
+    })
+
+dca_summary_df = pd.DataFrame(
+
+    dca_summary_records
+)
+
+primary_dca_summary_df = primary_filter(
+
+    dca_summary_df
+)
+
+primary_dca_summary_df = (
+
+    primary_dca_summary_df.loc[
+
+        primary_dca_summary_df[
+            'Policy_Type'
+        ].eq('Probability_Threshold')
+
+        | np.isclose(
+
+            primary_dca_summary_df['Alpha'],
+
+            PRIMARY_ALPHA
+        )
+    ].copy()
+)
+
+# ============================================================
+# 26. TEMPORAL DRIFT ANALYSIS
+# ============================================================
+
+def temporal_drift(
+    frame,
+    keys,
+    metrics
+):
+
+    historical_part = frame.loc[
+
+        frame['Cycle'].eq('2017-2020'),
+
+        keys + metrics
+    ].copy()
+
+    temporal_part = frame.loc[
+
+        frame['Cycle'].eq('2021-2023'),
+
+        keys + metrics
+    ].copy()
+
+    joined = historical_part.merge(
+
+        temporal_part,
+
+        on=keys,
+
+        suffixes=(
+            '_Historical',
+            '_Temporal'
+        ),
+
+        validate='one_to_one'
+    )
+
+    records = []
+
+    for row in joined.to_dict(
+        orient='records'
+    ):
+
+        for metric in metrics:
+
+            old = row[
+                f'{metric}_Historical'
+            ]
+
+            new = row[
+                f'{metric}_Temporal'
+            ]
+
+            records.append({
+
+                **{
+
+                    k: row[k]
+
+                    for k in keys
+                },
+
+                'Metric': metric,
+
+                'Historical_Value':
+                    old,
+
+                'Temporal_Value':
+                    new,
+
+                'Temporal_Minus_Historical':
+                    new - old,
+
+                'Formal_Inference_Performed':
+                    False
+            })
+
+    return pd.DataFrame(records)
+
+
+aurc_drift_df = temporal_drift(
+
+    aurc_df,
+
+    [
+
+        'Model_ID',
+
+        'Probability_Scenario',
+
+        'Evaluation'
+    ],
+
+    [
+
+        'AURC',
+
+        'Excess_AURC',
+
+        'Baseline_Error'
+    ]
+)
+
+selective_drift_df = temporal_drift(
+
+    conformal_df,
+
+    [
+
+        'Configuration_ID',
+
+        'Model_ID',
+
+        'Probability_Scenario',
+
+        'Conformal_Method',
+
+        'Alpha',
+
+        'Evaluation'
+    ],
+
+    [
+
+        'Decision_Coverage',
+
+        'Deferral_Rate',
+
+        'Selective_Risk',
+
+        'False_Negative_Rate_All_Positive',
+
+        'Positive_Class_Deferral_Rate'
+    ]
+)
+
+screening_drift_df = temporal_drift(
+
+    screening_df,
+
+    [
+
+        'Configuration_ID',
+
+        'Model_ID',
+
+        'Probability_Scenario',
+
+        'Conformal_Method',
+
+        'Alpha',
+
+        'Evaluation',
+
+        'Referral_Policy'
+    ],
+
+    [
+
+        'Referral_Rate',
+
+        'Sensitivity',
+
+        'Specificity',
+
+        'PPV',
+
+        'NPV',
+
+        'Referrals_Per_1000',
+
+        'Detected_Positives_Per_1000',
+
+        'Missed_Positives_Per_1000'
+    ]
+)
+
+dca_drift_df = temporal_drift(
+
+    primary_dca_df,
+
+    [
+
+        'Model_ID',
+
+        'Probability_Scenario',
+
+        'Evaluation',
+
+        'Policy_Type',
+
+        'Conformal_Method',
+
+        'Alpha',
+
+        'Referral_Policy',
+
+        'Threshold_Probability'
+    ],
+
+    [
+
+        'Net_Benefit',
+
+        'NB_Minus_Best_Default',
+
+        'Referral_Rate',
+
+        'Sensitivity'
+    ]
+)
+
+# ============================================================
+# 27. PAIRED M4 VS M2 COMPARISONS
+# ============================================================
+
+paired_records = []
+
+pair_keys = [
+
+    'Cycle',
+
+    'Probability_Scenario',
+
+    'Evaluation',
+
+    'Policy_Type',
+
+    'Conformal_Method',
+
+    'Alpha',
+
+    'Referral_Policy',
+
+    'Threshold_Probability'
+]
+
+pair_metrics = [
+
+    'Net_Benefit',
+
+    'Referral_Rate',
+
+    'Sensitivity',
+
+    'Specificity',
+
+    'Detected_Positives_Per_1000',
+
+    'Missed_Positives_Per_1000'
+]
+
+m2 = dca_df.loc[
+
+    dca_df['Model_ID'].eq('M2'),
+
+    pair_keys + pair_metrics
+]
+
+m4 = dca_df.loc[
+
+    dca_df['Model_ID'].eq('M4'),
+
+    pair_keys + pair_metrics
+]
+
+paired = m2.merge(
+
+    m4,
+
+    on=pair_keys,
+
+    suffixes=('_M2', '_M4'),
+
+    validate='one_to_one'
+)
+
+for row in paired.to_dict(
+    orient='records'
+):
+
+    for metric in pair_metrics:
+
+        a = row[f'{metric}_M2']
+        b = row[f'{metric}_M4']
+
+        paired_records.append({
+
+            **{
+
+                key: row[key]
+
+                for key in pair_keys
+            },
+
+            'Metric': metric,
+
+            'M2_Value': a,
+
+            'M4_Value': b,
+
+            'M4_Minus_M2': b - a,
+
+            'Formal_Inference_Performed':
+                False
+        })
+
+paired_df = pd.DataFrame(
+    paired_records
+)
+
+primary_paired_df = paired_df.loc[
+
+    paired_df[
+        'Probability_Scenario'
+    ].eq(PRIMARY_SCENARIO)
+
+    & paired_df[
+        'Evaluation'
+    ].eq(PRIMARY_EVALUATION)
+
+    & (
+
+        paired_df[
+            'Policy_Type'
+        ].eq('Probability_Threshold')
+
+        | (
+
+            np.isclose(
+
+                paired_df['Alpha'],
+
+                PRIMARY_ALPHA
+            )
+
+            & paired_df[
+                'Referral_Policy'
+            ].eq(
+                'Refer_Positive_And_Deferred'
+            )
+        )
+    )
+
+].copy()
+
+# Verify paired domains directly.
+
+for cycle, data in DATASETS.items():
+
+    for evaluation in EVALUATIONS:
+
+        mask2, w2, _ = get_domain(
+
+            data,
+
+            cycle,
+
+            'M2',
+
+            evaluation
+        )
+
+        mask4, w4, _ = get_domain(
+
+            data,
+
+            cycle,
+
+            'M4',
+
+            evaluation
+        )
+
+        assert np.array_equal(
+            mask2,
+            mask4
+        )
+
+        assert np.array_equal(
+            w2,
+            w4
+        )
+
+print('[OK] Paired model comparisons completed.')
+
+# ============================================================
+# 28. REFERRAL POLICY SAFETY AUDIT
+# ============================================================
+
+policy_a = screening_df.loc[
+
+    screening_df[
+        'Referral_Policy'
+    ].eq('Refer_Positive_Only')
+]
+
+policy_b = screening_df.loc[
+
+    screening_df[
+        'Referral_Policy'
+    ].eq('Refer_Positive_And_Deferred')
+]
+
+policy_join = policy_a.merge(
+
+    policy_b,
+
+    on=[
+
+        'Cycle',
+
+        'Configuration_ID',
+
+        'Evaluation'
+    ],
+
+    suffixes=('_A', '_B'),
+
+    validate='one_to_one'
+)
+
+safety_audit_df = policy_join[[
+
+    'Cycle',
+
+    'Configuration_ID',
+
+    'Evaluation'
+
+]].copy()
+
+safety_audit_df[
+    'Referral_Rate_Nondecreasing'
+] = (
+
+    policy_join['Referral_Rate_B']
+
+    >= policy_join['Referral_Rate_A'] - 1e-10
+)
+
+safety_audit_df[
+    'Sensitivity_Nondecreasing'
+] = (
+
+    policy_join['Sensitivity_B']
+
+    >= policy_join['Sensitivity_A'] - 1e-10
+)
+
+safety_audit_df[
+    'Specificity_Nonincreasing'
+] = (
+
+    policy_join['Specificity_B']
+
+    <= policy_join['Specificity_A'] + 1e-10
+)
+
+safety_audit_df[
+    'Missed_Cases_Nonincreasing'
+] = (
+
+    policy_join['FN_N_B']
+
+    <= policy_join['FN_N_A']
+)
+
+safety_audit_df['Passed'] = (
+
+    safety_audit_df[[
+
+        'Referral_Rate_Nondecreasing',
+
+        'Sensitivity_Nondecreasing',
+
+        'Specificity_Nonincreasing',
+
+        'Missed_Cases_Nonincreasing'
+
+    ]].all(axis=1)
+)
+
+assert safety_audit_df['Passed'].all()
+
+# ============================================================
+# 29. RISK-COVERAGE MONOTONICITY AUDIT
+# ============================================================
+
+monotonicity_records = []
+
+for key, group in confidence_groups.items():
+
+    group = group.sort_values(
+        'Confidence_Threshold'
+    )
+
+    coverage = group[
+        'Decision_Coverage'
+    ].to_numpy()
+
+    passed = (
+
+        np.diff(coverage)
+
+        <= 1e-10
+
+    ).all()
+
+    monotonicity_records.append({
+
+        'Cycle': key[0],
+
+        'Model_ID': key[1],
+
+        'Probability_Scenario': key[2],
+
+        'Evaluation': key[3],
+
+        'Coverage_Nonincreasing':
+            bool(passed),
+
+        'Passed':
+            bool(passed)
+    })
+
+monotonicity_df = pd.DataFrame(
+
+    monotonicity_records
+)
+
+assert monotonicity_df['Passed'].all()
+
+# Selective risk itself is not required
+# to be monotonic.
+
+# ============================================================
+# 30. DECISION CURVE AUDIT
+# ============================================================
+
+nb_recomputed = (
+
+    dca_df['TP_Proportion']
+
+    - dca_df['FP_Proportion']
+
+    * dca_df['Threshold_Probability']
+
+    / (
+
+        1
+
+        - dca_df['Threshold_Probability']
+    )
+)
+
+nb_formula_passed = np.allclose(
+
+    nb_recomputed,
+
+    dca_df['Net_Benefit'],
+
+    atol=1e-12,
+
+    rtol=0
+)
+
+confusion_identity_passed = np.allclose(
+
+    dca_df['TP_Proportion']
+
+    + dca_df['FP_Proportion']
+
+    + dca_df['FN_Proportion']
+
+    + dca_df['TN_Proportion'],
+
+    1.0,
+
+    atol=1e-10
+)
+
+count_identity_passed = (
+
+    dca_df['TP_N']
+
+    + dca_df['FP_N']
+
+    + dca_df['FN_N']
+
+    + dca_df['TN_N']
+
+).eq(dca_df['N']).all()
+
+fixed_policy_audit_records = []
+
+for key, group in fixed_policy_dca.groupby([
+
+    'Cycle',
+
+    'Configuration_ID',
+
+    'Evaluation',
+
+    'Referral_Policy'
+]):
+
+    group = group.sort_values(
+        'Threshold_Probability'
+    )
+
+    fixed_decisions = (
+
+        group['TP_N'].nunique() == 1
+
+        and group['FP_N'].nunique() == 1
+
+        and group['FN_N'].nunique() == 1
+
+        and group['TN_N'].nunique() == 1
+    )
+
+    nb_nonincreasing = (
+
+        np.diff(
+
+            group['Net_Benefit'].to_numpy()
+
+        ) <= 1e-10
+
+    ).all()
+
+    fixed_policy_audit_records.append({
+
+        'Cycle': key[0],
+
+        'Configuration_ID': key[1],
+
+        'Evaluation': key[2],
+
+        'Referral_Policy': key[3],
+
+        'Referral_Decisions_Fixed':
+            bool(fixed_decisions),
+
+        'Net_Benefit_Nonincreasing':
+            bool(nb_nonincreasing),
+
+        'Passed':
+
+            bool(
+
+                fixed_decisions
+
+                and nb_nonincreasing
+            )
+    })
+
+fixed_policy_audit_df = pd.DataFrame(
+
+    fixed_policy_audit_records
+)
+
+assert fixed_policy_audit_df['Passed'].all()
+
+assert nb_formula_passed
+assert confusion_identity_passed
+assert count_identity_passed
+
+print('[OK] Decision curve identities verified.')
+
+# ============================================================
+# 31. PUBLICATION FIGURE SETTINGS
+# ============================================================
+
+plt.rcParams.update({
+
+    'font.family': 'serif',
+
+    'font.serif': [
+
+        'Times New Roman',
+
+        'Liberation Serif',
+
+        'DejaVu Serif'
+    ],
+
+    'font.size': 11,
+
+    'axes.labelsize': 12,
+
+    'axes.titlesize': 13,
+
+    'legend.fontsize': 9,
+
+    'axes.spines.top': False,
+
+    'axes.spines.right': False,
+
+    'pdf.fonttype': 42,
+
+    'ps.fonttype': 42,
+
+    'savefig.dpi': 600
+})
+
+figure_records = []
+
+
+def save_figure(fig, name):
+
+    png_path = FIGURE_DIR / f'{name}.png'
+
+    pdf_path = FIGURE_DIR / f'{name}.pdf'
+
+    fig.savefig(
+
+        png_path,
+
+        dpi=600,
+
+        bbox_inches='tight',
+
+        facecolor='white'
+    )
+
+    fig.savefig(
+
+        pdf_path,
+
+        bbox_inches='tight',
+
+        facecolor='white'
+    )
+
+    figure_records.append({
+
+        'Figure': name,
+
+        'PNG_Path':
+            relative_path(png_path),
+
+        'PDF_Path':
+            relative_path(pdf_path),
+
+        'PNG_SHA256':
+            file_hash(png_path),
+
+        'PDF_SHA256':
+            file_hash(pdf_path)
+    })
+
+    plt.show()
+
+    plt.close(fig)
+
+
+def temporal_primary(frame, model_id=None):
+
+    result = primary_filter(frame)
+
+    result = result.loc[
+
+        result['Cycle'].eq('2021-2023')
+    ]
+
+    if model_id is not None:
+
+        result = result.loc[
+
+            result['Model_ID'].eq(model_id)
+        ]
+
+    return result.copy()
+
+
+# ============================================================
+# 32. FIGURE 1 — TEMPORAL RISK-COVERAGE CURVES
+# ============================================================
+
+fig, ax = plt.subplots(
+    figsize=(8, 6)
+)
+
+for model_id in MODEL_IDS:
+
+    curve = curve_cache[(
+
+        '2021-2023',
+
+        model_id,
+
+        PRIMARY_SCENARIO,
+
+        PRIMARY_EVALUATION
+    )]
+
+    ax.plot(
+
+        curve['Decision_Coverage'],
+
+        curve['Selective_Risk'],
+
+        color=MODEL_COLORS[model_id],
+
+        linewidth=1.7,
+
+        label=model_id
+    )
+
+ax.set(
+
+    xlabel='Decision Coverage',
+
+    ylabel='Selective Risk',
+
+    title='Independent Temporal Risk-Coverage Curves',
+
+    xlim=(0, 1.01)
+)
+
+ax.set_ylim(bottom=0)
+
+ax.legend(frameon=False)
+
+ax.grid(alpha=0.15)
+
+save_figure(
+
+    fig,
+
+    'Figure_27E_01_Risk_Coverage'
+)
+
+# ============================================================
+# 33. FIGURES 2-3 — CONFORMAL VS CONFIDENCE
+# ============================================================
+
+for model_id in PRIMARY_MODELS:
+
+    fig, ax = plt.subplots(
+        figsize=(8, 6)
+    )
+
+    curve = curve_cache[(
+
+        '2021-2023',
+
+        model_id,
+
+        PRIMARY_SCENARIO,
+
+        PRIMARY_EVALUATION
+    )]
+
+    ax.plot(
+
+        curve['Decision_Coverage'],
+
+        curve['Selective_Risk'],
+
+        color='black',
+
+        linewidth=1.5,
+
+        label='Confidence-based'
+    )
+
+    subset = temporal_primary(
+
+        conformal_df,
+
+        model_id
+    )
+
+    for method, marker in [
+
+        ('Marginal', 'o'),
+
+        ('Mondrian', 's')
+    ]:
+
+        group = subset.loc[
+
+            subset[
+                'Conformal_Method'
+            ].eq(method)
+
+        ].sort_values('Alpha')
+
+        ax.plot(
+
+            group['Decision_Coverage'],
+
+            group['Selective_Risk'],
+
+            marker=marker,
+
+            linestyle='--',
+
+            color=POLICY_COLORS[method],
+
+            label=method
+        )
+
+        primary_point = group.loc[
+
+            np.isclose(
+
+                group['Alpha'],
+
+                PRIMARY_ALPHA
+            )
+        ]
+
+        ax.scatter(
+
+            primary_point[
+                'Decision_Coverage'
+            ],
+
+            primary_point[
+                'Selective_Risk'
+            ],
+
+            s=110,
+
+            facecolors='none',
+
+            edgecolors='black'
+        )
+
+    ax.set(
+
+        xlabel='Decision Coverage',
+
+        ylabel='Selective Risk',
+
+        title=f'{model_id}: Conformal vs Confidence',
+
+        xlim=(0, 1.01)
+    )
+
+    ax.set_ylim(bottom=0)
+
+    ax.legend(frameon=False)
+
+    ax.grid(alpha=0.15)
+
+    save_figure(
+
+        fig,
+
+        f'Figure_27E_Matched_Coverage_{model_id}'
+    )
+
+# ============================================================
+# 34. FIGURE 4 — TEMPORAL AURC
+# ============================================================
+
+fig, ax = plt.subplots(
+    figsize=(8, 5.5)
+)
+
+x = np.arange(len(MODEL_IDS))
+
+width = 0.35
+
+for cycle, offset, color in [
+
+    ('2017-2020', -width / 2, '#999999'),
+
+    ('2021-2023', width / 2, '#0072B2')
+]:
+
+    subset = aurc_df.loc[
+
+        aurc_df['Cycle'].eq(cycle)
+
+        & aurc_df[
+            'Probability_Scenario'
+        ].eq(PRIMARY_SCENARIO)
+
+        & aurc_df[
+            'Evaluation'
+        ].eq(PRIMARY_EVALUATION)
+
+    ].set_index('Model_ID')
+
+    values = subset.loc[
+        MODEL_IDS,
+        'AURC'
+    ].to_numpy()
+
+    bars = ax.bar(
+
+        x + offset,
+
+        values,
+
+        width,
+
+        color=color,
+
+        label=cycle
+    )
+
+    ax.bar_label(
+
+        bars,
+
+        fmt='%.3f',
+
+        padding=3,
+
+        fontsize=8
+    )
+
+ax.set_xticks(x, MODEL_IDS)
+
+ax.set(
+
+    ylabel='AURC (Lower Is Better)',
+
+    title='Temporal Generalizability of Selective Risk'
+)
+
+ax.margins(y=0.20)
+
+ax.legend(frameon=False)
+
+save_figure(
+
+    fig,
+
+    'Figure_27E_04_Temporal_AURC'
+)
+
+# ============================================================
+# 35. FIGURES 5-6 — PRIMARY DECISION CURVES
+# ============================================================
+
+for model_id in PRIMARY_MODELS:
+
+    fig, ax = plt.subplots(
+        figsize=(8, 6)
+    )
+
+    subset = temporal_primary(
+
+        primary_dca_df,
+
+        model_id
+    )
+
+    probability = subset.loc[
+
+        subset['Policy_Type'].eq(
+            'Probability_Threshold'
+        )
+
+    ].sort_values(
+        'Threshold_Probability'
+    )
+
+    ax.plot(
+
+        probability[
+            'Threshold_Probability'
+        ],
+
+        probability['Net_Benefit'],
+
+        color=POLICY_COLORS['Probability'],
+
+        linewidth=2,
+
+        label='Probability-based referral'
+    )
+
+    ax.plot(
+
+        probability[
+            'Threshold_Probability'
+        ],
+
+        probability[
+            'Refer_All_Net_Benefit'
+        ],
+
+        color='#777777',
+
+        linestyle='--',
+
+        label='Refer all'
+    )
+
+    ax.axhline(
+
+        0,
+
+        color='black',
+
+        linestyle=':',
+
+        label='Refer none'
+    )
+
+    for method in METHODS:
+
+        group = subset.loc[
+
+            subset[
+                'Conformal_Method'
+            ].eq(method)
+
+            & subset[
+                'Referral_Policy'
+            ].eq(
+                'Refer_Positive_And_Deferred'
+            )
+
+        ].sort_values(
+            'Threshold_Probability'
+        )
+
+        ax.plot(
+
+            group['Threshold_Probability'],
+
+            group['Net_Benefit'],
+
+            color=POLICY_COLORS[method],
+
+            linewidth=1.8,
+
+            label=f'{method}: positive + deferred'
+        )
+
+    ax.set(
+
+        xlabel='Threshold Probability',
+
+        ylabel='Net Benefit',
+
+        title=f'{model_id}: Temporal Decision Curve Analysis'
+    )
+
+    ax.legend(frameon=False)
+
+    ax.grid(alpha=0.15)
+
+    save_figure(
+
+        fig,
+
+        f'Figure_27E_DCA_{model_id}'
+    )
+
+# ============================================================
+# 36. FIGURES 7-8 — REFERRAL POLICY COMPARISONS
+# ============================================================
+
+for model_id in PRIMARY_MODELS:
+
+    fig, ax = plt.subplots(
+        figsize=(8, 6)
+    )
+
+    subset = temporal_primary(
+
+        primary_dca_df,
+
+        model_id
+    )
+
+    probability = subset.loc[
+
+        subset[
+            'Policy_Type'
+        ].eq('Probability_Threshold')
+
+    ].sort_values(
+        'Threshold_Probability'
+    )
+
+    ax.plot(
+
+        probability[
+            'Threshold_Probability'
+        ],
+
+        probability[
+            'Refer_All_Net_Benefit'
+        ],
+
+        linestyle='--',
+
+        color='#999999',
+
+        label='Refer all'
+    )
+
+    ax.axhline(
+
+        0,
+
+        color='black',
+
+        linestyle=':',
+
+        label='Refer none'
+    )
+
+    for method, policy in product(
+
+        METHODS,
+
+        POLICIES
+    ):
+
+        group = subset.loc[
+
+            subset[
+                'Conformal_Method'
+            ].eq(method)
+
+            & subset[
+                'Referral_Policy'
+            ].eq(policy)
+
+        ].sort_values(
+            'Threshold_Probability'
+        )
+
+        label = (
+
+            'Positive only'
+
+            if policy == 'Refer_Positive_Only'
+
+            else 'Positive + deferred'
+        )
+
+        ax.plot(
+
+            group['Threshold_Probability'],
+
+            group['Net_Benefit'],
+
+            color=POLICY_COLORS[method],
+
+            linestyle=(
+
+                '--'
+
+                if policy == 'Refer_Positive_Only'
+
+                else '-'
+            ),
+
+            label=f'{method}: {label}'
+        )
+
+    ax.set(
+
+        xlabel='Threshold Probability',
+
+        ylabel='Net Benefit',
+
+        title=f'{model_id}: Fixed Referral Policies'
+    )
+
+    ax.legend(frameon=False)
+
+    ax.grid(alpha=0.15)
+
+    save_figure(
+
+        fig,
+
+        f'Figure_27E_Referral_Policies_{model_id}'
+    )
+
+# ============================================================
+# 37. FIGURE 9 — REFERRALS PER 1000
+# ============================================================
+
+plot_screening = temporal_primary(
+
+    primary_screening_df
+)
+
+plot_screening = plot_screening.loc[
+
+    plot_screening[
+        'Referral_Policy'
+    ].eq(
+        'Refer_Positive_And_Deferred'
+    )
+].sort_values([
+
+    'Model_ID',
+
+    'Conformal_Method'
+])
+
+fig, ax = plt.subplots(
+    figsize=(8, 5.5)
+)
+
+x = np.arange(len(plot_screening))
+
+detected = plot_screening[
+    'Detected_Positives_Per_1000'
+].to_numpy()
+
+noncase = plot_screening[
+    'Noncase_Referrals_Per_1000'
+].to_numpy()
+
+ax.bar(
+
+    x,
+
+    detected,
+
+    color='#009E73',
+
+    label='Detected positive cases'
+)
+
+ax.bar(
+
+    x,
+
+    noncase,
+
+    bottom=detected,
+
+    color='#999999',
+
+    label='Noncase referrals'
+)
+
+for i, value in enumerate(
+    detected + noncase
+):
+
+    ax.text(
+
+        i,
+
+        value + 10,
+
+        f'{value:.0f}',
+
+        ha='center'
+    )
+
+ax.set_xticks(
+
+    x,
+
+    [
+
+        f'{row.Model_ID}\n{row.Conformal_Method}'
+
+        for row in plot_screening.itertuples()
+    ]
+)
+
+ax.set(
+
+    ylabel='Referrals per 1,000 Eligible Participants',
+
+    title='Screening Referral Burden'
+)
+
+ax.margins(y=0.20)
+
+ax.legend(frameon=False)
+
+save_figure(
+
+    fig,
+
+    'Figure_27E_09_Referral_Burden'
+)
+
+# ============================================================
+# 38. FIGURE 10 — MISSED POSITIVE CASES
+# ============================================================
+
+fig, ax = plt.subplots(
+    figsize=(8, 5.5)
+)
+
+x = np.arange(len(plot_screening))
+
+values = plot_screening[
+    'Missed_Positives_Per_1000'
+].to_numpy()
+
+colors = [
+
+    POLICY_COLORS[method]
+
+    for method in plot_screening[
+        'Conformal_Method'
+    ]
+]
+
+bars = ax.bar(
+
+    x,
+
+    values,
+
+    color=colors
+)
+
+ax.bar_label(
+
+    bars,
+
+    fmt='%.1f',
+
+    padding=3
+)
+
+ax.set_xticks(
+
+    x,
+
+    [
+
+        f'{row.Model_ID}\n{row.Conformal_Method}'
+
+        for row in plot_screening.itertuples()
+    ]
+)
+
+ax.set(
+
+    ylabel='Missed Positive Cases per 1,000',
+
+    title='Missed Albuminuria Cases'
+)
+
+ax.margins(y=0.20)
+
+save_figure(
+
+    fig,
+
+    'Figure_27E_10_Missed_Positive_Cases'
+)
+
+# ============================================================
+# 39. FIGURE 11 — SENSITIVITY AND REFERRAL BURDEN
+# ============================================================
+
+fig, ax = plt.subplots(
+    figsize=(8, 6)
+)
+
+for model_id in PRIMARY_MODELS:
+
+    subset = temporal_primary(
+
+        screening_df,
+
+        model_id
+    )
+
+    subset = subset.loc[
+
+        subset[
+            'Referral_Policy'
+        ].eq(
+            'Refer_Positive_And_Deferred'
+        )
+    ]
+
+    for method, marker in [
+
+        ('Marginal', 'o'),
+
+        ('Mondrian', 's')
+    ]:
+
+        group = subset.loc[
+
+            subset[
+                'Conformal_Method'
+            ].eq(method)
+
+        ].sort_values('Alpha')
+
+        ax.plot(
+
+            group['Referral_Rate'],
+
+            group['Sensitivity'],
+
+            marker=marker,
+
+            color=MODEL_COLORS[model_id],
+
+            linestyle=(
+
+                '-'
+
+                if method == 'Marginal'
+
+                else '--'
+            ),
+
+            label=f'{model_id}: {method}'
+        )
+
+ax.set(
+
+    xlabel='Referral Rate',
+
+    ylabel='Screening Sensitivity',
+
+    title='Detection-Referral Trade-Off',
+
+    xlim=(0, 1.02),
+
+    ylim=(0, 1.02)
+)
+
+ax.legend(frameon=False)
+
+ax.grid(alpha=0.15)
+
+save_figure(
+
+    fig,
+
+    'Figure_27E_11_Detection_Referral_Tradeoff'
+)
+
+# ============================================================
+# 40. FIGURES 12-13 — TEMPORAL NET BENEFIT DRIFT
+# ============================================================
+
+for model_id in PRIMARY_MODELS:
+
+    fig, ax = plt.subplots(
+        figsize=(8, 6)
+    )
+
+    subset = primary_dca_df.loc[
+
+        primary_dca_df[
+            'Model_ID'
+        ].eq(model_id)
+
+        & primary_dca_df[
+            'Referral_Policy'
+        ].eq(
+            'Refer_Positive_And_Deferred'
+        )
+    ]
+
+    for cycle, linestyle in [
+
+        ('2017-2020', '--'),
+
+        ('2021-2023', '-')
+    ]:
+
+        for method in METHODS:
+
+            group = subset.loc[
+
+                subset['Cycle'].eq(cycle)
+
+                & subset[
+                    'Conformal_Method'
+                ].eq(method)
+
+            ].sort_values(
+                'Threshold_Probability'
+            )
+
+            ax.plot(
+
+                group['Threshold_Probability'],
+
+                group['Net_Benefit'],
+
+                color=POLICY_COLORS[method],
+
+                linestyle=linestyle,
+
+                label=f'{cycle}: {method}'
+            )
+
+    ax.axhline(
+
+        0,
+
+        color='black',
+
+        linestyle=':'
+    )
+
+    ax.set(
+
+        xlabel='Threshold Probability',
+
+        ylabel='Net Benefit',
+
+        title=f'{model_id}: Temporal Net Benefit'
+    )
+
+    ax.legend(frameon=False)
+
+    ax.grid(alpha=0.15)
+
+    save_figure(
+
+        fig,
+
+        f'Figure_27E_Net_Benefit_Drift_{model_id}'
+    )
+
+# ============================================================
+# 41. FIGURE 14 — CALIBRATION AND NET BENEFIT
+# ============================================================
+
+fig, ax = plt.subplots(
+    figsize=(8, 6)
+)
+
+for model_id in PRIMARY_MODELS:
+
+    for scenario, linestyle in [
+
+        ('Original', ':'),
+
+        ('Unweighted_Calibration', '-'),
+
+        ('Weighted_Calibration', '--')
+    ]:
+
+        group = probability_dca.loc[
+
+            probability_dca[
+                'Cycle'
+            ].eq('2021-2023')
+
+            & probability_dca[
+                'Model_ID'
+            ].eq(model_id)
+
+            & probability_dca[
+                'Probability_Scenario'
+            ].eq(scenario)
+
+            & probability_dca[
+                'Evaluation'
+            ].eq(PRIMARY_EVALUATION)
+
+        ].sort_values(
+            'Threshold_Probability'
+        )
+
+        ax.plot(
+
+            group['Threshold_Probability'],
+
+            group['Net_Benefit'],
+
+            color=MODEL_COLORS[model_id],
+
+            linestyle=linestyle,
+
+            label=f'{model_id}: {scenario}'
+        )
+
+ax.axhline(
+
+    0,
+
+    color='black',
+
+    linewidth=0.8
+)
+
+ax.set(
+
+    xlabel='Threshold Probability',
+
+    ylabel='Net Benefit',
+
+    title='Probability Calibration and Clinical Utility'
+)
+
+ax.legend(frameon=False)
+
+ax.grid(alpha=0.15)
+
+save_figure(
+
+    fig,
+
+    'Figure_27E_14_Calibration_and_Net_Benefit'
+)
+
+figure_df = pd.DataFrame(
+    figure_records
+)
+
+assert len(figure_df) == 14
+
+# ============================================================
+# 42. SAVE PARTICIPANT-LEVEL DECISION ARTIFACTS
+# ============================================================
+
+# Preserve all Cell 27D data.
+# Add conventional decisions, confidence scores,
+# fixed conformal referral policies and
+# probability-based referral decisions.
+
+participant_columns = {}
+
+for model_id, scenario in product(
+
+    MODEL_IDS,
+
+    SCENARIOS
+):
+
+    column = f'{model_id}__{scenario}'
+
+    p = temporal[column].to_numpy(
+        dtype=float
+    )
+
+    participant_columns[
+
+        f'{column}__Conventional'
+
+    ] = conventional_decision(p)
+
+    participant_columns[
+
+        f'{column}__Confidence'
+
+    ] = prediction_confidence(p)
+
+    for threshold in DCA_THRESHOLDS:
+
+        threshold_label = int(
+            round(threshold * 100)
+        )
+
+        participant_columns[
+
+            f'{column}__Refer_PT{threshold_label:02d}'
+
+        ] = (
+
+            p >= threshold
+
+        ).astype(np.uint8)
+
+for config in configurations.to_dict(
+    orient='records'
+):
+
+    config_id = config[
+        'Configuration_ID'
+    ]
+
+    decision = decision_cache[
+        '2021-2023'
+    ][config_id]
+
+    for policy in POLICIES:
+
+        participant_columns[
+
+            f'{config_id}__{policy}'
+
+        ] = referral_decision(
+
+            decision,
+
+            policy
+
+        ).astype(np.uint8)
+
+participant_output = pd.concat(
+
+    [
+
+        temporal.reset_index(drop=True),
+
+        pd.DataFrame(
+            participant_columns
+        )
+    ],
+
+    axis=1
+)
+
+assert len(participant_output) == (
+
+    EXPECTED_TEMPORAL_N
+)
+
+assert not participant_output.columns.duplicated().any()
+
+participant_path = (
+
+    ARTIFACT_DIR
+
+    / 'Cell27E_Temporal_Decisions.parquet'
+)
+
+risk_curves_path = (
+
+    ARTIFACT_DIR
+
+    / 'Cell27E_Full_Risk_Coverage_Curves.parquet'
+)
+
+aurc_path = (
+
+    ARTIFACT_DIR
+
+    / 'Cell27E_AURC_Results.parquet'
+)
+
+selective_path = (
+
+    ARTIFACT_DIR
+
+    / 'Cell27E_Conformal_Selective_Results.parquet'
+)
+
+screening_path = (
+
+    ARTIFACT_DIR
+
+    / 'Cell27E_Screening_Policies.parquet'
+)
+
+dca_path = (
+
+    ARTIFACT_DIR
+
+    / 'Cell27E_All_Decision_Curves.parquet'
+)
+
+matched_path = (
+
+    ARTIFACT_DIR
+
+    / 'Cell27E_Matched_Coverage.parquet'
+)
+
+confidence_path = (
+
+    ARTIFACT_DIR
+
+    / 'Cell27E_Confidence_Thresholds.parquet'
+)
+
+artifacts = {
+
+    'Participant_Decisions': (
+        participant_output,
+        participant_path
+    ),
+
+    'Risk_Coverage_Curves': (
+        risk_curves_df,
+        risk_curves_path
+    ),
+
+    'AURC_Results': (
+        aurc_df,
+        aurc_path
+    ),
+
+    'Conformal_Selective_Results': (
+        conformal_df,
+        selective_path
+    ),
+
+    'Screening_Policies': (
+        screening_df,
+        screening_path
+    ),
+
+    'Decision_Curves': (
+        dca_df,
+        dca_path
+    ),
+
+    'Matched_Coverage': (
+        matched_df,
+        matched_path
+    ),
+
+    'Confidence_Thresholds': (
+        confidence_df,
+        confidence_path
+    )
+}
+
+artifact_records = []
+
+for name, (frame, path) in artifacts.items():
+
+    save_parquet(
+        frame,
+        path
+    )
+
+    reloaded = pd.read_parquet(path)
+
+    pd.testing.assert_frame_equal(
+
+        frame.reset_index(drop=True),
+
+        reloaded.reset_index(drop=True),
+
+        check_exact=True
+    )
+
+    artifact_records.append({
+
+        'Artifact': name,
+
+        'Path':
+            relative_path(path),
+
+        'SHA256':
+            file_hash(path),
+
+        'Rows':
+            len(frame),
+
+        'Columns':
+            len(frame.columns)
+    })
+
+artifact_df = pd.DataFrame(
+    artifact_records
+)
+
+print('[OK] Participant-level artifacts saved.')
+
+# ============================================================
+# 43. AUTOMATED VALIDATION
+# ============================================================
+
+temporal_domains = domain_df.loc[
+
+    domain_df['Cycle'].eq('2021-2023')
+]
+
+common_domains = domain_df.loc[
+
+    domain_df[
+        'Evaluation'
+    ].eq('Common_Domain_Weighted')
+]
+
+common_domain_identity = (
+
+    common_domains.groupby([
+
+        'Cycle',
+
+        'Probability_Scenario'
+
+    ])['Participant_ID_SHA256']
+
+    .nunique()
+
+    .eq(1)
+
+    .all()
+)
+
+selective_identity = np.allclose(
+
+    conformal_df['Decision_Coverage']
+
+    + conformal_df['Deferral_Rate'],
+
+    1.0,
+
+    atol=1e-10
+)
+
+accepted_rows = conformal_df.loc[
+
+    conformal_df['Accepted_N'].gt(0)
+]
+
+selective_risk_identity = np.allclose(
+
+    accepted_rows['Selective_Risk']
+
+    + accepted_rows['Selective_Accuracy'],
+
+    1.0,
+
+    atol=1e-10
+)
+
+checks = {
+
+    'Previous_Checkpoints_Verified':
+        True,
+
+    'Frozen_Artifacts_Verified':
+
+        integrity_df['Passed'].all(),
+
+    'All_Unit_Tests_Passed':
+        True,
+
+    'Frozen_Decisions_Reproduced':
+
+        reproduction_df['Passed'].all(),
+
+    'Cell27D_Metrics_Reproduced':
+
+        metric_reproduction_df['Passed'].all(),
+
+    'Cell21_AURC_Reproduced':
+
+        aurc_reproduction_df['Passed'].all(),
+
+    'All_Conventional_Baselines':
+
+        len(baseline_df) == 90,
+
+    'All_AURC_Configurations':
+
+        len(aurc_df) == 90,
+
+    'All_Confidence_Thresholds':
+
+        len(confidence_df)
+
+        == 90 * len(CONFIDENCE_THRESHOLDS),
+
+    'All_Conformal_Configurations':
+
+        len(conformal_df) == 900,
+
+    'All_Screening_Policies':
+
+        len(screening_df) == 1800,
+
+    'All_Matched_Coverage_Comparisons':
+
+        len(matched_df) == 900,
+
+    'All_DCA_Configurations':
+
+        len(dca_df) == expected_dca_rows,
+
+    'Coverage_Deferral_Identity':
+
+        selective_identity,
+
+    'Risk_Accuracy_Identity':
+
+        selective_risk_identity,
+
+    'AURC_Valid':
+
+        aurc_df['AURC'].between(
+            -1e-10,
+            1 + 1e-10
+        ).all(),
+
+    'Excess_AURC_Nonnegative':
+
+        aurc_df['Excess_AURC'].ge(0).all(),
+
+    'Referral_Policy_Safety_Audit':
+
+        safety_audit_df['Passed'].all(),
+
+    'Confidence_Coverage_Monotonicity':
+
+        monotonicity_df['Passed'].all(),
+
+    'Fixed_Conformal_Policies_Verified':
+
+        fixed_policy_audit_df['Passed'].all(),
+
+    'Net_Benefit_Formula_Verified':
+
+        nb_formula_passed,
+
+    'Weighted_Confusion_Identity':
+
+        confusion_identity_passed,
+
+    'Raw_Confusion_Count_Identity':
+
+        count_identity_passed,
+
+    'Temporal_Unweighted_N_Correct':
+
+        temporal_domains.loc[
+
+            temporal_domains[
+                'Evaluation'
+            ].eq('Unweighted'),
+
+            'N'
+
+        ].eq(EXPECTED_TEMPORAL_N).all(),
+
+    'Temporal_Common_Domain_N_Correct':
+
+        temporal_domains.loc[
+
+            temporal_domains[
+                'Evaluation'
+            ].eq(PRIMARY_EVALUATION),
+
+            'N'
+
+        ].eq(EXPECTED_COMMON_N).all(),
+
+    'Common_Domain_Identical_Participants':
+
+        common_domain_identity,
+
+    'No_M5_Evaluation':
+
+        not dca_df[
+            'Model_ID'
+        ].eq('M5').any(),
+
+    'No_Historical_Temporal_ID_Overlap':
+
+        set(
+            historical['Participant_ID']
+        ).isdisjoint(
+
+            set(temporal['Participant_ID'])
+        ),
+
+    'Participant_Level_Artifact_Complete':
+
+        len(participant_output)
+
+        == EXPECTED_TEMPORAL_N,
+
+    'Publication_Figures_Complete':
+
+        len(figure_df) == 14
+}
+
+validation_df = pd.DataFrame([
+
+    {
+
+        'Check': name,
+
+        'Passed': bool(value)
+    }
+
+    for name, value in checks.items()
+])
+
+validation_df.to_csv(
+
+    REPORT_DIR
+
+    / 'Cell27E_Automated_Validation.csv',
+
+    index=False
+)
+
+all_checks_passed = bool(
+
+    validation_df['Passed'].all()
+)
+
+assert all_checks_passed, (
+
+    validation_df.loc[
+
+        ~validation_df['Passed']
+
+    ].to_string(index=False)
+)
+
+print(
+
+    '[OK] Automated validation:',
+
+    f'{validation_df.Passed.sum()}/'
+
+    f'{len(validation_df)}'
+)
+
+# ============================================================
+# 44. FINAL INTEGRITY VERIFICATION
+# ============================================================
+
+for record in manifest['Artifacts']:
+
+    assert_hash(
+
+        resolve_path(record['Path']),
+
+        record['SHA256']
+    )
+
+for path, expected_hash in source_artifacts:
+
+    assert_hash(
+        path,
+        expected_hash
+    )
+
+for stage, path in checkpoint_paths.items():
+
+    assert_hash(
+
+        path,
+
+        checkpoint_hashes[stage]
+    )
+
+assert_hash(
+
+    protocol_path,
+
+    cp26['Protocol_SHA256']
+)
+
+assert_hash(
+
+    manifest_path,
+
+    cp26['Manifest_SHA256']
+)
+
+assert_hash(
+
+    historical_selective_report,
+
+    historical_selective_report_hash
+)
+
+print('[OK] Frozen artifacts remain unchanged.')
+
+CELL27F_AUTHORIZED = all_checks_passed
+
+# ============================================================
+# 45. METHODOLOGICAL NOTES
+# ============================================================
+
+notes = [
+
+    (
+        'Independent temporal evaluation',
+
+        'All temporal analyses use previously frozen '
+        'predictions, calibrators and conformal thresholds.'
+    ),
+
+    (
+        'Historical comparator',
+
+        'Historical conformal results are in-sample '
+        'calibration diagnostics and are not independent '
+        'validation estimates.'
+    ),
+
+    (
+        'Outcome',
+
+        'Albuminuria is defined as UACR >= 30 mg/g. '
+        'The cross-sectional outcome does not establish '
+        'persistent chronic kidney disease.'
+    ),
+
+    (
+        'Conventional prediction',
+
+        'The conventional binary classification threshold '
+        'is fixed at 0.50.'
+    ),
+
+    (
+        'Confidence-based selective prediction',
+
+        'Confidence is max(p, 1-p). Predictions below '
+        'a specified confidence threshold are deferred.'
+    ),
+
+    (
+        'Conformal selective prediction',
+
+        'Singleton sets produce decisions. Empty and '
+        'ambiguous sets are deferred.'
+    ),
+
+    (
+        'Decision coverage',
+
+        'Decision coverage is the proportion of '
+        'participants receiving a nondeferred decision. '
+        'It is distinct from conformal label coverage.'
+    ),
+
+    (
+        'Selective risk',
+
+        'Selective risk is the classification error rate '
+        'among accepted decisions.'
+    ),
+
+    (
+        'Risk-coverage integration',
+
+        'AURC is calculated using analytical integration '
+        'within confidence groups, with proportional '
+        'inclusion of tied observations.'
+    ),
+
+    (
+        'Oracle AURC',
+
+        'The oracle reference assumes perfect ordering '
+        'of correct predictions before incorrect '
+        'predictions at the observed baseline error rate.'
+    ),
+
+    (
+        'AURC interpretation',
+
+        'AURC depends on baseline classification error. '
+        'Excess AURC is also reported to distinguish '
+        'confidence ranking from baseline error.'
+    ),
+
+    (
+        'Matched-coverage comparisons',
+
+        'Nearest fixed-grid matching and exact '
+        'proportional-inclusion matching are reported. '
+        'These are retrospective descriptive comparisons, '
+        'not deployment threshold selection.'
+    ),
+
+    (
+        'Primary conformal analysis',
+
+        'M2 and M4, historically selected unweighted '
+        'probability calibration, marginal conformal '
+        'prediction, alpha = 0.10.'
+    ),
+
+    (
+        'Secondary conformal analysis',
+
+        'Mondrian conformal prediction and alternative '
+        'calibration scenarios and alpha levels.'
+    ),
+
+    (
+        'Primary referral policy',
+
+        'Positive and deferred decisions are referred '
+        'for UACR testing.'
+    ),
+
+    (
+        'Alternative referral policy',
+
+        'Only positive decisions are referred. '
+        'Deferred cases are not referred under this '
+        'sensitivity scenario.'
+    ),
+
+    (
+        'Probability-based screening',
+
+        'Participants are referred when predicted '
+        'probability is greater than or equal to the '
+        'specified threshold probability.'
+    ),
+
+    (
+        'Decision curve analysis',
+
+        'Net benefit equals the true-positive proportion '
+        'minus the false-positive proportion multiplied '
+        'by threshold odds.'
+    ),
+
+    (
+        'DCA denominator',
+
+        'All eligible participants remain in the '
+        'denominator, including deferred decisions.'
+    ),
+
+    (
+        'Fixed-policy decision curves',
+
+        'Conformal referral decisions remain fixed '
+        'across threshold probabilities. Only the '
+        'relative false-positive penalty changes.'
+    ),
+
+    (
+        'Threshold probability range',
+
+        'The previously proposed range 0.05-0.30 '
+        'is retained. Clinical justification of this '
+        'range remains necessary before publication.'
+    ),
+
+    (
+        'No monetary costs',
+
+        'No monetary testing costs, treatment costs, '
+        'or economic assumptions are introduced.'
+    ),
+
+    (
+        'Reference policies',
+
+        'Refer-all and refer-none policies are evaluated '
+        'within the same population and weighting domain.'
+    ),
+
+    (
+        'Net benefit interpretation',
+
+        'Net benefit represents decision utility under '
+        'specified threshold preferences. It is not '
+        'observed clinical benefit or causal effectiveness.'
+    ),
+
+    (
+        'Referral burden',
+
+        'Referral and detection counts per 1,000 are '
+        'standardized descriptive estimates. Actual '
+        'participant counts are reported separately.'
+    ),
+
+    (
+        'Additional referrals per detected case',
+
+        'This is an incremental descriptive screening '
+        'ratio, not a cost-effectiveness ratio.'
+    ),
+
+    (
+        'Noncase referrals',
+
+        'Referrals among participants without measured '
+        'albuminuria are not necessarily clinically '
+        'unnecessary for other medical indications.'
+    ),
+
+    (
+        'Net reduction in referrals',
+
+        'This is a decision-analytic net reduction '
+        'relative to refer-all, not the actual number '
+        'of referrals avoided.'
+    ),
+
+    (
+        'Integrated net benefit',
+
+        'Integrated net benefit is an exploratory '
+        'summary across the fixed threshold range. '
+        'It implicitly weights threshold values uniformly '
+        'and is not a prespecified primary endpoint.'
+    ),
+
+    (
+        'Survey weighting',
+
+        'Weighted results estimate population-oriented '
+        'performance within the eligible observed-outcome '
+        'domain.'
+    ),
+
+    (
+        'Cross-cycle comparison',
+
+        'Historical partition-adjusted MEC weights and '
+        'temporal phlebotomy weights define different '
+        'survey domains. Temporal changes are descriptive.'
+    ),
+
+    (
+        'Survey inference',
+
+        'Design-adjusted confidence intervals and '
+        'prespecified paired inference are deferred '
+        'to Cell 27H.'
+    ),
+
+    (
+        'Conformal guarantees',
+
+        'Temporal distribution shift may violate '
+        'exchangeability. Nominal coverage is not '
+        'assumed to be guaranteed.'
+    ),
+
+    (
+        'No post-test optimization',
+
+        'No model, calibration method, conformal method, '
+        'alpha, or deployment threshold is selected '
+        'using temporal performance.'
+    ),
+
+    (
+        'Clinical deployment limitation',
+
+        'The study evaluates hypothetical screening '
+        'policies using observed survey outcomes. '
+        'Prospective clinical evaluation is required '
+        'before deployment.'
+    ),
+
+    (
+        'Outcome nonresponse',
+
+        'Survey weighting does not necessarily remove '
+        'selection bias associated with missing UACR.'
+    )
+]
+
+notes_df = pd.DataFrame(
+
+    notes,
+
+    columns=[
+        'Topic',
+        'Methodological_Note'
+    ]
+)
+
+# ============================================================
+# 46. SUMMARY
+# ============================================================
+
+summary_df = pd.DataFrame([
+
+    ('Version', VERSION),
+
+    ('Historical_Cycle', '2017-2020'),
+
+    ('Temporal_Cycle', '2021-2023'),
+
+    ('Historical_N', len(historical)),
+
+    ('Temporal_N', len(temporal)),
+
+    ('Common_Weighted_N', EXPECTED_COMMON_N),
+
+    ('Models_Evaluated', len(MODEL_IDS)),
+
+    ('Probability_Scenarios', len(SCENARIOS)),
+
+    ('Primary_Alpha', PRIMARY_ALPHA),
+
+    ('Conventional_Baselines', len(baseline_df)),
+
+    ('AURC_Configurations', len(aurc_df)),
+
+    ('Confidence_Thresholds',
+
+     len(CONFIDENCE_THRESHOLDS)),
+
+    ('Confidence_Configurations',
+
+     len(confidence_df)),
+
+    ('Conformal_Selective_Configurations',
+
+     len(conformal_df)),
+
+    ('Matched_Coverage_Comparisons',
+
+     len(matched_df)),
+
+    ('Screening_Policy_Configurations',
+
+     len(screening_df)),
+
+    ('DCA_Thresholds', len(DCA_THRESHOLDS)),
+
+    ('DCA_Configurations', len(dca_df)),
+
+    ('Frozen_Decision_Reproduction_Checks',
+
+     len(reproduction_df)),
+
+    ('Cell27D_Metric_Reproduction_Checks',
+
+     len(metric_reproduction_df)),
+
+    ('Historical_AURC_Reproduction_Checks',
+
+     len(aurc_reproduction_df)),
+
+    ('Frozen_Artifacts_Verified',
+
+     len(integrity_df)),
+
+    ('Publication_Figures', len(figure_df)),
+
+    ('Automated_Checks_Passed',
+
+     int(validation_df['Passed'].sum())),
+
+    ('Automated_Checks_Total',
+
+     len(validation_df)),
+
+    ('Independent_Selective_Prediction_Evaluated',
+
+     True),
+
+    ('Independent_Clinical_Decision_Utility_Evaluated',
+
+     True),
+
+    ('Base_Models_Retrained', False),
+
+    ('Calibrators_Refitted', False),
+
+    ('Conformal_Thresholds_Refitted', False),
+
+    ('Threshold_Optimization_Performed', False),
+
+    ('Formal_Statistical_Inference_Performed', False),
+
+    ('Cell27F_Authorized', CELL27F_AUTHORIZED)
+
+], columns=[
+
+    'Item',
+
+    'Result'
+])
+
+# ============================================================
+# 47. SAVE EXCEL AND CSV REPORTS
+# ============================================================
+
+# Full participant-level risk-coverage curves
+# are saved in Parquet instead of Excel to avoid
+# oversized worksheets.
+
+reports = {
+
+    'Summary':
+        summary_df,
+
+    'Conventional_Baseline':
+        baseline_df,
+
+    'Confidence_Thresholds':
+        confidence_df,
+
+    'AURC_Results':
+        aurc_df,
+
+    'Primary_AURC':
+        primary_aurc_df,
+
+    'Conformal_Selective_Results':
+        conformal_df,
+
+    'Primary_Conformal_Results':
+        primary_conformal_df,
+
+    'Matched_Coverage':
+        matched_df,
+
+    'Primary_Matched_Coverage':
+        primary_matched_df,
+
+    'Screening_Policies':
+        screening_df,
+
+    'Primary_Screening_Policies':
+        primary_screening_df,
+
+    'Policy_Comparison':
+        policy_comparison_df,
+
+    'Primary_Policy_Comparison':
+        primary_policy_comparison_df,
+
+    'All_Decision_Curves':
+        dca_df,
+
+    'Primary_Decision_Curves':
+        primary_dca_df,
+
+    'Primary_Endpoint_DCA':
+        primary_endpoint_dca_df,
+
+    'Primary_DCA_Selected_Pt':
+        primary_dca_selected_df,
+
+    'DCA_Summary':
+        dca_summary_df,
+
+    'Primary_DCA_Summary':
+        primary_dca_summary_df,
+
+    'Conformal_vs_Probability':
+        conformal_probability_df,
+
+    'Primary_Conformal_vs_Prob':
+        primary_conformal_probability_df,
+
+    'AURC_Temporal_Drift':
+        aurc_drift_df,
+
+    'Selective_Temporal_Drift':
+        selective_drift_df,
+
+    'Screening_Temporal_Drift':
+        screening_drift_df,
+
+    'DCA_Temporal_Drift':
+        dca_drift_df,
+
+    'Paired_Model_Comparison':
+        paired_df,
+
+    'Primary_Paired_Comparison':
+        primary_paired_df,
+
+    'Frozen_Decision_Reproduction':
+        reproduction_df,
+
+    'Metric_Reproduction':
+        metric_reproduction_df,
+
+    'Historical_AURC_Reproduction':
+        aurc_reproduction_df,
+
+    'Referral_Safety_Audit':
+        safety_audit_df,
+
+    'Monotonicity_Audit':
+        monotonicity_df,
+
+    'Fixed_Policy_Audit':
+        fixed_policy_audit_df,
+
+    'Evaluation_Domains':
+        domain_df,
+
+    'Frozen_Artifact_Audit':
+        integrity_df,
+
+    'Output_Artifact_Registry':
+        artifact_df,
+
+    'Automated_Validation':
+        validation_df,
+
+    'Figure_Registry':
+        figure_df,
+
+    'Methodological_Notes':
+        notes_df
+}
+
+report_path = (
+
+    REPORT_DIR
+
+    / '27E_Temporal_Selective_Prediction_and_DCA.xlsx'
+)
+
+temporary_report = (
+
+    REPORT_DIR
+
+    / '27E_Temporal_Selective_Prediction_and_DCA.tmp.xlsx'
+)
+
+with pd.ExcelWriter(
+
+    temporary_report,
+
+    engine='openpyxl'
+
+) as writer:
+
+    for sheet_name, frame in reports.items():
+
+        assert len(sheet_name) <= 31
+
+        assert len(frame) < 1048576
+
+        frame.to_excel(
+
+            writer,
+
+            sheet_name=sheet_name,
+
+            index=False
+        )
+
+        worksheet = writer.sheets[
+            sheet_name
+        ]
+
+        worksheet.freeze_panes = 'A2'
+
+        worksheet.auto_filter.ref = (
+
+            worksheet.dimensions
+        )
+
+        frame.to_csv(
+
+            REPORT_DIR
+
+            / f'Cell27E_{sheet_name}.csv',
+
+            index=False
+        )
+
+        print(
+
+            f'[SAVED] {sheet_name}: '
+
+            f'{len(frame):,} records'
+        )
+
+os.replace(
+
+    temporary_report,
+
+    report_path
+)
+
+with pd.ExcelFile(report_path) as workbook:
+
+    assert set(workbook.sheet_names) == (
+
+        set(reports)
+    )
+
+print('[OK] Excel report saved.')
+
+# ============================================================
+# 48. SAVE TEMPORAL DECISION UTILITY REGISTRY
+# ============================================================
+
+registry = {
+
+    'Version': VERSION,
+
+    'Historical_Cycle': '2017-2020',
+
+    'Temporal_Cycle': '2021-2023',
+
+    'Models': MODEL_IDS,
+
+    'Primary_Models': PRIMARY_MODELS,
+
+    'Primary_Probability_Scenario':
+        PRIMARY_SCENARIO,
+
+    'Primary_Evaluation':
+        PRIMARY_EVALUATION,
+
+    'Primary_Conformal_Method':
+        PRIMARY_METHOD,
+
+    'Primary_Alpha':
+        PRIMARY_ALPHA,
+
+    'Primary_Referral_Policy':
+        'Refer_Positive_And_Deferred',
+
+    'Conventional_Classification_Threshold':
+        0.50,
+
+    'Confidence_Thresholds':
+        CONFIDENCE_THRESHOLDS.tolist(),
+
+    'DCA_Thresholds':
+        DCA_THRESHOLDS.tolist(),
+
+    'Reporting_Thresholds':
+        REPORTING_THRESHOLDS,
+
+    'Alpha_Levels':
+        ALPHA_LEVELS,
+
+    'AURC_Integration':
+
+        'Analytical_Integration_With_Proportional_Ties',
+
+    'Matched_Coverage_Methods': [
+
+        'Nearest_Fixed_Confidence_Threshold',
+
+        'Exact_Proportional_Tie_Inclusion'
+    ],
+
+    'Matched_Coverage_Tolerance':
+        MATCHED_COVERAGE_TOLERANCE,
+
+    'DCA_Denominator':
+        'All_Eligible_Participants',
+
+    'Conformal_Referral_Policies_Fixed':
+        True,
+
+    'Monetary_Costs_Included':
+        False,
+
+    'Clinical_Threshold_Justification_Required':
+        True,
+
+    'Formal_Statistical_Inference_Performed':
+        False,
+
+    'Deployment_Threshold_Selected':
+        False,
+
+    'Threshold_Optimization_Performed':
+        False,
+
+    'Independent_Selective_Prediction_Evaluated':
+        True,
+
+    'Independent_Decision_Utility_Evaluated':
+        True,
+
+    'Source_Temporal_Conformal_SHA256':
+
+        file_hash(temporal_path),
+
+    'Final_Protocol_SHA256':
+
+        file_hash(protocol_path),
+
+    'Artifacts':
+
+        artifact_records,
+
+    'Report_Path':
+
+        relative_path(report_path),
+
+    'Report_SHA256':
+
+        file_hash(report_path)
+}
+
+registry_path = (
+
+    UNCERTAINTY_DIR
+
+    / 'Temporal_Decision_Utility_Registry.json'
+)
+
+save_json(
+    registry,
+    registry_path
+)
+
+# ============================================================
+# 49. SAVE FINAL CHECKPOINT
+# ============================================================
+
+checkpoint = {
+
+    'Stage':
+
+        'Cell_27E_Temporal_Selective_Prediction_and_DCA',
+
+    'Version':
+        VERSION,
+
+    'Execution_Date_UTC':
+
+        datetime.now(
+            timezone.utc
+        ).isoformat(),
+
+    'Status':
+        'Completed',
+
+    'All_Integrity_Checks_Passed':
+        True,
+
+    'All_Unit_Tests_Passed':
+        True,
+
+    'All_Automated_Validation_Checks_Passed':
+
+        all_checks_passed,
+
+    'All_Frozen_Decision_Reproduction_Checks_Passed':
+
+        bool(
+            reproduction_df['Passed'].all()
+        ),
+
+    'All_Cell27D_Metric_Reproduction_Checks_Passed':
+
+        bool(
+            metric_reproduction_df['Passed'].all()
+        ),
+
+    'All_Historical_AURC_Reproduction_Checks_Passed':
+
+        bool(
+            aurc_reproduction_df['Passed'].all()
+        ),
+
+    'All_Referral_Safety_Checks_Passed':
+
+        bool(
+            safety_audit_df['Passed'].all()
+        ),
+
+    'All_Monotonicity_Checks_Passed':
+
+        bool(
+            monotonicity_df['Passed'].all()
+        ),
+
+    'All_Fixed_Policy_Checks_Passed':
+
+        bool(
+            fixed_policy_audit_df['Passed'].all()
+        ),
+
+    'Temporal_Test_Loaded':
+        True,
+
+    'Temporal_Outcomes_Loaded':
+        True,
+
+    'Temporal_Cohort_N':
+        EXPECTED_TEMPORAL_N,
+
+    'Common_Weighted_Comparison_N':
+        EXPECTED_COMMON_N,
+
+    'Models_Evaluated':
+        MODEL_IDS,
+
+    'Primary_Models':
+        PRIMARY_MODELS,
+
+    'Primary_Alpha':
+        PRIMARY_ALPHA,
+
+    'Independent_Selective_Prediction_Evaluated':
+        True,
+
+    'Independent_Decision_Utility_Evaluated':
+        True,
+
+    'Independent_Performance_Evaluated':
+        True,
+
+    'Selective_Prediction_Performed':
+        True,
+
+    'Decision_Curve_Analysis_Performed':
+        True,
+
+    'Base_Models_Retrained':
+        False,
+
+    'Preprocessing_Refitted':
+        False,
+
+    'Calibrators_Refitted':
+        False,
+
+    'Conformal_Thresholds_Refitted':
+        False,
+
+    'Model_Selection_Changed':
+        False,
+
+    'Calibration_Selection_Changed':
+        False,
+
+    'Feature_Selection_Changed':
+        False,
+
+    'Threshold_Optimization_Performed':
+        False,
+
+    'Deployment_Threshold_Selected':
+        False,
+
+    'Formal_Statistical_Inference_Performed':
+        False,
+
+    'Monetary_Costs_Included':
+        False,
+
+    'Final_Protocol_Locked':
+        True,
+
+    'Frozen_Protocol_Modified':
+        False,
+
+    'Original_Data_Modified':
+        False,
+
+    'Cell27F_Authorized':
+        CELL27F_AUTHORIZED,
+
+    'AURC_Configurations':
+        len(aurc_df),
+
+    'Confidence_Configurations':
+        len(confidence_df),
+
+    'Conformal_Selective_Configurations':
+        len(conformal_df),
+
+    'Screening_Policy_Configurations':
+        len(screening_df),
+
+    'DCA_Configurations':
+        len(dca_df),
+
+    'Matched_Coverage_Configurations':
+        len(matched_df),
+
+    'Temporal_Decisions_Path':
+
+        relative_path(participant_path),
+
+    'Temporal_Decisions_SHA256':
+
+        file_hash(participant_path),
+
+    'Selective_Predictions_Path':
+
+        relative_path(participant_path),
+
+    'Selective_Predictions_SHA256':
+
+        file_hash(participant_path),
+
+    'Risk_Coverage_Curves_Path':
+
+        relative_path(risk_curves_path),
+
+    'Risk_Coverage_Curves_SHA256':
+
+        file_hash(risk_curves_path),
+
+    'AURC_Results_Path':
+
+        relative_path(aurc_path),
+
+    'AURC_Results_SHA256':
+
+        file_hash(aurc_path),
+
+    'Selective_Results_Path':
+
+        relative_path(selective_path),
+
+    'Selective_Results_SHA256':
+
+        file_hash(selective_path),
+
+    'Screening_Policies_Path':
+
+        relative_path(screening_path),
+
+    'Screening_Policies_SHA256':
+
+        file_hash(screening_path),
+
+    'DCA_Results_Path':
+
+        relative_path(dca_path),
+
+    'DCA_Results_SHA256':
+
+        file_hash(dca_path),
+
+    'Matched_Coverage_Path':
+
+        relative_path(matched_path),
+
+    'Matched_Coverage_SHA256':
+
+        file_hash(matched_path),
+
+    'Decision_Utility_Registry_Path':
+
+        relative_path(registry_path),
+
+    'Decision_Utility_Registry_SHA256':
+
+        file_hash(registry_path),
+
+    'Source_Temporal_Conformal_SHA256':
+
+        file_hash(temporal_path),
+
+    'Cell27D_Checkpoint_SHA256':
+
+        checkpoint_hashes['27D'],
+
+    'Final_Protocol_SHA256':
+
+        file_hash(protocol_path),
+
+    'Manifest_SHA256':
+
+        file_hash(manifest_path),
+
+    'Report_Path':
+
+        relative_path(report_path),
+
+    'Report_SHA256':
+
+        file_hash(report_path),
+
+    'Excel_Worksheets':
+
+        len(reports),
+
+    'Publication_Figures':
+
+        len(figure_df),
+
+    'Execution_Minutes':
+
+        float(
+
+            (time.time() - START_TIME)
+
+            / 60
+        )
+}
+
+for record in artifact_records:
+
+    assert_hash(
+
+        resolve_path(record['Path']),
+
+        record['SHA256']
+    )
+
+for record in figure_records:
+
+    assert_hash(
+
+        resolve_path(record['PNG_Path']),
+
+        record['PNG_SHA256']
+    )
+
+    assert_hash(
+
+        resolve_path(record['PDF_Path']),
+
+        record['PDF_SHA256']
+    )
+
+assert_hash(
+
+    report_path,
+
+    checkpoint['Report_SHA256']
+)
+
+assert_hash(
+
+    registry_path,
+
+    checkpoint[
+        'Decision_Utility_Registry_SHA256'
+    ]
+)
+
+checkpoint_path = (
+
+    CHECKPOINT_DIR
+
+    / 'Cell_27E_Checkpoint.json'
+)
+
+save_json(
+
+    checkpoint,
+
+    checkpoint_path
+)
+
+assert load_json(checkpoint_path) == checkpoint
+
+print('[OK] Final checkpoint saved and verified.')
+
+# ============================================================
+# 50. FINAL RESULTS DISPLAY
+# ============================================================
+
+print('\n' + '=' * 75)
+
+print('CELL 27E — COMPLETED')
+
+print('VERSION:', VERSION)
+
+print('=' * 75)
+
+display(summary_df)
+
+print('\nPRIMARY TEMPORAL AURC RESULTS')
+
+display(
+
+    temporal_primary(
+
+        primary_aurc_df
+
+    )[[
+
+        'Model_ID',
+
+        'N',
+
+        'Baseline_Error',
+
+        'AURC',
+
+        'Oracle_AURC',
+
+        'Excess_AURC'
+
+    ]].round(6)
+)
+
+print('\nPRIMARY TEMPORAL SELECTIVE PREDICTION')
+
+display(
+
+    temporal_primary(
+
+        primary_conformal_df
+
+    )[[
+
+        'Model_ID',
+
+        'Conformal_Method',
+
+        'Decision_Coverage',
+
+        'Deferral_Rate',
+
+        'Selective_Risk',
+
+        'Positive_Class_Selective_Risk',
+
+        'False_Negative_Rate_All_Positive'
+
+    ]].round(6)
+)
+
+print('\nMATCHED-COVERAGE COMPARISONS')
+
+display(
+
+    temporal_primary(
+
+        primary_matched_df
+
+    )[[
+
+        'Model_ID',
+
+        'Conformal_Method',
+
+        'Conformal_Decision_Coverage',
+
+        'Conformal_Selective_Risk',
+
+        'Exact_Matched_Confidence_Risk',
+
+        'Conformal_Minus_Exact_Confidence_Risk',
+
+        'Absolute_Coverage_Mismatch'
+
+    ]].round(6)
+)
+
+print('\nPRIMARY SCREENING REFERRAL POLICIES')
+
+display(
+
+    temporal_primary(
+
+        primary_screening_df
+
+    )[[
+
+        'Model_ID',
+
+        'Conformal_Method',
+
+        'Referral_Policy',
+
+        'Referral_Rate',
+
+        'Sensitivity',
+
+        'Specificity',
+
+        'PPV',
+
+        'NPV',
+
+        'Referred_N',
+
+        'TP_N',
+
+        'FN_N',
+
+        'Referrals_Per_1000',
+
+        'Missed_Positives_Per_1000'
+
+    ]].round(6)
+)
+
+print('\nMARGINAL VS MONDRIAN SCREENING')
+
+display(
+
+    temporal_primary(
+
+        primary_policy_comparison_df
+
+    )[[
+
+        'Model_ID',
+
+        'Marginal_Sensitivity',
+
+        'Mondrian_Sensitivity',
+
+        'Additional_Referrals_Per_1000',
+
+        'Additional_Detected_Positives_Per_1000',
+
+        'Reduction_In_Missed_Positives_Per_1000',
+
+        'Additional_Referrals_Per_Additional_Detected'
+
+    ]].round(6)
+)
+
+print('\nDECISION CURVE RESULTS AT REPORTING THRESHOLDS')
+
+display(
+
+    primary_dca_selected_df.loc[
+
+        primary_dca_selected_df[
+            'Policy_Type'
+        ].eq('Probability_Threshold')
+
+        | primary_dca_selected_df[
+            'Referral_Policy'
+        ].eq(
+            'Refer_Positive_And_Deferred'
+        )
+
+    ][[
+
+        'Model_ID',
+
+        'Conformal_Method',
+
+        'Policy_Type',
+
+        'Threshold_Probability',
+
+        'Net_Benefit',
+
+        'Refer_All_Net_Benefit',
+
+        'NB_Minus_Best_Default',
+
+        'Better_Than_Both_Defaults'
+
+    ]].round(6)
+)
+
+print('\nPRIMARY DCA SUMMARY')
+
+display(
+
+    temporal_primary(
+
+        primary_dca_summary_df
+
+    )[[
+
+        'Model_ID',
+
+        'Conformal_Method',
+
+        'Referral_Policy',
+
+        'Thresholds_Better_Than_Both_Defaults',
+
+        'Thresholds_Evaluated',
+
+        'Mean_Grid_Net_Benefit',
+
+        'Mean_NB_Minus_Best_Default'
+
+    ]].round(6)
+)
+
+print('\nTEMPORAL AURC DRIFT')
+
+display(
+
+    aurc_drift_df.loc[
+
+        aurc_drift_df[
+            'Model_ID'
+        ].isin(PRIMARY_MODELS)
+
+        & aurc_drift_df[
+            'Probability_Scenario'
+        ].eq(PRIMARY_SCENARIO)
+
+        & aurc_drift_df[
+            'Evaluation'
+        ].eq(PRIMARY_EVALUATION)
+
+    ].round(6)
+)
+
+print('\nAUTOMATED VALIDATION')
+
+display(validation_df)
+
+print('\nEXCEL REPORT')
+
+print(report_path)
+
+print('\nFIGURE DIRECTORY')
+
+print(FIGURE_DIR)
+
+print('\nPARTICIPANT-LEVEL DECISIONS')
+
+print(participant_path)
+
+print('\nCHECKPOINT')
+
+print(checkpoint_path)
+
+print('\n' + '=' * 75)
+
+print('INDEPENDENT TEMPORAL SELECTIVE PREDICTION COMPLETED')
+
+print('INDEPENDENT CLINICAL DECISION UTILITY COMPLETED')
+
+print('AURC CONFIGURATIONS:', len(aurc_df))
+
+print('MATCHED-COVERAGE COMPARISONS:', len(matched_df))
+
+print('SCREENING POLICIES:', len(screening_df))
+
+print('DECISION CURVE EVALUATIONS:', len(dca_df))
+
+print('PUBLICATION FIGURES:', len(figure_df))
+
+print('EXCEL WORKSHEETS:', len(reports))
+
+print('NO MODEL RETRAINING')
+
+print('NO PROBABILITY RECALIBRATION')
+
+print('NO CONFORMAL THRESHOLD REFITTING')
+
+print('NO TEST-SET OPTIMIZATION')
+
+print('NO MONETARY COST ASSUMPTIONS')
+
+print('FORMAL STATISTICAL INFERENCE DEFERRED')
+
+if CELL27F_AUTHORIZED:
+
+    print('CELL 27F AUTHORIZED')
+
+else:
+
+    print('CELL 27F PENDING REVIEW')
+
+print('=' * 75)
+
+print(
+
+    'Execution time (minutes):',
+
+    round(
+
+        (time.time() - START_TIME) / 60,
+
+        3
+    )
+)

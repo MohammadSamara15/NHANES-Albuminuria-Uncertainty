@@ -1,0 +1,101 @@
+
+# Cell 23B — Native Precision Diagnostic
+
+import numpy as np
+import pandas as pd
+import joblib
+
+diagnostic_results = []
+
+for model_id in MODEL_IDS:
+
+    record = model_registry[model_id]
+
+    features = record['Features']
+
+    pipeline = joblib.load(
+        BASE_DIR / record['Model_Path']
+    )
+
+    estimator = pipeline.named_steps['model']
+    preprocessor = pipeline[:-1]
+
+    frame = (
+        assessment_adjusted_sample
+        if record['Measurement_Scenario'] == 'CDC_Adjusted'
+        else assessment_sample
+    )
+
+    original_probability = pipeline.predict_proba(
+        frame[features]
+    )[:, 1]
+
+    x = preprocessor.transform(frame[features])
+
+    if hasattr(x, 'toarray'):
+        x = x.toarray()
+
+    x = np.asarray(x)
+
+    for precision in ['Native', 'float32', 'float64']:
+
+        matrix = (
+            x
+            if precision == 'Native'
+            else x.astype(precision)
+        )
+
+        probability = estimator.predict_proba(
+            matrix
+        )[:, 1]
+
+        errors = np.abs(
+            original_probability - probability
+        )
+
+        mismatches = ~np.isclose(
+            original_probability,
+            probability,
+            atol=1e-6,
+            rtol=1e-6
+        )
+
+        diagnostic_results.append({
+            'Model_ID': model_id,
+            'Algorithm': record['Algorithm'],
+            'Precision': precision,
+            'Original_Dtype': str(x.dtype),
+            'Tested_Dtype': str(matrix.dtype),
+            'N': len(matrix),
+            'Mismatched_Predictions': int(mismatches.sum()),
+            'Mean_Error': float(errors.mean()),
+            'Maximum_Error': float(errors.max()),
+            'Passed': bool(not mismatches.any())
+        })
+
+    print(f'[COMPLETED] {model_id}')
+
+diagnostic_df = pd.DataFrame(diagnostic_results)
+
+display(diagnostic_df)
+
+diagnostic_df.to_excel(
+    DIAGNOSTIC_DIR / '23B_Precision_Diagnostics.xlsx',
+    index=False
+)
+
+native_results = diagnostic_df.loc[
+    diagnostic_df['Precision'].eq('Native')
+]
+
+print('\nNATIVE PRECISION RESULTS')
+
+display(native_results)
+
+assert native_results['Passed'].all(), (
+    'Native precision failed prediction equivalence.'
+)
+
+print('[OK] All six models preserve original predictions.')
+print('[OK] No models retrained.')
+print('[OK] No temporal test data accessed.')

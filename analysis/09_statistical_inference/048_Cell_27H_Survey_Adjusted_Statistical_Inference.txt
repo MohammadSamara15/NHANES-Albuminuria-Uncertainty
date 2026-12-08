@@ -1,0 +1,5418 @@
+# ============================================================
+# CELL 27H
+# COMPLEX SURVEY-ADJUSTED STATISTICAL INFERENCE
+# AND CONFIDENCE INTERVALS
+#
+# Version: 27H.1.0
+#
+# Rao-Wu Rescaled PSU Bootstrap
+# 2,000 replications
+# Frozen-model conditional inference
+# ============================================================
+
+import os
+import gc
+import json
+import time
+import hashlib
+import warnings
+
+from pathlib import Path
+from datetime import datetime, timezone
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from scipy.special import logit, expit
+from scipy.optimize import brentq
+from sklearn.metrics import roc_auc_score, average_precision_score
+
+from IPython.display import display
+
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+START = time.time()
+
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
+
+VERSION = "27H.1.0"
+
+SEED = 42
+N_BOOTSTRAP = 2000
+CONFIDENCE_LEVEL = 0.95
+CHUNK_SIZE = 100
+
+RESUME = True
+
+MODELS = ["M1", "M2", "M3", "M4", "M6"]
+
+PRIMARY_MODELS = ["M2", "M4"]
+
+PRIMARY_SCENARIO = "Unweighted_Calibration"
+
+SCENARIOS = [
+    "Original",
+    "Unweighted_Calibration",
+    "Weighted_Calibration"
+]
+
+CONFORMAL_METHODS = ["Marginal", "Mondrian"]
+
+PRIMARY_ALPHA = 0.10
+
+ALPHA_LEVELS = [0.05, 0.10, 0.20]
+
+DCA_THRESHOLDS = np.round(
+    np.arange(0.05, 0.301, 0.01), 2
+)
+
+REPORTING_THRESHOLDS = [
+    0.05, 0.10, 0.15, 0.20, 0.25, 0.30
+]
+
+SCREENING_THRESHOLD = 0.10
+
+LOGIT_EPSILON = 1e-6
+
+MIN_VALID_BOOTSTRAP_FRACTION = 0.95
+
+# ============================================================
+# 2. GOOGLE DRIVE AND DIRECTORIES
+# ============================================================
+
+BASE = Path(
+    "/content/drive/MyDrive/NHANES_Research"
+)
+
+if not BASE.exists():
+    from google.colab import drive
+    drive.mount("/content/drive")
+
+assert BASE.exists(), "Research directory not found."
+
+CP = BASE / "09_Checkpoints"
+
+PROTOCOL_DIR = (
+    BASE / "06_Uncertainty"
+    / "Final_Research_Protocol"
+)
+
+RESULT = (
+    BASE / "07_Results"
+    / "Temporal_Validation"
+    / "27H_Statistical_Inference"
+)
+
+FIGURES = (
+    BASE / "08_Figures"
+    / "Temporal_Validation"
+    / "27H_Statistical_Inference"
+)
+
+ARTIFACTS = RESULT / "Inference_Artifacts"
+
+BOOT_DIR = ARTIFACTS / "Bootstrap_Checkpoints"
+
+INFERENCE_DIR = (
+    BASE / "06_Uncertainty"
+    / "Survey_Adjusted_Inference"
+)
+
+for folder in [
+    RESULT,
+    FIGURES,
+    ARTIFACTS,
+    BOOT_DIR,
+    INFERENCE_DIR
+]:
+    folder.mkdir(parents=True, exist_ok=True)
+
+# ============================================================
+# 3. GENERAL HELPERS
+# ============================================================
+
+AUDIT = []
+
+
+def check(name, condition, details=""):
+
+    passed = bool(condition)
+
+    AUDIT.append({
+        "Check": name,
+        "Passed": passed,
+        "Details": str(details)
+    })
+
+    if not passed:
+        raise AssertionError(
+            f"{name}: {details}"
+        )
+
+
+def sha(path):
+
+    h = hashlib.sha256()
+
+    with open(path, "rb") as f:
+        for chunk in iter(
+            lambda: f.read(1048576), b""
+        ):
+            h.update(chunk)
+
+    return h.hexdigest()
+
+
+def signature(data):
+
+    return hashlib.sha256(
+        json.dumps(
+            data,
+            sort_keys=True,
+            default=str
+        ).encode()
+    ).hexdigest()
+
+
+def read_json(path):
+
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def write_json(data, path):
+
+    path = Path(path)
+
+    tmp = path.with_suffix(
+        path.suffix + ".tmp"
+    )
+
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(
+            data,
+            f,
+            indent=4,
+            default=str,
+            allow_nan=False
+        )
+
+    os.replace(tmp, path)
+
+
+def resolve(path):
+
+    path = Path(path)
+
+    return (
+        path
+        if path.is_absolute()
+        else BASE / path
+    )
+
+
+def relative(path):
+
+    return str(
+        Path(path).relative_to(BASE)
+    )
+
+
+def verified(path, expected_hash):
+
+    path = resolve(path)
+
+    check(
+        f"File exists: {path.name}",
+        path.exists()
+    )
+
+    check(
+        f"Hash verified: {path.name}",
+        sha(path) == expected_hash
+    )
+
+    return path
+
+
+def checkpoint(stage):
+
+    return read_json(
+        CP / f"Cell_{stage}_Checkpoint.json"
+    )
+
+
+def save_parquet(df, path):
+
+    path = Path(path)
+
+    tmp = path.with_suffix(".tmp.parquet")
+
+    df.to_parquet(tmp, index=False)
+
+    os.replace(tmp, path)
+
+
+def safe_div(a, b):
+
+    return float(a / b) if b > 0 else np.nan
+
+
+def wmean(x, w):
+
+    x = np.asarray(x, dtype=float)
+    w = np.asarray(w, dtype=float)
+
+    valid = (
+        np.isfinite(x)
+        & np.isfinite(w)
+        & (w > 0)
+    )
+
+    if not valid.any():
+        return np.nan
+
+    return float(
+        np.average(
+            x[valid],
+            weights=w[valid]
+        )
+    )
+
+
+def kish_ess(w):
+
+    w = np.asarray(w, dtype=float)
+
+    w = w[np.isfinite(w) & (w > 0)]
+
+    if not len(w):
+        return 0.0
+
+    return float(
+        w.sum()**2 / np.sum(w**2)
+    )
+
+
+def holm_adjust(p_values):
+
+    p = np.asarray(p_values, dtype=float)
+
+    output = np.full(len(p), np.nan)
+
+    valid = np.flatnonzero(
+        np.isfinite(p)
+    )
+
+    if not len(valid):
+        return output
+
+    order = valid[
+        np.argsort(p[valid])
+    ]
+
+    adjusted = (
+        p[order]
+        * (len(order) - np.arange(len(order)))
+    )
+
+    adjusted = np.maximum.accumulate(
+        adjusted
+    )
+
+    output[order] = np.minimum(
+        adjusted, 1.0
+    )
+
+    return output
+
+
+# ============================================================
+# 4. VERIFY LOCKED PROTOCOL AND PREVIOUS CELLS
+# ============================================================
+
+print("\n[1/12] Verifying research protocol...")
+
+c19 = checkpoint("19")
+c20 = checkpoint("20")
+c21 = checkpoint("21")
+c26 = checkpoint("26")
+
+c27b = checkpoint("27B")
+c27c = checkpoint("27C")
+c27d = checkpoint("27D")
+c27e = checkpoint("27E")
+c27f = checkpoint("27F")
+c27g = checkpoint("27G")
+
+check(
+    "Final protocol locked",
+    c26["Final_Protocol_Locked"]
+)
+
+check(
+    "Cell 27H authorized",
+    c27g.get("Cell27H_Authorized", False)
+)
+
+for stage, cp in [
+    ("27C", c27c),
+    ("27D", c27d),
+    ("27E", c27e),
+    ("27F", c27f),
+    ("27G", c27g)
+]:
+
+    check(
+        f"{stage} integrity",
+        cp.get(
+            "All_Integrity_Checks_Passed",
+            False
+        )
+    )
+
+    for flag in [
+        "Base_Models_Retrained",
+        "Calibrators_Refitted",
+        "Conformal_Thresholds_Refitted",
+        "Threshold_Optimization_Performed",
+        "Feature_Selection_Changed"
+    ]:
+
+        if flag in cp:
+
+            check(
+                f"{stage}: {flag}",
+                not cp[flag]
+            )
+
+protocol_path = verified(
+    PROTOCOL_DIR / "Final_Research_Protocol.json",
+    c26["Protocol_SHA256"]
+)
+
+manifest_path = verified(
+    PROTOCOL_DIR / "Frozen_Artifact_Manifest.json",
+    c26["Manifest_SHA256"]
+)
+
+protocol = read_json(protocol_path)
+
+manifest = read_json(manifest_path)
+
+check(
+    "Approved model IDs",
+    set(protocol["Approved_Models"])
+    == set(MODELS)
+)
+
+check(
+    "Primary model IDs",
+    set(protocol["Primary_Models"])
+    == set(PRIMARY_MODELS)
+)
+
+frozen_rows = []
+
+for artifact in manifest["Artifacts"]:
+
+    path = verified(
+        artifact["Path"],
+        artifact["SHA256"]
+    )
+
+    check(
+        f"Frozen artifact size: {path.name}",
+        path.stat().st_size
+        == artifact["Size_Bytes"]
+    )
+
+    frozen_rows.append({
+        "Path": artifact["Path"],
+        "SHA256": artifact["SHA256"],
+        "Passed": True
+    })
+
+frozen_audit = pd.DataFrame(
+    frozen_rows
+)
+
+print(
+    "Frozen artifacts verified:",
+    len(frozen_audit)
+)
+
+# ============================================================
+# 5. LOAD FROZEN PREDICTIONS
+# ============================================================
+
+print("\n[2/12] Loading frozen predictions...")
+
+historical_path = verified(
+    BASE / "07_Results"
+    / "Calibration_Assessment"
+    / "Assessment_Predictions"
+    / "Cell19_Assessment_Predictions.parquet",
+    c19["Assessment_Predictions_SHA256"]
+)
+
+historical_conformal_path = verified(
+    BASE / "07_Results"
+    / "Conformal_Prediction"
+    / "Conformal_Predictions"
+    / "Cell20_Conformal_Predictions.parquet",
+    c20["Conformal_Predictions_SHA256"]
+)
+
+temporal_path = verified(
+    c27e["Temporal_Decisions_Path"],
+    c27e["Temporal_Decisions_SHA256"]
+)
+
+conformal_registry_path = verified(
+    BASE / "06_Uncertainty"
+    / "Conformal_Prediction"
+    / "Conformal_Registry.json",
+    c20["Conformal_Registry_SHA256"]
+)
+
+historical = pd.read_parquet(
+    historical_path
+)
+
+historical_conformal = pd.read_parquet(
+    historical_conformal_path
+)
+
+temporal = pd.read_parquet(
+    temporal_path
+)
+
+check(
+    "Historical sample size",
+    len(historical) == 2496
+)
+
+check(
+    "Temporal sample size",
+    len(temporal) == 5910
+)
+
+check(
+    "Historical unique IDs",
+    historical["Participant_ID"].is_unique
+)
+
+check(
+    "Temporal unique IDs",
+    temporal["Participant_ID"].is_unique
+)
+
+check(
+    "No participant overlap",
+    not set(
+        historical["Participant_ID"]
+    ).intersection(
+        temporal["Participant_ID"]
+    )
+)
+
+historical_conformal = (
+    historical_conformal
+    .set_index("Participant_ID")
+    .loc[historical["Participant_ID"]]
+    .reset_index()
+)
+
+check(
+    "Historical outcome agreement",
+    np.array_equal(
+        historical["Albuminuria"],
+        historical_conformal["Albuminuria"]
+    )
+)
+
+for mid in MODELS:
+
+    for scenario in SCENARIOS:
+
+        col = f"{mid}__{scenario}"
+
+        check(
+            f"Historical probability alignment: {col}",
+            np.allclose(
+                historical[col],
+                historical_conformal[col],
+                atol=1e-12,
+                rtol=0
+            )
+        )
+
+set_columns = [
+    c for c in historical_conformal.columns
+    if c.endswith("__Set_Code")
+]
+
+historical = pd.concat([
+    historical.reset_index(drop=True),
+    historical_conformal[
+        set_columns
+    ].reset_index(drop=True)
+], axis=1)
+
+historical = historical.reset_index(
+    drop=True
+)
+
+temporal = temporal.reset_index(
+    drop=True
+)
+
+conformal_registry = read_json(
+    conformal_registry_path
+)
+
+configs = pd.DataFrame(
+    conformal_registry["Configurations"]
+)
+
+configs = configs.loc[
+    configs["Model_ID"].isin(MODELS)
+    & configs["Probability_Scenario"].isin(SCENARIOS)
+    & configs["Alpha"].round(2).isin(ALPHA_LEVELS)
+].copy()
+
+check(
+    "Conformal configurations selected",
+    len(configs)
+    == len(MODELS)
+    * len(SCENARIOS)
+    * len(CONFORMAL_METHODS)
+    * len(ALPHA_LEVELS)
+)
+
+DATA = {
+    "Historical_Assessment": historical,
+    "Temporal_Test": temporal
+}
+
+for name, df in DATA.items():
+
+    check(
+        f"{name}: binary outcome",
+        df["Albuminuria"].isin([0, 1]).all()
+    )
+
+    for mid in MODELS:
+
+        for scenario in SCENARIOS:
+
+            p = df[
+                f"{mid}__{scenario}"
+            ].to_numpy(float)
+
+            check(
+                f"{name}: valid probability {mid} {scenario}",
+                np.isfinite(p).all()
+                and (p >= 0).all()
+                and (p <= 1).all()
+            )
+
+# ============================================================
+# 6. LOAD FULL SURVEY DESIGN FRAMES
+# ============================================================
+
+print("\n[3/12] Constructing survey design frames...")
+
+historical_design_path = (
+    BASE / "02_Processed_Data"
+    / "Merged_Cycles"
+    / "NHANES_2017_2020_Merged.parquet"
+)
+
+check(
+    "Historical full-cycle design exists",
+    historical_design_path.exists()
+)
+
+historical_design = pd.read_parquet(
+    historical_design_path,
+    columns=[
+        "SEQN",
+        "SDMVSTRA",
+        "SDMVPSU"
+    ]
+).rename(columns={
+    "SEQN": "Participant_ID",
+    "SDMVSTRA": "Survey_Stratum",
+    "SDMVPSU": "Survey_PSU"
+})
+
+# Prefer the verified design frame from Cell 27B.
+# If its schema is not participant-level, use the
+# full participant-level frame generated in Cell 27A.
+
+temporal_design_path = verified(
+    c27b["Survey_Design_Frame_Path"],
+    c27b["Survey_Design_Frame_SHA256"]
+)
+
+temporal_design = pd.read_parquet(
+    temporal_design_path
+)
+
+required_design_columns = {
+    "Participant_ID",
+    "Survey_Stratum",
+    "Survey_PSU"
+}
+
+if not required_design_columns.issubset(
+    temporal_design.columns
+):
+
+    c27a = checkpoint("27A")
+
+    temporal_design_path = verified(
+        BASE / "02_Processed_Data"
+        / "Temporal_Validation"
+        / "Temporal_Full_Survey_Design.parquet",
+        c27a["Full_Survey_Design_SHA256"]
+    )
+
+    temporal_design = pd.read_parquet(
+        temporal_design_path
+    )
+
+check(
+    "Temporal full participant-level design",
+    required_design_columns.issubset(
+        temporal_design.columns
+    )
+)
+
+FULL_DESIGNS = {
+    "Historical_Assessment": historical_design,
+    "Temporal_Test": temporal_design
+}
+
+PSU_FRAMES = {}
+
+design_rows = []
+
+for name, full in FULL_DESIGNS.items():
+
+    full = full[
+        [
+            "Participant_ID",
+            "Survey_Stratum",
+            "Survey_PSU"
+        ]
+    ].dropna().copy()
+
+    check(
+        f"{name}: full design IDs unique",
+        full["Participant_ID"].is_unique
+    )
+
+    full["Survey_Stratum"] = (
+        full["Survey_Stratum"].astype(int)
+    )
+
+    full["Survey_PSU"] = (
+        full["Survey_PSU"].astype(int)
+    )
+
+    df = DATA[name]
+
+    linked = df[
+        [
+            "Participant_ID",
+            "Survey_Stratum",
+            "Survey_PSU"
+        ]
+    ].merge(
+        full,
+        on="Participant_ID",
+        how="left",
+        suffixes=("_Analytical", "_Full"),
+        validate="one_to_one"
+    )
+
+    check(
+        f"{name}: full design alignment",
+        linked[
+            "Survey_Stratum_Analytical"
+        ].eq(
+            linked["Survey_Stratum_Full"]
+        ).all()
+        and linked[
+            "Survey_PSU_Analytical"
+        ].eq(
+            linked["Survey_PSU_Full"]
+        ).all()
+    )
+
+    frame = (
+        full.groupby([
+            "Survey_Stratum",
+            "Survey_PSU"
+        ])
+        .size()
+        .reset_index(name="Full_Cycle_N")
+        .sort_values([
+            "Survey_Stratum",
+            "Survey_PSU"
+        ])
+        .reset_index(drop=True)
+    )
+
+    counts = frame.groupby(
+        "Survey_Stratum"
+    )["Survey_PSU"].nunique()
+
+    check(
+        f"{name}: no singleton strata in full design",
+        counts.ge(2).all(),
+        counts.to_dict()
+    )
+
+    frame["PSU_Index"] = np.arange(
+        len(frame)
+    )
+
+    PSU_FRAMES[name] = frame
+
+    design_rows.append({
+        "Partition": name,
+        "Full_Design_N": len(full),
+        "Analytical_N": len(df),
+        "Strata": len(counts),
+        "PSUs": len(frame),
+        "Design_Degrees_of_Freedom":
+            len(frame) - len(counts),
+        "Minimum_PSUs_Per_Stratum":
+            int(counts.min()),
+        "Maximum_PSUs_Per_Stratum":
+            int(counts.max()),
+        "Singleton_Strata":
+            int(counts.eq(1).sum())
+    })
+
+design_summary = pd.DataFrame(
+    design_rows
+)
+
+display(design_summary)
+
+# ============================================================
+# 7. DEFINE EVALUATION DOMAINS
+# ============================================================
+
+WEIGHTS = {}
+
+domain_rows = []
+
+for name, df in DATA.items():
+
+    WEIGHTS[name] = {}
+
+    for mid in MODELS:
+
+        if name == "Historical_Assessment":
+
+            common = df[
+                "Partition_Adjusted_Weight"
+            ].to_numpy(float)
+
+            specific = common.copy()
+
+        else:
+
+            common = np.where(
+                df["Eligible_Common_Weighted"].astype(bool),
+                df["Phlebotomy_Weight"].to_numpy(float),
+                0.0
+            )
+
+            if mid == "M1":
+
+                specific = np.where(
+                    df["Eligible_MEC_Weighted"].astype(bool),
+                    df["MEC_Weight"].to_numpy(float),
+                    0.0
+                )
+
+            else:
+
+                specific = np.where(
+                    df[
+                        "Eligible_Phlebotomy_Weighted"
+                    ].astype(bool),
+                    df[
+                        "Phlebotomy_Weight"
+                    ].to_numpy(float),
+                    0.0
+                )
+
+        WEIGHTS[name][mid] = {
+            "Common_Domain_Weighted": common,
+            "Model_Specific_Weighted": specific
+        }
+
+        for domain, w in WEIGHTS[name][mid].items():
+
+            check(
+                f"{name}: valid weights {mid} {domain}",
+                np.isfinite(w).all()
+                and (w >= 0).all()
+                and w.sum() > 0
+            )
+
+            y = df["Albuminuria"].to_numpy(int)
+
+            domain_rows.append({
+                "Partition": name,
+                "Model_ID": mid,
+                "Evaluation": domain,
+                "Eligible_N": int((w > 0).sum()),
+                "Positive_N": int(
+                    ((w > 0) & (y == 1)).sum()
+                ),
+                "Negative_N": int(
+                    ((w > 0) & (y == 0)).sum()
+                ),
+                "Weight_Sum": w.sum(),
+                "Kish_ESS": kish_ess(w),
+                "Weighted_Prevalence": wmean(y, w)
+            })
+
+domain_summary = pd.DataFrame(
+    domain_rows
+)
+
+check(
+    "Temporal common domain N",
+    int(
+        (
+            WEIGHTS["Temporal_Test"]["M2"][
+                "Common_Domain_Weighted"
+            ] > 0
+        ).sum()
+    ) == 5680
+)
+
+check(
+    "Primary models share identical temporal weights",
+    np.array_equal(
+        WEIGHTS["Temporal_Test"]["M2"][
+            "Common_Domain_Weighted"
+        ],
+        WEIGHTS["Temporal_Test"]["M4"][
+            "Common_Domain_Weighted"
+        ]
+    )
+)
+
+display(domain_summary)
+
+# ============================================================
+# 8. RAO-WU RESCALED PSU BOOTSTRAP
+# ============================================================
+
+print("\n[4/12] Generating survey bootstrap replicates...")
+
+# For each stratum containing n_h PSUs:
+#
+# Sample n_h - 1 PSUs with replacement.
+#
+# If m_hi is the selection multiplicity:
+#
+# Replicate multiplier:
+#     n_h / (n_h - 1) * m_hi
+#
+# Replicate weight:
+#     original_weight * replicate_multiplier
+#
+# The full PSU frame is retained, including PSUs
+# containing no eligible analytical participants.
+#
+# Historical and temporal cycles receive
+# independent random streams.
+
+REPLICATE_FACTORS = {}
+
+PARTICIPANT_PSU_INDEX = {}
+
+replicate_audit_rows = []
+
+for partition_index, (name, frame) in enumerate(
+    PSU_FRAMES.items()
+):
+
+    rng = np.random.default_rng(
+        SEED + 10000 * partition_index
+    )
+
+    factors = np.zeros(
+        (N_BOOTSTRAP, len(frame)),
+        dtype=np.float64
+    )
+
+    for stratum, group in frame.groupby(
+        "Survey_Stratum"
+    ):
+
+        idx = group["PSU_Index"].to_numpy(int)
+
+        n_h = len(idx)
+
+        check(
+            f"{name}: stratum {stratum} valid",
+            n_h >= 2
+        )
+
+        counts = rng.multinomial(
+            n_h - 1,
+            np.repeat(1 / n_h, n_h),
+            size=N_BOOTSTRAP
+        )
+
+        factors[:, idx] = (
+            n_h / (n_h - 1)
+        ) * counts
+
+        check(
+            f"{name}: stratum {stratum} rescaling",
+            np.allclose(
+                factors[:, idx].sum(axis=1),
+                n_h,
+                atol=1e-12
+            )
+        )
+
+        replicate_audit_rows.append({
+            "Partition": name,
+            "Survey_Stratum": stratum,
+            "PSUs": n_h,
+            "Draws_Per_Replicate": n_h - 1,
+            "Rescaling_Factor": n_h / (n_h - 1),
+            "Mean_Multiplier_Min":
+                factors[:, idx].mean(axis=0).min(),
+            "Mean_Multiplier_Max":
+                factors[:, idx].mean(axis=0).max()
+        })
+
+    lookup = {
+        (
+            int(row.Survey_Stratum),
+            int(row.Survey_PSU)
+        ): int(row.PSU_Index)
+
+        for row in frame.itertuples(
+            index=False
+        )
+    }
+
+    df = DATA[name]
+
+    participant_idx = np.array([
+        lookup[
+            (
+                int(stratum),
+                int(psu)
+            )
+        ]
+
+        for stratum, psu in zip(
+            df["Survey_Stratum"],
+            df["Survey_PSU"]
+        )
+    ], dtype=int)
+
+    REPLICATE_FACTORS[name] = factors
+
+    PARTICIPANT_PSU_INDEX[name] = participant_idx
+
+    factor_path = (
+        ARTIFACTS
+        / f"{name}_PSU_Replicate_Factors.npy"
+    )
+
+    np.save(factor_path, factors)
+
+    frame.to_csv(
+        ARTIFACTS / f"{name}_PSU_Frame.csv",
+        index=False
+    )
+
+replicate_audit = pd.DataFrame(
+    replicate_audit_rows
+)
+
+display(replicate_audit.head())
+
+# ============================================================
+# 9. METRIC FUNCTIONS
+# ============================================================
+
+def calibration_intercept(y, p, w):
+
+    y = np.asarray(y, dtype=float)
+
+    p = np.clip(
+        p,
+        LOGIT_EPSILON,
+        1 - LOGIT_EPSILON
+    )
+
+    z = logit(p)
+
+    prevalence = wmean(y, w)
+
+    if (
+        not np.isfinite(prevalence)
+        or prevalence <= 0
+        or prevalence >= 1
+    ):
+        return np.nan
+
+    def objective(a):
+
+        return wmean(
+            expit(a + z), w
+        ) - prevalence
+
+    try:
+
+        return float(
+            brentq(
+                objective,
+                -100,
+                100
+            )
+        )
+
+    except Exception:
+
+        return np.nan
+
+
+def calibration_slope(y, p, w):
+
+    # Weighted logistic recalibration for
+    # assessment only, not model modification.
+    #
+    # Newton-Raphson estimation:
+    # logit(E[Y]) = intercept + slope * logit(p)
+
+    y = np.asarray(y, dtype=float)
+    w = np.asarray(w, dtype=float)
+
+    valid = w > 0
+
+    y = y[valid]
+    w = w[valid]
+
+    p = np.asarray(p, dtype=float)[valid]
+
+    if (
+        len(y) < 3
+        or np.unique(y).size < 2
+    ):
+        return np.nan
+
+    z = logit(
+        np.clip(
+            p,
+            LOGIT_EPSILON,
+            1 - LOGIT_EPSILON
+        )
+    )
+
+    if np.std(z) < 1e-12:
+        return np.nan
+
+    w = w / w.sum()
+
+    X = np.column_stack([
+        np.ones(len(z)),
+        z
+    ])
+
+    beta = np.array([0.0, 1.0])
+
+    def objective(b):
+
+        eta = X @ b
+
+        return np.sum(
+            w * (
+                np.logaddexp(0, eta)
+                - y * eta
+            )
+        )
+
+    for _ in range(50):
+
+        eta = X @ beta
+        mu = expit(eta)
+
+        gradient = X.T @ (
+            w * (y - mu)
+        )
+
+        variance = np.maximum(
+            mu * (1 - mu),
+            1e-12
+        )
+
+        hessian = X.T @ (
+            X * (w * variance)[:, None]
+        )
+
+        try:
+
+            step = np.linalg.solve(
+                hessian,
+                gradient
+            )
+
+        except np.linalg.LinAlgError:
+
+            return np.nan
+
+        old_loss = objective(beta)
+
+        scale = 1.0
+
+        accepted = False
+
+        for _ in range(20):
+
+            candidate = beta + scale * step
+
+            if (
+                objective(candidate)
+                <= old_loss + 1e-12
+            ):
+
+                accepted = True
+                break
+
+            scale *= 0.5
+
+        if not accepted:
+            return np.nan
+
+        beta = candidate
+
+        if np.max(
+            np.abs(scale * step)
+        ) < 1e-7:
+
+            if np.max(np.abs(beta)) > 100:
+                return np.nan
+
+            return float(beta[1])
+
+        if np.max(np.abs(beta)) > 100:
+            return np.nan
+
+    return np.nan
+
+
+def ece_score(y, p, w, n_bins=10):
+
+    bins = np.minimum(
+        (p * n_bins).astype(int),
+        n_bins - 1
+    )
+
+    total_weight = w.sum()
+
+    if total_weight <= 0:
+        return np.nan
+
+    bin_weight = np.bincount(
+        bins,
+        weights=w,
+        minlength=n_bins
+    )
+
+    bin_y = np.bincount(
+        bins,
+        weights=w * y,
+        minlength=n_bins
+    )
+
+    bin_p = np.bincount(
+        bins,
+        weights=w * p,
+        minlength=n_bins
+    )
+
+    return float(
+        np.abs(bin_y - bin_p).sum()
+        / total_weight
+    )
+
+
+def make_probability_cache(y, p):
+
+    y = np.asarray(y, dtype=int)
+    p = np.asarray(p, dtype=float)
+
+    # Sorting once avoids repeated sorting
+    # for every bootstrap replication.
+
+    order = np.argsort(
+        -p,
+        kind="mergesort"
+    )
+
+    sorted_p = p[order]
+
+    starts = np.r_[
+        0,
+        np.flatnonzero(
+            np.diff(sorted_p) != 0
+        ) + 1
+    ]
+
+    confidence = np.maximum(
+        p, 1-p
+    )
+
+    confidence_order = np.argsort(
+        -confidence,
+        kind="mergesort"
+    )
+
+    sorted_confidence = confidence[
+        confidence_order
+    ]
+
+    confidence_starts = np.r_[
+        0,
+        np.flatnonzero(
+            np.diff(sorted_confidence) != 0
+        ) + 1
+    ]
+
+    error = (
+        (p >= 0.5).astype(int) != y
+    ).astype(float)
+
+    return {
+        "Y": y,
+        "P": p,
+        "Order": order,
+        "Starts": starts,
+        "Confidence_Order": confidence_order,
+        "Confidence_Starts": confidence_starts,
+        "Error": error
+    }
+
+
+def fast_auc_ap(cache, w):
+
+    y = cache["Y"]
+    order = cache["Order"]
+    starts = cache["Starts"]
+
+    ys = y[order]
+    ws = w[order]
+
+    positive = np.add.reduceat(
+        ws * ys,
+        starts
+    )
+
+    negative = np.add.reduceat(
+        ws * (1 - ys),
+        starts
+    )
+
+    P = positive.sum()
+    N = negative.sum()
+
+    if P <= 0 or N <= 0:
+        return np.nan, np.nan
+
+    cumulative_tp = np.cumsum(
+        positive
+    )
+
+    cumulative_fp = np.cumsum(
+        negative
+    )
+
+    previous_tp = (
+        cumulative_tp - positive
+    )
+
+    auc = np.sum(
+        negative
+        * (previous_tp + 0.5 * positive)
+    ) / (P * N)
+
+    denominator = (
+        cumulative_tp + cumulative_fp
+    )
+
+    precision = np.divide(
+        cumulative_tp,
+        denominator,
+        out=np.zeros_like(cumulative_tp),
+        where=denominator > 0
+    )
+
+    ap = np.sum(
+        precision * positive / P
+    )
+
+    return float(auc), float(ap)
+
+
+def aurc_exact(cache, w):
+
+    # Exact integration of the risk-coverage curve.
+    # Equal-confidence observations are included
+    # proportionally within each tied group.
+
+    order = cache["Confidence_Order"]
+    starts = cache["Confidence_Starts"]
+
+    ws = w[order]
+
+    errors = cache["Error"][order]
+
+    mass = np.add.reduceat(
+        ws,
+        starts
+    )
+
+    error_mass = np.add.reduceat(
+        ws * errors,
+        starts
+    )
+
+    valid = mass > 0
+
+    mass = mass[valid]
+    error_mass = error_mass[valid]
+
+    total = mass.sum()
+
+    if total <= 0:
+        return np.nan
+
+    mass = mass / total
+    error_mass = error_mass / total
+
+    cumulative_mass = np.cumsum(
+        mass
+    )
+
+    cumulative_error = np.cumsum(
+        error_mass
+    )
+
+    previous_mass = (
+        cumulative_mass - mass
+    )
+
+    previous_error = (
+        cumulative_error - error_mass
+    )
+
+    local_risk = error_mass / mass
+
+    area = local_risk[0] * mass[0]
+
+    if len(mass) > 1:
+
+        area += np.sum(
+            local_risk[1:] * mass[1:]
+            + (
+                previous_error[1:]
+                - local_risk[1:] * previous_mass[1:]
+            )
+            * np.log1p(
+                mass[1:] / previous_mass[1:]
+            )
+        )
+
+    return float(area)
+
+
+def probability_metrics(cache, w, full_calibration=True):
+
+    y = cache["Y"]
+    p = cache["P"]
+
+    auc, ap = fast_auc_ap(
+        cache, w
+    )
+
+    prevalence = wmean(y, w)
+
+    mean_probability = wmean(p, w)
+
+    brier = wmean(
+        (y-p)**2,
+        w
+    )
+
+    clipped = np.clip(
+        p,
+        LOGIT_EPSILON,
+        1 - LOGIT_EPSILON
+    )
+
+    log_loss = wmean(
+        -y * np.log(clipped)
+        - (1-y) * np.log(1-clipped),
+        w
+    )
+
+    predicted = p >= 0.5
+
+    positive_weight = w[y == 1].sum()
+    negative_weight = w[y == 0].sum()
+
+    tp = w[
+        (y == 1) & predicted
+    ].sum()
+
+    tn = w[
+        (y == 0) & ~predicted
+    ].sum()
+
+    fp = w[
+        (y == 0) & predicted
+    ].sum()
+
+    fn = w[
+        (y == 1) & ~predicted
+    ].sum()
+
+    baseline_error = wmean(
+        cache["Error"],
+        w
+    )
+
+    aurc = aurc_exact(
+        cache, w
+    )
+
+    if baseline_error < 1:
+
+        oracle = (
+            baseline_error
+            + (1-baseline_error)
+            * np.log1p(-baseline_error)
+        )
+
+    else:
+
+        oracle = 1.0
+
+    result = {
+        "AUROC": auc,
+        "AUPRC": ap,
+        "Brier_Score": brier,
+        "Log_Loss": log_loss,
+        "ECE": ece_score(y, p, w),
+        "Observed_Prevalence": prevalence,
+        "Mean_Predicted_Probability": mean_probability,
+        "Mean_Prediction_Bias":
+            mean_probability - prevalence,
+        "Observed_Expected_Ratio":
+            safe_div(prevalence, mean_probability),
+        "Accuracy": wmean(predicted == y, w),
+        "Sensitivity": safe_div(tp, positive_weight),
+        "Specificity": safe_div(tn, negative_weight),
+        "PPV": safe_div(tp, tp + fp),
+        "NPV": safe_div(tn, tn + fn),
+        "F1": safe_div(2*tp, 2*tp + fp + fn),
+        "AURC": aurc,
+        "Excess_AURC": aurc - oracle,
+        "Baseline_Error": baseline_error
+    }
+
+    if full_calibration:
+
+        result["Calibration_Intercept"] = (
+            calibration_intercept(y, p, w)
+        )
+
+        result["Calibration_Slope"] = (
+            calibration_slope(y, p, w)
+        )
+
+    return result
+
+
+def conformal_metrics(y, code, w):
+
+    y = np.asarray(y, dtype=int)
+
+    code = np.asarray(code, dtype=int)
+
+    covered = (
+        ((y == 0) & np.isin(code, [1, 3]))
+        | ((y == 1) & np.isin(code, [2, 3]))
+    )
+
+    accepted = np.isin(
+        code, [1, 2]
+    )
+
+    deferred = ~accepted
+
+    error = (
+        ((y == 1) & (code == 1))
+        | ((y == 0) & (code == 2))
+    )
+
+    positive = y == 1
+    negative = y == 0
+
+    size = (
+        np.isin(code, [1, 3]).astype(int)
+        + np.isin(code, [2, 3]).astype(int)
+    )
+
+    refer_positive = code == 2
+
+    refer_deferred = (
+        refer_positive | deferred
+    )
+
+    return {
+        "Marginal_Coverage":
+            wmean(covered, w),
+
+        "Positive_Class_Coverage":
+            wmean(
+                covered[positive],
+                w[positive]
+            ),
+
+        "Negative_Class_Coverage":
+            wmean(
+                covered[negative],
+                w[negative]
+            ),
+
+        "Mean_Set_Size":
+            wmean(size, w),
+
+        "Singleton_Rate":
+            wmean(accepted, w),
+
+        "Deferral_Rate":
+            wmean(deferred, w),
+
+        "Ambiguous_Rate":
+            wmean(code == 3, w),
+
+        "Empty_Set_Rate":
+            wmean(code == 0, w),
+
+        "Selective_Risk":
+            wmean(
+                error[accepted],
+                w[accepted]
+            ),
+
+        "Selective_Accuracy":
+            wmean(
+                ~error[accepted],
+                w[accepted]
+            ),
+
+        "Positive_Missed_Rate":
+            wmean(
+                code[positive] == 1,
+                w[positive]
+            ),
+
+        "Positive_Deferral_Rate":
+            wmean(
+                deferred[positive],
+                w[positive]
+            ),
+
+        "Negative_Deferral_Rate":
+            wmean(
+                deferred[negative],
+                w[negative]
+            ),
+
+        "Positive_Only_Referral_Rate":
+            wmean(refer_positive, w),
+
+        "Positive_Only_Sensitivity":
+            wmean(
+                refer_positive[positive],
+                w[positive]
+            ),
+
+        "Positive_And_Deferred_Referral_Rate":
+            wmean(refer_deferred, w),
+
+        "Positive_And_Deferred_Sensitivity":
+            wmean(
+                refer_deferred[positive],
+                w[positive]
+            ),
+
+        "Positive_And_Deferred_Specificity":
+            wmean(
+                ~refer_deferred[negative],
+                w[negative]
+            )
+    }
+
+
+def referral_metrics(y, refer, w):
+
+    positive = y == 1
+    negative = y == 0
+
+    tp = w[
+        positive & refer
+    ].sum()
+
+    fp = w[
+        negative & refer
+    ].sum()
+
+    fn = w[
+        positive & ~refer
+    ].sum()
+
+    tn = w[
+        negative & ~refer
+    ].sum()
+
+    total = w.sum()
+
+    return {
+        "TP_Proportion": safe_div(tp, total),
+        "FP_Proportion": safe_div(fp, total),
+        "Referral_Rate":
+            safe_div(tp + fp, total),
+        "Sensitivity":
+            safe_div(tp, tp + fn),
+        "Specificity":
+            safe_div(tn, tn + fp),
+        "PPV":
+            safe_div(tp, tp + fp),
+        "Missed_Positive_Rate":
+            safe_div(fn, tp + fn)
+    }
+
+
+def net_benefit(y, refer, w, threshold):
+
+    metrics = referral_metrics(
+        y, refer, w
+    )
+
+    return (
+        metrics["TP_Proportion"]
+        - metrics["FP_Proportion"]
+        * threshold / (1-threshold)
+    )
+
+
+# ============================================================
+# 10. UNIT TESTS
+# ============================================================
+
+print("\n[5/12] Running statistical unit tests...")
+
+test_y = np.array([
+    0, 0, 1, 1, 0, 1
+])
+
+test_p = np.array([
+    0.1, 0.3, 0.8, 0.6, 0.3, 0.3
+])
+
+test_w = np.array([
+    1, 2, 3, 1, 0, 2
+], dtype=float)
+
+test_cache = make_probability_cache(
+    test_y,
+    test_p
+)
+
+test_auc, test_ap = fast_auc_ap(
+    test_cache,
+    test_w
+)
+
+check(
+    "Fast weighted AUROC matches sklearn",
+    np.isclose(
+        test_auc,
+        roc_auc_score(
+            test_y,
+            test_p,
+            sample_weight=test_w
+        ),
+        atol=1e-12
+    )
+)
+
+check(
+    "Fast weighted AUPRC matches sklearn",
+    np.isclose(
+        test_ap,
+        average_precision_score(
+            test_y,
+            test_p,
+            sample_weight=test_w
+        ),
+        atol=1e-12
+    )
+)
+
+check(
+    "Kish ESS unit test",
+    np.isclose(
+        kish_ess(np.ones(10)),
+        10
+    )
+)
+
+check(
+    "Holm adjustment unit test",
+    np.allclose(
+        holm_adjust([0.01, 0.04, 0.03]),
+        [0.03, 0.06, 0.06]
+    )
+)
+
+check(
+    "Perfect prediction AURC",
+    np.isclose(
+        aurc_exact(
+            make_probability_cache(
+                np.array([0, 1]),
+                np.array([0.1, 0.9])
+            ),
+            np.ones(2)
+        ),
+        0
+    )
+)
+
+test_code = np.array([
+    1, 3, 2, 3, 1, 2
+])
+
+test_conf = conformal_metrics(
+    test_y,
+    test_code,
+    test_w
+)
+
+check(
+    "Conformal perfect coverage test",
+    np.isclose(
+        test_conf["Marginal_Coverage"],
+        1
+    )
+)
+
+check(
+    "Conformal coverage identity",
+    np.isclose(
+        test_conf["Singleton_Rate"]
+        + test_conf["Deferral_Rate"],
+        1
+    )
+)
+
+check(
+    "Refer-none net benefit",
+    np.isclose(
+        net_benefit(
+            test_y,
+            np.zeros(len(test_y), dtype=bool),
+            test_w,
+            0.10
+        ),
+        0
+    )
+)
+
+check(
+    "Refer-all net benefit",
+    np.isclose(
+        net_benefit(
+            test_y,
+            np.ones(len(test_y), dtype=bool),
+            test_w,
+            0.10
+        ),
+        wmean(test_y, test_w)
+        - (1-wmean(test_y, test_w))
+        * 0.10 / 0.90
+    )
+)
+
+# ============================================================
+# 11. PREPARE INFERENCE CONFIGURATIONS
+# ============================================================
+
+# Primary:
+#   M2 and M4
+#   Unweighted calibration
+#   Common survey-weighted domain
+#
+# Secondary:
+#   All approved models
+#   All probability scenarios
+#   Model-specific weighting where different
+#
+# Conformal inference:
+#   Primary models
+#   Primary probability scenario
+#   Marginal and Mondrian
+#   Alpha = 0.05, 0.10, 0.20
+#
+# DCA inference:
+#   Primary models
+#   Primary probability scenario
+#   Fixed threshold grid
+#   Frozen conformal policies at alpha = 0.10
+
+PROBABILITY_TASKS = {}
+
+CONFORMAL_TASKS = {}
+
+DCA_TASKS = {}
+
+DCA_CACHE = {}
+
+for name, df in DATA.items():
+
+    y = df["Albuminuria"].to_numpy(int)
+
+    PROBABILITY_TASKS[name] = []
+    CONFORMAL_TASKS[name] = []
+    DCA_TASKS[name] = []
+
+    for mid in MODELS:
+
+        evaluations = [
+            "Common_Domain_Weighted"
+        ]
+
+        common = WEIGHTS[name][mid][
+            "Common_Domain_Weighted"
+        ]
+
+        specific = WEIGHTS[name][mid][
+            "Model_Specific_Weighted"
+        ]
+
+        if not np.array_equal(
+            common,
+            specific
+        ):
+
+            evaluations.append(
+                "Model_Specific_Weighted"
+            )
+
+        for scenario in SCENARIOS:
+
+            p = df[
+                f"{mid}__{scenario}"
+            ].to_numpy(float)
+
+            cache = make_probability_cache(
+                y, p
+            )
+
+            for evaluation in evaluations:
+
+                PROBABILITY_TASKS[name].append({
+                    "Model_ID": mid,
+                    "Scenario": scenario,
+                    "Evaluation": evaluation,
+                    "Cache": cache,
+                    "Full_Calibration":
+                        mid in PRIMARY_MODELS
+                        and scenario == PRIMARY_SCENARIO
+                })
+
+    primary_configs = configs.loc[
+        configs["Model_ID"].isin(PRIMARY_MODELS)
+        & configs["Probability_Scenario"].eq(
+            PRIMARY_SCENARIO
+        )
+    ]
+
+    for row in primary_configs.itertuples(
+        index=False
+    ):
+
+        col = (
+            f"{row.Configuration_ID}__Set_Code"
+        )
+
+        code = df[col].to_numpy(int)
+
+        p = df[
+            f"{row.Model_ID}__{PRIMARY_SCENARIO}"
+        ].to_numpy(float)
+
+        reproduced = (
+            (p <= row.Q0).astype(int)
+            + 2 * ((1-p) <= row.Q1).astype(int)
+        )
+
+        check(
+            f"{name}: frozen conformal reproduction "
+            f"{row.Configuration_ID}",
+            np.array_equal(
+                code,
+                reproduced
+            )
+        )
+
+        CONFORMAL_TASKS[name].append({
+            "Model_ID": row.Model_ID,
+            "Scenario": PRIMARY_SCENARIO,
+            "Evaluation": "Common_Domain_Weighted",
+            "Method": row.Method,
+            "Alpha": float(row.Alpha),
+            "Code": code
+        })
+
+    for mid in PRIMARY_MODELS:
+
+        p = df[
+            f"{mid}__{PRIMARY_SCENARIO}"
+        ].to_numpy(float)
+
+        for threshold in DCA_THRESHOLDS:
+
+            DCA_TASKS[name].append({
+                "Model_ID": mid,
+                "Policy": "Probability_Threshold",
+                "Threshold": float(threshold),
+                "Refer": p >= threshold
+            })
+
+        selected = primary_configs.loc[
+            primary_configs["Model_ID"].eq(mid)
+            & np.isclose(
+                primary_configs["Alpha"],
+                PRIMARY_ALPHA
+            )
+        ]
+
+        for row in selected.itertuples(
+            index=False
+        ):
+
+            code = df[
+                f"{row.Configuration_ID}__Set_Code"
+            ].to_numpy(int)
+
+            policies = {
+                f"{row.Method}_Positive_Only":
+                    code == 2,
+
+                f"{row.Method}_Positive_And_Deferred":
+                    code != 1
+            }
+
+            for policy, refer in policies.items():
+
+                for threshold in DCA_THRESHOLDS:
+
+                    DCA_TASKS[name].append({
+                        "Model_ID": mid,
+                        "Policy": policy,
+                        "Threshold": float(threshold),
+                        "Refer": refer
+                    })
+
+    # Standard DCA reference policies.
+
+    for threshold in DCA_THRESHOLDS:
+
+        DCA_TASKS[name].append({
+            "Model_ID": "Reference",
+            "Policy": "Refer_All",
+            "Threshold": float(threshold),
+            "Refer": np.ones(len(df), dtype=bool)
+        })
+
+        DCA_TASKS[name].append({
+            "Model_ID": "Reference",
+            "Policy": "Refer_None",
+            "Threshold": float(threshold),
+            "Refer": np.zeros(len(df), dtype=bool)
+        })
+
+    # Vectorized DCA calculations.
+
+    dca_matrix = np.column_stack([
+        task["Refer"]
+        for task in DCA_TASKS[name]
+    ]).astype(np.float64)
+
+    DCA_CACHE[name] = {
+        "TP_Matrix":
+            dca_matrix * y[:, None],
+
+        "FP_Matrix":
+            dca_matrix * (1-y)[:, None],
+
+        "Thresholds":
+            np.array([
+                task["Threshold"]
+                for task in DCA_TASKS[name]
+            ])
+    }
+
+    del dca_matrix
+
+# ============================================================
+# 12. INFERENCE ENGINE
+# ============================================================
+
+def evaluate_partition(name, replicate=None):
+
+    df = DATA[name]
+
+    y = df["Albuminuria"].to_numpy(int)
+
+    if replicate is None:
+
+        multiplier = np.ones(
+            len(df)
+        )
+
+    else:
+
+        multiplier = (
+            REPLICATE_FACTORS[name][replicate][
+                PARTICIPANT_PSU_INDEX[name]
+            ]
+        )
+
+    output = {}
+
+    # --------------------------------------------------------
+    # A. Probability performance
+    # --------------------------------------------------------
+
+    for task in PROBABILITY_TASKS[name]:
+
+        mid = task["Model_ID"]
+
+        scenario = task["Scenario"]
+
+        evaluation = task["Evaluation"]
+
+        w = (
+            WEIGHTS[name][mid][evaluation]
+            * multiplier
+        )
+
+        metrics = probability_metrics(
+            task["Cache"],
+            w,
+            full_calibration=task[
+                "Full_Calibration"
+            ]
+        )
+
+        for metric, value in metrics.items():
+
+            key = (
+                "Probability",
+                mid,
+                scenario,
+                evaluation,
+                "NA",
+                "NA",
+                "NA",
+                metric
+            )
+
+            output[key] = value
+
+    # --------------------------------------------------------
+    # B. Conformal and selective prediction
+    # --------------------------------------------------------
+
+    for task in CONFORMAL_TASKS[name]:
+
+        mid = task["Model_ID"]
+
+        w = (
+            WEIGHTS[name][mid][
+                "Common_Domain_Weighted"
+            ]
+            * multiplier
+        )
+
+        metrics = conformal_metrics(
+            y,
+            task["Code"],
+            w
+        )
+
+        for metric, value in metrics.items():
+
+            key = (
+                "Conformal",
+                mid,
+                task["Scenario"],
+                task["Evaluation"],
+                task["Method"],
+                f'{task["Alpha"]:.2f}',
+                "NA",
+                metric
+            )
+
+            output[key] = value
+
+    # --------------------------------------------------------
+    # C. Decision curve analysis
+    # --------------------------------------------------------
+
+    w = (
+        WEIGHTS[name]["M2"][
+            "Common_Domain_Weighted"
+        ]
+        * multiplier
+    )
+
+    total = w.sum()
+
+    cache = DCA_CACHE[name]
+
+    if total > 0:
+
+        tp = (
+            w @ cache["TP_Matrix"]
+        ) / total
+
+        fp = (
+            w @ cache["FP_Matrix"]
+        ) / total
+
+        prevalence = wmean(y, w)
+
+        threshold = cache["Thresholds"]
+
+        nb = (
+            tp - fp * threshold / (1-threshold)
+        )
+
+        sensitivity = np.divide(
+            tp,
+            prevalence,
+            out=np.full_like(tp, np.nan),
+            where=prevalence > 0
+        )
+
+        specificity = np.divide(
+            1-prevalence-fp,
+            1-prevalence,
+            out=np.full_like(fp, np.nan),
+            where=(1-prevalence) > 0
+        )
+
+        referral = tp + fp
+
+    else:
+
+        n = len(DCA_TASKS[name])
+
+        nb = np.full(n, np.nan)
+        sensitivity = np.full(n, np.nan)
+        specificity = np.full(n, np.nan)
+        referral = np.full(n, np.nan)
+
+    for i, task in enumerate(
+        DCA_TASKS[name]
+    ):
+
+        metrics = {
+            "Net_Benefit": nb[i]
+        }
+
+        if round(
+            task["Threshold"], 2
+        ) in REPORTING_THRESHOLDS:
+
+            metrics.update({
+                "Sensitivity": sensitivity[i],
+                "Specificity": specificity[i],
+                "Referral_Rate": referral[i]
+            })
+
+        for metric, value in metrics.items():
+
+            key = (
+                "DCA",
+                task["Model_ID"],
+                PRIMARY_SCENARIO,
+                "Common_Domain_Weighted",
+                task["Policy"],
+                "NA",
+                f'{task["Threshold"]:.2f}',
+                metric
+            )
+
+            output[key] = float(value)
+
+    return output
+
+
+# ============================================================
+# 13. POINT ESTIMATES
+# ============================================================
+
+print("\n[6/12] Computing original point estimates...")
+
+POINT_ESTIMATES = {}
+
+METRIC_KEYS = {}
+
+for name in DATA:
+
+    result = evaluate_partition(
+        name,
+        replicate=None
+    )
+
+    POINT_ESTIMATES[name] = result
+
+    METRIC_KEYS[name] = list(
+        result.keys()
+    )
+
+    print(
+        name,
+        "estimands:",
+        len(result)
+    )
+
+# ============================================================
+# 14. REPRODUCE PREVIOUS PRIMARY RESULTS
+# ============================================================
+
+reproduction_rows = []
+
+performance_report_path = verified(
+    c27c["Report_Path"],
+    c27c["Report_SHA256"]
+)
+
+previous_book = pd.ExcelFile(
+    performance_report_path
+)
+
+# Identify the performance sheet by its schema,
+# rather than assuming a particular sheet name.
+
+previous_performance = None
+
+for sheet in previous_book.sheet_names:
+
+    candidate = pd.read_excel(
+        previous_book,
+        sheet_name=sheet
+    )
+
+    required = {
+        "Model_ID",
+        "AUROC",
+        "Brier_Score"
+    }
+
+    if required.issubset(
+        candidate.columns
+    ):
+
+        if (
+            previous_performance is None
+            or len(candidate)
+            > len(previous_performance)
+        ):
+
+            previous_performance = candidate
+
+check(
+    "Previous performance table located",
+    previous_performance is not None
+)
+
+print(
+    "Previous performance columns:",
+    previous_performance.columns.tolist()
+)
+
+# Reproduce metrics independently against sklearn
+# for all original probability configurations.
+
+for name, tasks in PROBABILITY_TASKS.items():
+
+    for task in tasks:
+
+        mid = task["Model_ID"]
+
+        scenario = task["Scenario"]
+
+        evaluation = task["Evaluation"]
+
+        cache = task["Cache"]
+
+        y = cache["Y"]
+        p = cache["P"]
+
+        w = WEIGHTS[name][mid][evaluation]
+
+        key_base = (
+            "Probability",
+            mid,
+            scenario,
+            evaluation,
+            "NA",
+            "NA",
+            "NA"
+        )
+
+        expected = {
+            "AUROC": roc_auc_score(
+                y, p, sample_weight=w
+            ),
+
+            "AUPRC": average_precision_score(
+                y, p, sample_weight=w
+            ),
+
+            "Brier_Score": np.average(
+                (y-p)**2,
+                weights=w
+            )
+        }
+
+        for metric, value in expected.items():
+
+            actual = POINT_ESTIMATES[name][
+                key_base + (metric,)
+            ]
+
+            difference = abs(actual-value)
+
+            passed = difference <= 1e-10
+
+            reproduction_rows.append({
+                "Partition": name,
+                "Model_ID": mid,
+                "Scenario": scenario,
+                "Evaluation": evaluation,
+                "Metric": metric,
+                "Reference_Estimate": value,
+                "Reproduced_Estimate": actual,
+                "Absolute_Difference": difference,
+                "Passed": passed
+            })
+
+            check(
+                f"Metric reproduction {name} {mid} "
+                f"{scenario} {evaluation} {metric}",
+                passed,
+                difference
+            )
+
+metric_reproduction = pd.DataFrame(
+    reproduction_rows
+)
+
+# ============================================================
+# 15. BOOTSTRAP EXECUTION WITH RESUME
+# ============================================================
+
+print("\n[7/12] Running 2,000 bootstrap replications...")
+
+SOURCE_HASHES = {
+    "Historical_Predictions":
+        sha(historical_path),
+
+    "Historical_Conformal":
+        sha(historical_conformal_path),
+
+    "Temporal_Decisions":
+        sha(temporal_path),
+
+    "Historical_Design":
+        sha(historical_design_path),
+
+    "Temporal_Design":
+        sha(temporal_design_path),
+
+    "Conformal_Registry":
+        sha(conformal_registry_path),
+
+    "Final_Protocol":
+        sha(protocol_path)
+}
+
+BOOTSTRAP_RESULTS = {}
+
+bootstrap_execution_rows = []
+
+for name in DATA:
+
+    partition_dir = BOOT_DIR / name
+
+    partition_dir.mkdir(
+        exist_ok=True
+    )
+
+    keys = METRIC_KEYS[name]
+
+    sig = signature({
+        "Version": VERSION,
+        "Partition": name,
+        "Seed": SEED,
+        "N_Bootstrap": N_BOOTSTRAP,
+        "Source_Hashes": SOURCE_HASHES,
+        "Metric_Keys": keys,
+        "Replicate_Factors_SHA256": sha(
+            ARTIFACTS
+            / f"{name}_PSU_Replicate_Factors.npy"
+        ),
+        "Numpy_Version": np.__version__,
+        "Pandas_Version": pd.__version__
+    })
+
+    arrays = []
+
+    for start in range(
+        0,
+        N_BOOTSTRAP,
+        CHUNK_SIZE
+    ):
+
+        end = min(
+            start + CHUNK_SIZE,
+            N_BOOTSTRAP
+        )
+
+        chunk_path = (
+            partition_dir
+            / f"Bootstrap_{start:04d}_{end:04d}.npz"
+        )
+
+        meta_path = (
+            partition_dir
+            / f"Bootstrap_{start:04d}_{end:04d}.json"
+        )
+
+        cached = False
+
+        if (
+            RESUME
+            and chunk_path.exists()
+            and meta_path.exists()
+        ):
+
+            meta = read_json(
+                meta_path
+            )
+
+            cached = (
+                meta.get("Signature") == sig
+                and meta.get("SHA256")
+                == sha(chunk_path)
+            )
+
+        chunk_start = time.time()
+
+        if cached:
+
+            with np.load(
+                chunk_path,
+                allow_pickle=False
+            ) as saved:
+
+                values = saved[
+                    "Values"
+                ]
+
+                replicate_ids = saved[
+                    "Replicate_ID"
+                ]
+
+            check(
+                f"Cached bootstrap IDs: {name} {start}",
+                np.array_equal(
+                    replicate_ids,
+                    np.arange(start, end)
+                )
+            )
+
+            print(
+                f"{name}: resumed {start}-{end}"
+            )
+
+        else:
+
+            values = np.full(
+                (
+                    end-start,
+                    len(keys)
+                ),
+                np.nan,
+                dtype=np.float64
+            )
+
+            for r in range(start, end):
+
+                result = evaluate_partition(
+                    name,
+                    replicate=r
+                )
+
+                values[r-start, :] = [
+                    result[key]
+                    for key in keys
+                ]
+
+                if (
+                    (r+1) % 10 == 0
+                    or r+1 == end
+                ):
+
+                    print(
+                        f"{name}: "
+                        f"{r+1}/{N_BOOTSTRAP}",
+                        end="\r"
+                    )
+
+            tmp = chunk_path.with_suffix(
+                ".tmp.npz"
+            )
+
+            np.savez_compressed(
+                tmp,
+                Values=values,
+                Replicate_ID=np.arange(
+                    start, end
+                )
+            )
+
+            os.replace(
+                tmp,
+                chunk_path
+            )
+
+            write_json({
+                "Signature": sig,
+                "SHA256": sha(chunk_path),
+                "Start": start,
+                "End": end,
+                "Metrics": len(keys),
+                "Completed": True
+            }, meta_path)
+
+            print(
+                f"\n{name}: saved {start}-{end}"
+            )
+
+        check(
+            f"Bootstrap chunk shape {name} {start}",
+            values.shape
+            == (end-start, len(keys))
+        )
+
+        arrays.append(values)
+
+        bootstrap_execution_rows.append({
+            "Partition": name,
+            "Start": start,
+            "End": end,
+            "Replications": end-start,
+            "Resumed": cached,
+            "Execution_Seconds":
+                time.time()-chunk_start,
+            "SHA256": sha(chunk_path)
+        })
+
+    combined = np.vstack(
+        arrays
+    )
+
+    check(
+        f"{name}: all bootstrap replications",
+        combined.shape
+        == (
+            N_BOOTSTRAP,
+            len(keys)
+        )
+    )
+
+    BOOTSTRAP_RESULTS[name] = combined
+
+    np.save(
+        ARTIFACTS
+        / f"{name}_Bootstrap_Metrics.npy",
+        combined
+    )
+
+    key_table = pd.DataFrame(
+        keys,
+        columns=[
+            "Analysis",
+            "Model_ID",
+            "Scenario",
+            "Evaluation",
+            "Method_or_Policy",
+            "Alpha",
+            "Threshold",
+            "Metric"
+        ]
+    )
+
+    key_table.insert(
+        0,
+        "Metric_Index",
+        np.arange(len(keys))
+    )
+
+    key_table.to_csv(
+        ARTIFACTS
+        / f"{name}_Bootstrap_Metric_Index.csv",
+        index=False
+    )
+
+    gc.collect()
+
+bootstrap_execution = pd.DataFrame(
+    bootstrap_execution_rows
+)
+
+# ============================================================
+# 16. CONFIDENCE INTERVAL FUNCTIONS
+# ============================================================
+
+def bootstrap_ci(
+    point,
+    replicates,
+    null_value=None
+):
+
+    replicates = np.asarray(
+        replicates,
+        dtype=float
+    )
+
+    valid = replicates[
+        np.isfinite(replicates)
+    ]
+
+    n_valid = len(valid)
+
+    valid_fraction = (
+        n_valid / N_BOOTSTRAP
+    )
+
+    result = {
+        "Estimate": point,
+        "Valid_Bootstrap_N": n_valid,
+        "Valid_Bootstrap_Fraction":
+            valid_fraction,
+
+        "Reliable_Inference":
+            bool(
+                np.isfinite(point)
+                and valid_fraction
+                >= MIN_VALID_BOOTSTRAP_FRACTION
+            ),
+
+        "Bootstrap_Mean": np.nan,
+        "Bootstrap_Bias": np.nan,
+        "Bootstrap_SE": np.nan,
+        "CI_Lower": np.nan,
+        "CI_Upper": np.nan,
+        "CI_Width": np.nan,
+        "Centered_Bootstrap_P_Value": np.nan
+    }
+
+    if (
+        not np.isfinite(point)
+        or n_valid < 2
+    ):
+
+        return result
+
+    alpha = 1-CONFIDENCE_LEVEL
+
+    lower, upper = np.quantile(
+        valid,
+        [alpha/2, 1-alpha/2]
+    )
+
+    result.update({
+        "Bootstrap_Mean": valid.mean(),
+        "Bootstrap_Bias": valid.mean()-point,
+        "Bootstrap_SE": valid.std(ddof=1),
+        "CI_Lower": lower,
+        "CI_Upper": upper,
+        "CI_Width": upper-lower
+    })
+
+    if null_value is not None:
+
+        centered = valid-point
+
+        observed_distance = abs(
+            point-null_value
+        )
+
+        p = (
+            1
+            + np.sum(
+                np.abs(centered)
+                >= observed_distance
+            )
+        ) / (n_valid+1)
+
+        result[
+            "Centered_Bootstrap_P_Value"
+        ] = float(p)
+
+    return result
+
+
+def get_replicates(name, key):
+
+    idx = KEY_INDEX[name][key]
+
+    return BOOTSTRAP_RESULTS[name][
+        :, idx
+    ]
+
+
+KEY_INDEX = {
+    name: {
+        key: i
+        for i, key in enumerate(keys)
+    }
+
+    for name, keys in METRIC_KEYS.items()
+}
+
+# ============================================================
+# 17. CONFIDENCE INTERVALS FOR ALL ESTIMANDS
+# ============================================================
+
+print("\n[8/12] Calculating confidence intervals...")
+
+ci_rows = []
+
+for name in DATA:
+
+    for key in METRIC_KEYS[name]:
+
+        (
+            analysis,
+            mid,
+            scenario,
+            evaluation,
+            method,
+            alpha,
+            threshold,
+            metric
+        ) = key
+
+        point = POINT_ESTIMATES[name][key]
+
+        replicates = get_replicates(
+            name, key
+        )
+
+        ci_rows.append({
+            "Partition": name,
+            "Analysis": analysis,
+            "Model_ID": mid,
+            "Scenario": scenario,
+            "Evaluation": evaluation,
+            "Method_or_Policy": method,
+            "Alpha": alpha,
+            "Threshold": threshold,
+            "Metric": metric,
+            **bootstrap_ci(
+                point,
+                replicates
+            )
+        })
+
+all_ci = pd.DataFrame(
+    ci_rows
+)
+
+probability_ci = all_ci.loc[
+    all_ci["Analysis"].eq(
+        "Probability"
+    )
+].copy()
+
+conformal_ci = all_ci.loc[
+    all_ci["Analysis"].eq(
+        "Conformal"
+    )
+].copy()
+
+dca_ci = all_ci.loc[
+    all_ci["Analysis"].eq(
+        "DCA"
+    )
+].copy()
+
+primary_performance = probability_ci.loc[
+    probability_ci["Model_ID"].isin(
+        PRIMARY_MODELS
+    )
+    & probability_ci["Scenario"].eq(
+        PRIMARY_SCENARIO
+    )
+    & probability_ci["Evaluation"].eq(
+        "Common_Domain_Weighted"
+    )
+    & probability_ci["Metric"].isin([
+        "AUROC",
+        "AUPRC",
+        "Brier_Score",
+        "Log_Loss",
+        "ECE",
+        "Calibration_Intercept",
+        "Calibration_Slope",
+        "AURC",
+        "Excess_AURC"
+    ])
+].copy()
+
+primary_conformal = conformal_ci.loc[
+    conformal_ci["Alpha"].eq("0.10")
+].copy()
+
+primary_dca = dca_ci.loc[
+    dca_ci["Metric"].eq("Net_Benefit")
+].copy()
+
+# ============================================================
+# 18. PAIRED MODEL COMPARISONS
+# ============================================================
+
+print("\n[9/12] Performing paired model comparisons...")
+
+# Positive AUROC/AUPRC differences favor M4.
+# Negative Brier/Log Loss/ECE/AURC differences favor M4.
+#
+# Difference = M4 - M2
+#
+# Both models use the same bootstrap replicates.
+
+paired_rows = []
+
+paired_metrics = [
+    "AUROC",
+    "AUPRC",
+    "Brier_Score",
+    "Log_Loss",
+    "ECE",
+    "AURC",
+    "Excess_AURC"
+]
+
+for name in DATA:
+
+    for scenario in SCENARIOS:
+
+        for metric in paired_metrics:
+
+            key_m2 = (
+                "Probability",
+                "M2",
+                scenario,
+                "Common_Domain_Weighted",
+                "NA",
+                "NA",
+                "NA",
+                metric
+            )
+
+            key_m4 = (
+                "Probability",
+                "M4",
+                scenario,
+                "Common_Domain_Weighted",
+                "NA",
+                "NA",
+                "NA",
+                metric
+            )
+
+            point_m2 = POINT_ESTIMATES[name][
+                key_m2
+            ]
+
+            point_m4 = POINT_ESTIMATES[name][
+                key_m4
+            ]
+
+            delta = point_m4-point_m2
+
+            replicates = (
+                get_replicates(name, key_m4)
+                - get_replicates(name, key_m2)
+            )
+
+            primary = (
+                name == "Temporal_Test"
+                and scenario == PRIMARY_SCENARIO
+                and metric in [
+                    "AUROC",
+                    "Brier_Score"
+                ]
+            )
+
+            paired_rows.append({
+                "Partition": name,
+                "Scenario": scenario,
+                "Evaluation":
+                    "Common_Domain_Weighted",
+
+                "Comparison": "M4_minus_M2",
+                "Metric": metric,
+                "M2_Estimate": point_m2,
+                "M4_Estimate": point_m4,
+                "Primary_Hypothesis": primary,
+
+                "Favorable_Direction":
+                    "Positive"
+                    if metric in ["AUROC", "AUPRC"]
+                    else "Negative",
+
+                **bootstrap_ci(
+                    delta,
+                    replicates,
+                    null_value=0.0
+                )
+            })
+
+paired_comparisons = pd.DataFrame(
+    paired_rows
+)
+
+paired_comparisons[
+    "Holm_Adjusted_P_Value"
+] = np.nan
+
+primary_mask = paired_comparisons[
+    "Primary_Hypothesis"
+]
+
+check(
+    "Exactly two primary hypotheses",
+    int(primary_mask.sum()) == 2
+)
+
+primary_p = paired_comparisons.loc[
+    primary_mask,
+    "Centered_Bootstrap_P_Value"
+].to_numpy(float)
+
+primary_reliable = paired_comparisons.loc[
+    primary_mask,
+    "Reliable_Inference"
+].all()
+
+if (
+    primary_reliable
+    and np.isfinite(primary_p).all()
+):
+
+    paired_comparisons.loc[
+        primary_mask,
+        "Holm_Adjusted_P_Value"
+    ] = holm_adjust(primary_p)
+
+paired_comparisons[
+    "Primary_Significant_After_Holm"
+] = (
+    paired_comparisons[
+        "Holm_Adjusted_P_Value"
+    ].lt(0.05)
+    & paired_comparisons[
+        "Reliable_Inference"
+    ]
+)
+
+paired_comparisons[
+    "CI_Excludes_Zero"
+] = (
+    paired_comparisons["CI_Lower"].gt(0)
+    | paired_comparisons["CI_Upper"].lt(0)
+)
+
+primary_paired = paired_comparisons.loc[
+    primary_mask
+].copy()
+
+display(primary_paired)
+
+# ============================================================
+# 19. INDEPENDENT TEMPORAL DRIFT COMPARISONS
+# ============================================================
+
+# Difference = Temporal - Historical.
+#
+# Historical and temporal bootstrap samples
+# are generated independently.
+#
+# Inference is conditional on the frozen models,
+# calibrators and conformal thresholds.
+#
+# Historical conformal coverage is in-sample
+# calibration coverage, not independent coverage.
+
+drift_rows = []
+
+historical_keys = set(
+    METRIC_KEYS["Historical_Assessment"]
+)
+
+temporal_keys = set(
+    METRIC_KEYS["Temporal_Test"]
+)
+
+common_keys = (
+    historical_keys
+    & temporal_keys
+)
+
+for key in sorted(common_keys):
+
+    (
+        analysis,
+        mid,
+        scenario,
+        evaluation,
+        method,
+        alpha,
+        threshold,
+        metric
+    ) = key
+
+    if evaluation != "Common_Domain_Weighted":
+        continue
+
+    if mid not in PRIMARY_MODELS:
+        continue
+
+    if scenario != PRIMARY_SCENARIO:
+        continue
+
+    h = POINT_ESTIMATES[
+        "Historical_Assessment"
+    ][key]
+
+    t = POINT_ESTIMATES[
+        "Temporal_Test"
+    ][key]
+
+    delta = t-h
+
+    replicate_delta = (
+        get_replicates(
+            "Temporal_Test", key
+        )
+        - get_replicates(
+            "Historical_Assessment", key
+        )
+    )
+
+    drift_rows.append({
+        "Analysis": analysis,
+        "Model_ID": mid,
+        "Scenario": scenario,
+        "Evaluation": evaluation,
+        "Method_or_Policy": method,
+        "Alpha": alpha,
+        "Threshold": threshold,
+        "Metric": metric,
+        "Historical_Estimate": h,
+        "Temporal_Estimate": t,
+        "Comparison": "Temporal_minus_Historical",
+        "Exploratory": True,
+
+        "Historical_Conformal_In_Sample":
+            analysis == "Conformal",
+
+        **bootstrap_ci(
+            delta,
+            replicate_delta,
+            null_value=0.0
+        )
+    })
+
+temporal_drift = pd.DataFrame(
+    drift_rows
+)
+
+primary_drift = temporal_drift.loc[
+    temporal_drift["Analysis"].eq(
+        "Probability"
+    )
+    & temporal_drift["Metric"].isin([
+        "AUROC",
+        "AUPRC",
+        "Brier_Score",
+        "ECE",
+        "AURC"
+    ])
+].copy()
+
+# ============================================================
+# 20. MARGINAL VS MONDRIAN COMPARISONS
+# ============================================================
+
+conformal_comparison_rows = []
+
+comparison_metrics = [
+    "Marginal_Coverage",
+    "Positive_Class_Coverage",
+    "Negative_Class_Coverage",
+    "Deferral_Rate",
+    "Singleton_Rate",
+    "Selective_Risk",
+    "Positive_Missed_Rate",
+    "Positive_And_Deferred_Referral_Rate",
+    "Positive_And_Deferred_Sensitivity"
+]
+
+for name in DATA:
+
+    for mid in PRIMARY_MODELS:
+
+        for alpha in ALPHA_LEVELS:
+
+            for metric in comparison_metrics:
+
+                key_marginal = (
+                    "Conformal",
+                    mid,
+                    PRIMARY_SCENARIO,
+                    "Common_Domain_Weighted",
+                    "Marginal",
+                    f"{alpha:.2f}",
+                    "NA",
+                    metric
+                )
+
+                key_mondrian = (
+                    "Conformal",
+                    mid,
+                    PRIMARY_SCENARIO,
+                    "Common_Domain_Weighted",
+                    "Mondrian",
+                    f"{alpha:.2f}",
+                    "NA",
+                    metric
+                )
+
+                marginal = POINT_ESTIMATES[name][
+                    key_marginal
+                ]
+
+                mondrian = POINT_ESTIMATES[name][
+                    key_mondrian
+                ]
+
+                delta = mondrian-marginal
+
+                replicate_delta = (
+                    get_replicates(
+                        name,
+                        key_mondrian
+                    )
+                    - get_replicates(
+                        name,
+                        key_marginal
+                    )
+                )
+
+                conformal_comparison_rows.append({
+                    "Partition": name,
+                    "Model_ID": mid,
+                    "Alpha": alpha,
+                    "Metric": metric,
+                    "Marginal_Estimate": marginal,
+                    "Mondrian_Estimate": mondrian,
+                    "Comparison":
+                        "Mondrian_minus_Marginal",
+                    "Exploratory": True,
+
+                    **bootstrap_ci(
+                        delta,
+                        replicate_delta,
+                        null_value=0.0
+                    )
+                })
+
+conformal_comparisons = pd.DataFrame(
+    conformal_comparison_rows
+)
+
+# ============================================================
+# 21. COVERAGE TARGET ASSESSMENT
+# ============================================================
+
+coverage_target_rows = []
+
+for row in conformal_ci.itertuples(
+    index=False
+):
+
+    if row.Partition != "Temporal_Test":
+        continue
+
+    if row.Metric not in [
+        "Marginal_Coverage",
+        "Positive_Class_Coverage",
+        "Negative_Class_Coverage"
+    ]:
+        continue
+
+    alpha = float(row.Alpha)
+
+    target = 1-alpha
+
+    if (
+        row.Method_or_Policy == "Marginal"
+        and row.Metric != "Marginal_Coverage"
+    ):
+
+        interpretation = (
+            "Class-specific diagnostic; "
+            "not a marginal conformal guarantee"
+        )
+
+    elif not row.Reliable_Inference:
+
+        interpretation = "Insufficient valid replicates"
+
+    elif row.CI_Lower >= target:
+
+        interpretation = (
+            "CI entirely at or above nominal target"
+        )
+
+    elif row.CI_Upper < target:
+
+        interpretation = (
+            "CI entirely below nominal target"
+        )
+
+    else:
+
+        interpretation = (
+            "CI overlaps nominal target"
+        )
+
+    coverage_target_rows.append({
+        "Model_ID": row.Model_ID,
+        "Method": row.Method_or_Policy,
+        "Alpha": alpha,
+        "Metric": row.Metric,
+        "Nominal_Target": target,
+        "Observed_Coverage": row.Estimate,
+        "Coverage_Gap": row.Estimate-target,
+        "CI_Lower": row.CI_Lower,
+        "CI_Upper": row.CI_Upper,
+        "Reliable_Inference":
+            row.Reliable_Inference,
+        "Interpretation": interpretation,
+        "Formal_Conformal_Guarantee_Established":
+            False
+    })
+
+coverage_target = pd.DataFrame(
+    coverage_target_rows
+)
+
+# ============================================================
+# 22. PAIRED DCA COMPARISONS
+# ============================================================
+
+dca_comparison_rows = []
+
+for name in DATA:
+
+    for threshold in DCA_THRESHOLDS:
+
+        threshold_string = (
+            f"{threshold:.2f}"
+        )
+
+        def dca_key(mid, policy):
+
+            return (
+                "DCA",
+                mid,
+                PRIMARY_SCENARIO,
+                "Common_Domain_Weighted",
+                policy,
+                "NA",
+                threshold_string,
+                "Net_Benefit"
+            )
+
+        comparisons = []
+
+        # M4 versus M2 using the same probability
+        # threshold and common evaluation domain.
+
+        comparisons.append((
+            "M4_vs_M2_Probability",
+            dca_key(
+                "M4",
+                "Probability_Threshold"
+            ),
+            dca_key(
+                "M2",
+                "Probability_Threshold"
+            )
+        ))
+
+        for mid in PRIMARY_MODELS:
+
+            probability_key = dca_key(
+                mid,
+                "Probability_Threshold"
+            )
+
+            for policy in [
+                "Marginal_Positive_And_Deferred",
+                "Mondrian_Positive_And_Deferred"
+            ]:
+
+                comparisons.append((
+                    f"{mid}_{policy}_vs_Probability",
+                    dca_key(mid, policy),
+                    probability_key
+                ))
+
+            for reference in [
+                "Refer_All",
+                "Refer_None"
+            ]:
+
+                comparisons.append((
+                    f"{mid}_Probability_vs_{reference}",
+                    probability_key,
+                    dca_key(
+                        "Reference",
+                        reference
+                    )
+                ))
+
+            comparisons.append((
+                f"{mid}_Mondrian_vs_Marginal",
+                dca_key(
+                    mid,
+                    "Mondrian_Positive_And_Deferred"
+                ),
+                dca_key(
+                    mid,
+                    "Marginal_Positive_And_Deferred"
+                )
+            ))
+
+        for label, key_a, key_b in comparisons:
+
+            point_a = POINT_ESTIMATES[name][
+                key_a
+            ]
+
+            point_b = POINT_ESTIMATES[name][
+                key_b
+            ]
+
+            delta = point_a-point_b
+
+            replicate_delta = (
+                get_replicates(name, key_a)
+                - get_replicates(name, key_b)
+            )
+
+            dca_comparison_rows.append({
+                "Partition": name,
+                "Comparison": label,
+                "Threshold": threshold,
+                "First_Policy_NB": point_a,
+                "Second_Policy_NB": point_b,
+                "Exploratory": True,
+
+                **bootstrap_ci(
+                    delta,
+                    replicate_delta,
+                    null_value=0.0
+                )
+            })
+
+dca_comparisons = pd.DataFrame(
+    dca_comparison_rows
+)
+
+dca_comparisons[
+    "CI_Excludes_Zero"
+] = (
+    dca_comparisons["CI_Lower"].gt(0)
+    | dca_comparisons["CI_Upper"].lt(0)
+)
+
+# ============================================================
+# 23. SIMULTANEOUS DCA CONFIDENCE BANDS
+# ============================================================
+
+# Pointwise intervals do not provide simultaneous
+# 95% coverage over the entire threshold grid.
+#
+# Exploratory simultaneous bands are constructed
+# using the bootstrap maximum absolute standardized
+# deviation over the prespecified threshold grid.
+
+simultaneous_rows = []
+
+for name in DATA:
+
+    for mid in PRIMARY_MODELS:
+
+        for policy in [
+            "Probability_Threshold",
+            "Marginal_Positive_And_Deferred",
+            "Mondrian_Positive_And_Deferred"
+        ]:
+
+            keys = [
+                (
+                    "DCA",
+                    mid,
+                    PRIMARY_SCENARIO,
+                    "Common_Domain_Weighted",
+                    policy,
+                    "NA",
+                    f"{threshold:.2f}",
+                    "Net_Benefit"
+                )
+
+                for threshold in DCA_THRESHOLDS
+            ]
+
+            point = np.array([
+                POINT_ESTIMATES[name][key]
+                for key in keys
+            ])
+
+            boot = np.column_stack([
+                get_replicates(name, key)
+                for key in keys
+            ])
+
+            valid_rows = np.isfinite(
+                boot
+            ).all(axis=1)
+
+            valid_boot = boot[valid_rows]
+
+            if len(valid_boot) < 2:
+                continue
+
+            se = valid_boot.std(
+                axis=0,
+                ddof=1
+            )
+
+            nonzero = se > 1e-12
+
+            if not nonzero.any():
+                continue
+
+            standardized = np.abs(
+                (
+                    valid_boot[:, nonzero]
+                    - point[nonzero]
+                )
+                / se[nonzero]
+            )
+
+            maximum = standardized.max(
+                axis=1
+            )
+
+            critical = np.quantile(
+                maximum,
+                CONFIDENCE_LEVEL
+            )
+
+            lower = point-critical*se
+
+            upper = point+critical*se
+
+            for j, threshold in enumerate(
+                DCA_THRESHOLDS
+            ):
+
+                simultaneous_rows.append({
+                    "Partition": name,
+                    "Model_ID": mid,
+                    "Policy": policy,
+                    "Threshold": threshold,
+                    "Net_Benefit": point[j],
+                    "Bootstrap_SE": se[j],
+                    "Simultaneous_Lower": lower[j],
+                    "Simultaneous_Upper": upper[j],
+                    "Critical_Value": critical,
+                    "Valid_Bootstrap_N":
+                        len(valid_boot),
+                    "Reliable_Band":
+                        len(valid_boot)
+                        >= N_BOOTSTRAP
+                        * MIN_VALID_BOOTSTRAP_FRACTION,
+                    "Exploratory": True
+                })
+
+simultaneous_dca = pd.DataFrame(
+    simultaneous_rows
+)
+
+# ============================================================
+# 24. BOOTSTRAP STABILITY DIAGNOSTICS
+# ============================================================
+
+stability_rows = []
+
+for name in DATA:
+
+    for mid in PRIMARY_MODELS:
+
+        for metric in [
+            "AUROC",
+            "Brier_Score",
+            "AUPRC",
+            "AURC"
+        ]:
+
+            key = (
+                "Probability",
+                mid,
+                PRIMARY_SCENARIO,
+                "Common_Domain_Weighted",
+                "NA",
+                "NA",
+                "NA",
+                metric
+            )
+
+            reps = get_replicates(
+                name,
+                key
+            )
+
+            for n in [
+                250,
+                500,
+                1000,
+                1500,
+                2000
+            ]:
+
+                subset = reps[:n]
+
+                subset = subset[
+                    np.isfinite(subset)
+                ]
+
+                if len(subset) < 2:
+                    continue
+
+                lo, hi = np.quantile(
+                    subset,
+                    [0.025, 0.975]
+                )
+
+                stability_rows.append({
+                    "Partition": name,
+                    "Model_ID": mid,
+                    "Metric": metric,
+                    "Replications_Used": n,
+                    "Valid_Replications":
+                        len(subset),
+                    "Bootstrap_SE":
+                        subset.std(ddof=1),
+                    "CI_Lower": lo,
+                    "CI_Upper": hi,
+                    "CI_Width": hi-lo
+                })
+
+bootstrap_stability = pd.DataFrame(
+    stability_rows
+)
+
+# ============================================================
+# 25. PUBLICATION FIGURES
+# ============================================================
+
+print("\n[10/12] Generating publication figures...")
+
+plt.rcParams.update({
+    "font.family": "DejaVu Sans",
+    "font.size": 11,
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "savefig.dpi": 300
+})
+
+figure_rows = []
+
+
+def save_figure(fig, name):
+
+    png = FIGURES / f"{name}.png"
+
+    pdf = FIGURES / f"{name}.pdf"
+
+    fig.savefig(
+        png,
+        dpi=300,
+        bbox_inches="tight"
+    )
+
+    fig.savefig(
+        pdf,
+        bbox_inches="tight"
+    )
+
+    figure_rows.append({
+        "Figure": name,
+        "PNG_Path": relative(png),
+        "PDF_Path": relative(pdf),
+        "PNG_SHA256": sha(png),
+        "PDF_SHA256": sha(pdf)
+    })
+
+    plt.show()
+
+    plt.close(fig)
+
+
+def forest_plot(
+    table,
+    label_column,
+    title,
+    xlabel,
+    filename,
+    reference=None
+):
+
+    plot = table.loc[
+        table["Reliable_Inference"]
+        & table["Estimate"].notna()
+        & table["CI_Lower"].notna()
+        & table["CI_Upper"].notna()
+    ].copy()
+
+    if plot.empty:
+        return
+
+    plot = plot.reset_index(
+        drop=True
+    )
+
+    positions = np.arange(
+        len(plot)
+    )
+
+    fig, ax = plt.subplots(
+        figsize=(
+            9,
+            max(3.5, 0.48*len(plot)+1.5)
+        )
+    )
+
+    ax.hlines(
+        positions,
+        plot["CI_Lower"],
+        plot["CI_Upper"],
+        linewidth=1.8
+    )
+
+    ax.scatter(
+        plot["Estimate"],
+        positions,
+        s=45,
+        zorder=3
+    )
+
+    if reference is not None:
+
+        ax.axvline(
+            reference,
+            linestyle="--",
+            color="black",
+            linewidth=1
+        )
+
+    ax.set_yticks(
+        positions,
+        plot[label_column]
+    )
+
+    ax.invert_yaxis()
+
+    ax.set_xlabel(xlabel)
+
+    ax.set_title(title)
+
+    save_figure(fig, filename)
+
+
+# Figure 1 — Temporal AUROC
+
+plot = probability_ci.loc[
+    probability_ci["Partition"].eq(
+        "Temporal_Test"
+    )
+    & probability_ci["Scenario"].eq(
+        PRIMARY_SCENARIO
+    )
+    & probability_ci["Evaluation"].eq(
+        "Common_Domain_Weighted"
+    )
+    & probability_ci["Metric"].eq("AUROC")
+].sort_values(
+    "Estimate",
+    ascending=False
+)
+
+forest_plot(
+    plot,
+    "Model_ID",
+    "Independent temporal discrimination",
+    "AUROC with 95% survey-bootstrap CI",
+    "Fig01_Temporal_AUROC",
+    reference=0.5
+)
+
+# Figure 2 — Temporal Brier score
+
+plot = probability_ci.loc[
+    probability_ci["Partition"].eq(
+        "Temporal_Test"
+    )
+    & probability_ci["Scenario"].eq(
+        PRIMARY_SCENARIO
+    )
+    & probability_ci["Evaluation"].eq(
+        "Common_Domain_Weighted"
+    )
+    & probability_ci["Metric"].eq(
+        "Brier_Score"
+    )
+].sort_values("Estimate")
+
+forest_plot(
+    plot,
+    "Model_ID",
+    "Independent temporal probabilistic performance",
+    "Brier score with 95% survey-bootstrap CI",
+    "Fig02_Temporal_Brier"
+)
+
+# Figures 3–4 — Primary paired differences
+
+for metric in [
+    "AUROC",
+    "Brier_Score"
+]:
+
+    plot = primary_paired.loc[
+        primary_paired["Metric"].eq(metric)
+    ].copy()
+
+    forest_plot(
+        plot,
+        "Comparison",
+        f"Primary paired comparison: {metric}",
+        f"Difference in {metric} (M4 minus M2)",
+        f"Primary_Paired_{metric}",
+        reference=0
+    )
+
+# Figures 5–6 — Temporal changes
+
+for metric in [
+    "AUROC",
+    "Brier_Score"
+]:
+
+    plot = primary_drift.loc[
+        primary_drift["Metric"].eq(metric)
+    ]
+
+    forest_plot(
+        plot,
+        "Model_ID",
+        f"Temporal change in {metric}",
+        "Temporal minus historical estimate",
+        f"Temporal_Drift_{metric}",
+        reference=0
+    )
+
+# Figures 7–9 — Conformal coverage
+
+for metric in [
+    "Marginal_Coverage",
+    "Positive_Class_Coverage",
+    "Negative_Class_Coverage"
+]:
+
+    plot = primary_conformal.loc[
+        primary_conformal["Partition"].eq(
+            "Temporal_Test"
+        )
+        & primary_conformal["Metric"].eq(
+            metric
+        )
+    ].copy()
+
+    plot["Label"] = (
+        plot["Model_ID"]
+        + " | "
+        + plot["Method_or_Policy"]
+    )
+
+    forest_plot(
+        plot,
+        "Label",
+        metric.replace("_", " "),
+        "Coverage with 95% survey-bootstrap CI",
+        f"Conformal_{metric}",
+        reference=0.90
+    )
+
+# Figure 10 — Deferral rates
+
+plot = primary_conformal.loc[
+    primary_conformal["Partition"].eq(
+        "Temporal_Test"
+    )
+    & primary_conformal["Metric"].eq(
+        "Deferral_Rate"
+    )
+].copy()
+
+plot["Label"] = (
+    plot["Model_ID"]
+    + " | "
+    + plot["Method_or_Policy"]
+)
+
+forest_plot(
+    plot,
+    "Label",
+    "Temporal deferral rates",
+    "Deferral rate with 95% CI",
+    "Fig10_Deferral_Rates"
+)
+
+# Figure 11 — Selective risk
+
+plot = primary_conformal.loc[
+    primary_conformal["Partition"].eq(
+        "Temporal_Test"
+    )
+    & primary_conformal["Metric"].eq(
+        "Selective_Risk"
+    )
+].copy()
+
+plot["Label"] = (
+    plot["Model_ID"]
+    + " | "
+    + plot["Method_or_Policy"]
+)
+
+forest_plot(
+    plot,
+    "Label",
+    "Error among accepted predictions",
+    "Selective risk with 95% CI",
+    "Fig11_Selective_Risk"
+)
+
+# Figure 12 — AURC
+
+plot = primary_performance.loc[
+    primary_performance["Partition"].eq(
+        "Temporal_Test"
+    )
+    & primary_performance["Metric"].eq(
+        "AURC"
+    )
+]
+
+forest_plot(
+    plot,
+    "Model_ID",
+    "Area under the risk-coverage curve",
+    "AURC with 95% CI",
+    "Fig12_AURC"
+)
+
+# Figures 13–14 — DCA with pointwise confidence bands
+
+for mid in PRIMARY_MODELS:
+
+    fig, ax = plt.subplots(
+        figsize=(9, 6)
+    )
+
+    selected = primary_dca.loc[
+        primary_dca["Partition"].eq(
+            "Temporal_Test"
+        )
+        & primary_dca["Model_ID"].eq(mid)
+        & primary_dca["Reliable_Inference"]
+    ]
+
+    for policy in [
+        "Probability_Threshold",
+        "Marginal_Positive_And_Deferred",
+        "Mondrian_Positive_And_Deferred"
+    ]:
+
+        plot = selected.loc[
+            selected["Method_or_Policy"].eq(
+                policy
+            )
+        ].copy()
+
+        plot["Threshold"] = (
+            plot["Threshold"].astype(float)
+        )
+
+        plot = plot.sort_values(
+            "Threshold"
+        )
+
+        x = plot["Threshold"].to_numpy(float)
+
+        estimate = plot["Estimate"].to_numpy(float)
+
+        lower = plot["CI_Lower"].to_numpy(float)
+
+        upper = plot["CI_Upper"].to_numpy(float)
+
+        line, = ax.plot(
+            x,
+            estimate,
+            label=policy.replace("_", " ")
+        )
+
+        ax.fill_between(
+            x,
+            lower,
+            upper,
+            color=line.get_color(),
+            alpha=0.15
+        )
+
+    refer_all = primary_dca.loc[
+        primary_dca["Partition"].eq(
+            "Temporal_Test"
+        )
+        & primary_dca["Method_or_Policy"].eq(
+            "Refer_All"
+        )
+    ].copy()
+
+    refer_all["Threshold"] = (
+        refer_all["Threshold"].astype(float)
+    )
+
+    refer_all = refer_all.sort_values(
+        "Threshold"
+    )
+
+    ax.plot(
+        refer_all["Threshold"],
+        refer_all["Estimate"],
+        linestyle="--",
+        color="gray",
+        label="Refer all"
+    )
+
+    ax.axhline(
+        0,
+        linestyle=":",
+        color="black",
+        label="Refer none"
+    )
+
+    ax.set_xlabel(
+        "Threshold probability"
+    )
+
+    ax.set_ylabel(
+        "Net benefit"
+    )
+
+    ax.set_title(
+        f"{mid}: decision curve analysis"
+    )
+
+    ax.legend(
+        fontsize=8
+    )
+
+    save_figure(
+        fig,
+        f"DCA_Pointwise_CI_{mid}"
+    )
+
+# Figure 15 — Paired DCA difference
+
+plot = dca_comparisons.loc[
+    dca_comparisons["Partition"].eq(
+        "Temporal_Test"
+    )
+    & dca_comparisons["Comparison"].eq(
+        "M4_vs_M2_Probability"
+    )
+    & dca_comparisons["Reliable_Inference"]
+].sort_values("Threshold")
+
+fig, ax = plt.subplots(
+    figsize=(9, 6)
+)
+
+ax.plot(
+    plot["Threshold"],
+    plot["Estimate"]
+)
+
+ax.fill_between(
+    plot["Threshold"].to_numpy(float),
+    plot["CI_Lower"].to_numpy(float),
+    plot["CI_Upper"].to_numpy(float),
+    alpha=0.2
+)
+
+ax.axhline(
+    0,
+    linestyle="--",
+    color="black"
+)
+
+ax.set_xlabel(
+    "Threshold probability"
+)
+
+ax.set_ylabel(
+    "Net benefit difference: M4 minus M2"
+)
+
+ax.set_title(
+    "Paired temporal decision utility comparison"
+)
+
+save_figure(
+    fig,
+    "Fig15_Paired_DCA_Difference"
+)
+
+# Figures 16–17 — Simultaneous DCA bands
+
+for mid in PRIMARY_MODELS:
+
+    fig, ax = plt.subplots(
+        figsize=(9, 6)
+    )
+
+    selected = simultaneous_dca.loc[
+        simultaneous_dca["Partition"].eq(
+            "Temporal_Test"
+        )
+        & simultaneous_dca["Model_ID"].eq(mid)
+        & simultaneous_dca["Reliable_Band"]
+    ]
+
+    for policy, plot in selected.groupby(
+        "Policy"
+    ):
+
+        plot = plot.sort_values(
+            "Threshold"
+        )
+
+        line, = ax.plot(
+            plot["Threshold"],
+            plot["Net_Benefit"],
+            label=policy.replace("_", " ")
+        )
+
+        ax.fill_between(
+            plot["Threshold"].to_numpy(float),
+            plot["Simultaneous_Lower"].to_numpy(float),
+            plot["Simultaneous_Upper"].to_numpy(float),
+            color=line.get_color(),
+            alpha=0.15
+        )
+
+    ax.axhline(
+        0,
+        linestyle="--",
+        color="black"
+    )
+
+    ax.set_xlabel(
+        "Threshold probability"
+    )
+
+    ax.set_ylabel(
+        "Net benefit"
+    )
+
+    ax.set_title(
+        f"{mid}: simultaneous 95% DCA bands"
+    )
+
+    ax.legend(
+        fontsize=8
+    )
+
+    save_figure(
+        fig,
+        f"DCA_Simultaneous_Bands_{mid}"
+    )
+
+# Figure 18 — Bootstrap convergence
+
+plot = bootstrap_stability.loc[
+    bootstrap_stability["Partition"].eq(
+        "Temporal_Test"
+    )
+    & bootstrap_stability["Metric"].eq(
+        "AUROC"
+    )
+]
+
+fig, ax = plt.subplots(
+    figsize=(8, 5)
+)
+
+for mid, table in plot.groupby(
+    "Model_ID"
+):
+
+    ax.plot(
+        table["Replications_Used"],
+        table["Bootstrap_SE"],
+        marker="o",
+        label=mid
+    )
+
+ax.set_xlabel(
+    "Bootstrap replications"
+)
+
+ax.set_ylabel(
+    "Estimated standard error"
+)
+
+ax.set_title(
+    "Bootstrap convergence for temporal AUROC"
+)
+
+ax.legend()
+
+save_figure(
+    fig,
+    "Fig18_Bootstrap_Convergence"
+)
+
+figure_registry = pd.DataFrame(
+    figure_rows
+)
+
+# ============================================================
+# 26. FINAL INTEGRITY CHECKS
+# ============================================================
+
+print("\n[11/12] Running final integrity checks...")
+
+check(
+    "All frozen artifacts verified",
+    len(frozen_audit)
+    == len(manifest["Artifacts"])
+)
+
+check(
+    "All metric reproduction checks passed",
+    metric_reproduction["Passed"].all()
+)
+
+check(
+    "All primary hypothesis CIs reliable",
+    primary_paired["Reliable_Inference"].all()
+)
+
+check(
+    "All primary Holm-adjusted p-values available",
+    primary_paired[
+        "Holm_Adjusted_P_Value"
+    ].notna().all()
+)
+
+check(
+    "Valid primary adjusted p-values",
+    primary_paired[
+        "Holm_Adjusted_P_Value"
+    ].between(0, 1).all()
+)
+
+valid_ci = all_ci.loc[
+    all_ci["CI_Lower"].notna()
+    & all_ci["CI_Upper"].notna()
+]
+
+check(
+    "All confidence interval bounds ordered",
+    valid_ci["CI_Lower"].le(
+        valid_ci["CI_Upper"]
+    ).all()
+)
+
+bounded_metrics = [
+    "AUROC",
+    "AUPRC",
+    "Brier_Score",
+    "ECE",
+    "Accuracy",
+    "Sensitivity",
+    "Specificity",
+    "PPV",
+    "NPV",
+    "F1",
+    "Marginal_Coverage",
+    "Positive_Class_Coverage",
+    "Negative_Class_Coverage",
+    "Singleton_Rate",
+    "Deferral_Rate",
+    "Selective_Risk",
+    "Referral_Rate",
+    "AURC"
+]
+
+bounded = all_ci.loc[
+    all_ci["Metric"].isin(
+        bounded_metrics
+    )
+]
+
+check(
+    "Bounded point estimates valid",
+    bounded["Estimate"]
+    .dropna()
+    .between(-1e-10, 1+1e-10)
+    .all()
+)
+
+check(
+    "Bounded confidence intervals valid",
+    bounded["CI_Lower"]
+    .dropna()
+    .ge(-1e-10)
+    .all()
+    and bounded["CI_Upper"]
+    .dropna()
+    .le(1+1e-10)
+    .all()
+)
+
+for name in DATA:
+
+    check(
+        f"{name}: bootstrap N verified",
+        BOOTSTRAP_RESULTS[name].shape[0]
+        == N_BOOTSTRAP
+    )
+
+    # Check conformal identities across every replicate.
+
+    for task in CONFORMAL_TASKS[name]:
+
+        prefix = (
+            "Conformal",
+            task["Model_ID"],
+            task["Scenario"],
+            task["Evaluation"],
+            task["Method"],
+            f'{task["Alpha"]:.2f}',
+            "NA"
+        )
+
+        singleton = get_replicates(
+            name,
+            prefix + ("Singleton_Rate",)
+        )
+
+        deferral = get_replicates(
+            name,
+            prefix + ("Deferral_Rate",)
+        )
+
+        check(
+            f"{name}: singleton-deferral identity "
+            f"{task['Model_ID']} "
+            f"{task['Method']} "
+            f"{task['Alpha']}",
+            np.allclose(
+                singleton+deferral,
+                1,
+                atol=1e-10
+            )
+        )
+
+        positive_coverage = get_replicates(
+            name,
+            prefix + ("Positive_Class_Coverage",)
+        )
+
+        referral_sensitivity = get_replicates(
+            name,
+            prefix + (
+                "Positive_And_Deferred_Sensitivity",
+            )
+        )
+
+        # Empty sets may be referred but do not
+        # contain the true class. Thus referral
+        # sensitivity is at least positive coverage.
+
+        valid = (
+            np.isfinite(positive_coverage)
+            & np.isfinite(referral_sensitivity)
+        )
+
+        check(
+            f"{name}: referral safety identity "
+            f"{task['Model_ID']} "
+            f"{task['Method']} "
+            f"{task['Alpha']}",
+            (
+                referral_sensitivity[valid]
+                >= positive_coverage[valid]-1e-10
+            ).all()
+        )
+
+check(
+    "Final protocol unchanged",
+    sha(protocol_path)
+    == c26["Protocol_SHA256"]
+)
+
+check(
+    "Frozen manifest unchanged",
+    sha(manifest_path)
+    == c26["Manifest_SHA256"]
+)
+
+for artifact in manifest["Artifacts"]:
+
+    check(
+        f"Post-inference frozen integrity: "
+        f"{artifact['Path']}",
+        sha(
+            resolve(artifact["Path"])
+        ) == artifact["SHA256"]
+    )
+
+# ============================================================
+# 27. METHODOLOGICAL NOTES
+# ============================================================
+
+notes = pd.DataFrame([
+
+    {
+        "Topic": "Bootstrap method",
+        "Description":
+            "Rao-Wu rescaled bootstrap of masked PSUs "
+            "within survey strata, drawing n_h-1 PSUs "
+            "with replacement and multiplying selection "
+            "counts by n_h/(n_h-1)."
+    },
+
+    {
+        "Topic": "Survey design",
+        "Description":
+            "Full-cycle masked survey design frames "
+            "are retained, including PSUs with no "
+            "eligible analytical participants."
+    },
+
+    {
+        "Topic": "Variance approximation",
+        "Description":
+            "The rescaled PSU bootstrap approximates "
+            "variance under a with-replacement "
+            "ultimate-cluster framework. It is not "
+            "an official NHANES replicate-weight product."
+    },
+
+    {
+        "Topic": "Survey weighting",
+        "Description":
+            "Historical assessment uses partition-adjusted "
+            "survey weights. Temporal primary comparisons "
+            "use the common phlebotomy-eligible domain."
+    },
+
+    {
+        "Topic": "Population interpretation",
+        "Description":
+            "Population-oriented inference is conditional "
+            "on observed UACR, applicable survey eligibility "
+            "and the analytical selection process."
+    },
+
+    {
+        "Topic": "Conditional inference",
+        "Description":
+            "Bootstrap inference is conditional on the "
+            "already trained models, preprocessing, "
+            "probability calibrators and conformal thresholds."
+    },
+
+    {
+        "Topic": "Training uncertainty",
+        "Description":
+            "Model training, feature selection and "
+            "calibrator estimation uncertainty are not "
+            "propagated through bootstrap refitting."
+    },
+
+    {
+        "Topic": "Historical assessment",
+        "Description":
+            "Historical conformal coverage is assessed "
+            "on the same partition used to estimate "
+            "conformal thresholds and is therefore "
+            "an in-sample diagnostic."
+    },
+
+    {
+        "Topic": "Historical conformal inference",
+        "Description":
+            "Historical conformal intervals condition "
+            "on estimated thresholds and do not account "
+            "for threshold-estimation uncertainty. "
+            "Historical-to-temporal comparisons are exploratory."
+    },
+
+    {
+        "Topic": "Temporal comparisons",
+        "Description":
+            "Historical and temporal replicate factors "
+            "are generated using independent random streams."
+    },
+
+    {
+        "Topic": "Paired comparisons",
+        "Description":
+            "Models evaluated on the same participants "
+            "use identical PSU bootstrap multipliers "
+            "and common-domain survey weights."
+    },
+
+    {
+        "Topic": "Confidence intervals",
+        "Description":
+            "95% percentile bootstrap confidence intervals "
+            "are calculated using 2,000 replications."
+    },
+
+    {
+        "Topic": "P-values",
+        "Description":
+            "Two-sided centered-bootstrap approximate "
+            "p-values compare the absolute centered "
+            "replicate deviations with the observed "
+            "distance from the null."
+    },
+
+    {
+        "Topic": "Primary hypotheses",
+        "Description":
+            "Two primary temporal comparisons are evaluated: "
+            "M4 minus M2 AUROC and M4 minus M2 Brier score "
+            "under the frozen primary calibration scenario."
+    },
+
+    {
+        "Topic": "Multiplicity",
+        "Description":
+            "Holm adjustment is applied to the two "
+            "primary hypotheses. Other comparisons are "
+            "exploratory and are not multiplicity-adjusted."
+    },
+
+    {
+        "Topic": "Calibration slope",
+        "Description":
+            "Calibration intercept and slope are estimated "
+            "as assessment statistics within bootstrap "
+            "replicates. These coefficients are not applied "
+            "to update predicted probabilities."
+    },
+
+    {
+        "Topic": "Conformal coverage",
+        "Description":
+            "Coverage confidence intervals describe empirical "
+            "coverage under the evaluated survey domain. "
+            "They do not establish finite-sample conformal "
+            "guarantees under temporal distribution shift."
+    },
+
+    {
+        "Topic": "Selective prediction",
+        "Description":
+            "Selective risk is conditional on singleton "
+            "predictions. Replicates without accepted "
+            "participants produce undefined estimates."
+    },
+
+    {
+        "Topic": "DCA",
+        "Description":
+            "Net benefit uses all eligible participants "
+            "as the denominator. Frozen conformal referral "
+            "decisions remain fixed across the threshold grid."
+    },
+
+    {
+        "Topic": "DCA confidence bands",
+        "Description":
+            "Pointwise percentile intervals and exploratory "
+            "maximum-standardized-deviation simultaneous "
+            "bands are reported separately."
+    },
+
+    {
+        "Topic": "Clinical thresholds",
+        "Description":
+            "Threshold probabilities from 0.05 to 0.30 "
+            "are evaluated as a prespecified illustrative "
+            "range. Clinical appropriateness requires "
+            "independent justification."
+    },
+
+    {
+        "Topic": "Invalid bootstrap replicates",
+        "Description":
+            "Undefined estimates are excluded from interval "
+            "calculation and explicitly counted. At least "
+            "95% valid replicates are required for the "
+            "reliability flag."
+    },
+
+    {
+        "Topic": "Outcome",
+        "Description":
+            "Albuminuria is defined using observed UACR "
+            "of at least 30 mg/g. A single measurement "
+            "does not establish chronic kidney disease."
+    },
+
+    {
+        "Topic": "No optimization",
+        "Description":
+            "No model retraining, probability recalibration, "
+            "conformal threshold refitting, feature selection "
+            "or clinical threshold optimization is performed."
+    },
+
+    {
+        "Topic": "Clinical interpretation",
+        "Description":
+            "Statistical significance does not establish "
+            "clinical importance or prospective clinical "
+            "effectiveness."
+    }
+
+])
+
+# ============================================================
+# 28. EXPORT REPORTS
+# ============================================================
+
+print("\n[12/12] Exporting final inference results...")
+
+validation = pd.DataFrame(
+    AUDIT
+)
+
+all_passed = bool(
+    validation["Passed"].all()
+)
+
+unreliable_ci = all_ci.loc[
+    ~all_ci["Reliable_Inference"]
+].copy()
+
+summary = pd.DataFrame([
+
+    {
+        "Metric": "Bootstrap replications per cycle",
+        "Value": N_BOOTSTRAP
+    },
+
+    {
+        "Metric": "Total cycle-level replications",
+        "Value": N_BOOTSTRAP*len(DATA)
+    },
+
+    {
+        "Metric": "Historical assessment participants",
+        "Value": len(historical)
+    },
+
+    {
+        "Metric": "Temporal test participants",
+        "Value": len(temporal)
+    },
+
+    {
+        "Metric": "Temporal common weighted domain",
+        "Value": 5680
+    },
+
+    {
+        "Metric": "Approved models evaluated",
+        "Value": len(MODELS)
+    },
+
+    {
+        "Metric": "Primary models",
+        "Value": len(PRIMARY_MODELS)
+    },
+
+    {
+        "Metric": "Confidence interval estimands",
+        "Value": len(all_ci)
+    },
+
+    {
+        "Metric": "Reliable confidence intervals",
+        "Value": int(
+            all_ci["Reliable_Inference"].sum()
+        )
+    },
+
+    {
+        "Metric": "Unreliable confidence intervals",
+        "Value": len(unreliable_ci)
+    },
+
+    {
+        "Metric": "Paired model comparisons",
+        "Value": len(paired_comparisons)
+    },
+
+    {
+        "Metric": "Primary hypotheses",
+        "Value": int(primary_mask.sum())
+    },
+
+    {
+        "Metric": "Significant primary hypotheses after Holm",
+        "Value": int(
+            primary_paired[
+                "Primary_Significant_After_Holm"
+            ].sum()
+        )
+    },
+
+    {
+        "Metric": "Temporal drift comparisons",
+        "Value": len(temporal_drift)
+    },
+
+    {
+        "Metric": "Conformal method comparisons",
+        "Value": len(conformal_comparisons)
+    },
+
+    {
+        "Metric": "DCA paired comparisons",
+        "Value": len(dca_comparisons)
+    },
+
+    {
+        "Metric": "Frozen artifacts verified",
+        "Value": len(frozen_audit)
+    },
+
+    {
+        "Metric": "Automated checks passed",
+        "Value": int(validation["Passed"].sum())
+    },
+
+    {
+        "Metric": "Automated checks total",
+        "Value": len(validation)
+    },
+
+    {
+        "Metric": "Publication figures",
+        "Value": len(figure_registry)
+    }
+
+])
+
+SHEETS = {
+
+    "Summary":
+        summary,
+
+    "Survey_Design":
+        design_summary,
+
+    "Evaluation_Domains":
+        domain_summary,
+
+    "Primary_Performance_CI":
+        primary_performance,
+
+    "Primary_Paired_Tests":
+        primary_paired,
+
+    "All_Performance_CI":
+        probability_ci,
+
+    "All_Paired_Comparisons":
+        paired_comparisons,
+
+    "Primary_Temporal_Drift":
+        primary_drift,
+
+    "All_Temporal_Drift":
+        temporal_drift,
+
+    "Primary_Conformal_CI":
+        primary_conformal,
+
+    "All_Conformal_CI":
+        conformal_ci,
+
+    "Conformal_Comparisons":
+        conformal_comparisons,
+
+    "Coverage_Target_Assessment":
+        coverage_target,
+
+    "Primary_DCA_CI":
+        primary_dca,
+
+    "All_DCA_CI":
+        dca_ci,
+
+    "DCA_Paired_Comparisons":
+        dca_comparisons,
+
+    "DCA_Simultaneous_Bands":
+        simultaneous_dca,
+
+    "All_Confidence_Intervals":
+        all_ci,
+
+    "Unreliable_Estimands":
+        unreliable_ci,
+
+    "Bootstrap_Stability":
+        bootstrap_stability,
+
+    "Bootstrap_Execution":
+        bootstrap_execution,
+
+    "Replicate_Factor_Audit":
+        replicate_audit,
+
+    "Metric_Reproduction":
+        metric_reproduction,
+
+    "Frozen_Artifact_Audit":
+        frozen_audit,
+
+    "Automated_Validation":
+        validation,
+
+    "Figure_Registry":
+        figure_registry,
+
+    "Methodological_Notes":
+        notes
+}
+
+report_path = (
+    RESULT
+    / "27H_Survey_Adjusted_Statistical_Inference.xlsx"
+)
+
+temporary_report = (
+    RESULT
+    / "27H_Survey_Adjusted_Statistical_Inference.tmp.xlsx"
+)
+
+with pd.ExcelWriter(
+    temporary_report,
+    engine="openpyxl"
+) as writer:
+
+    for sheet_name, table in SHEETS.items():
+
+        table.to_excel(
+            writer,
+            sheet_name=sheet_name[:31],
+            index=False
+        )
+
+        table.to_csv(
+            RESULT
+            / f"Cell27H_{sheet_name}.csv",
+            index=False
+        )
+
+        ws = writer.sheets[
+            sheet_name[:31]
+        ]
+
+        ws.freeze_panes = "A2"
+
+        ws.auto_filter.ref = ws.dimensions
+
+        for column in ws.columns:
+
+            letter = column[0].column_letter
+
+            max_length = max(
+                len(str(cell.value))
+                if cell.value is not None
+                else 0
+
+                for cell in list(column)[:200]
+            )
+
+            ws.column_dimensions[
+                letter
+            ].width = min(
+                max(max_length+2, 12),
+                55
+            )
+
+os.replace(
+    temporary_report,
+    report_path
+)
+
+# ============================================================
+# 29. SAVE ANALYTICAL ARTIFACTS
+# ============================================================
+
+artifact_registry = []
+
+for name, table in [
+
+    ("All_Confidence_Intervals", all_ci),
+
+    ("Primary_Performance_CI", primary_performance),
+
+    ("Primary_Paired_Tests", primary_paired),
+
+    ("All_Paired_Comparisons", paired_comparisons),
+
+    ("Temporal_Drift", temporal_drift),
+
+    ("Conformal_Confidence_Intervals", conformal_ci),
+
+    ("Conformal_Comparisons", conformal_comparisons),
+
+    ("Coverage_Target_Assessment", coverage_target),
+
+    ("DCA_Confidence_Intervals", dca_ci),
+
+    ("DCA_Paired_Comparisons", dca_comparisons),
+
+    ("DCA_Simultaneous_Bands", simultaneous_dca),
+
+    ("Bootstrap_Stability", bootstrap_stability)
+
+]:
+
+    path = (
+        ARTIFACTS
+        / f"Cell27H_{name}.parquet"
+    )
+
+    save_parquet(
+        table,
+        path
+    )
+
+    artifact_registry.append({
+        "Artifact": name,
+        "Path": relative(path),
+        "SHA256": sha(path),
+        "Rows": len(table)
+    })
+
+for name in DATA:
+
+    for filename in [
+        f"{name}_Bootstrap_Metrics.npy",
+        f"{name}_Bootstrap_Metric_Index.csv",
+        f"{name}_PSU_Replicate_Factors.npy",
+        f"{name}_PSU_Frame.csv"
+    ]:
+
+        path = ARTIFACTS / filename
+
+        artifact_registry.append({
+            "Artifact": filename,
+            "Path": relative(path),
+            "SHA256": sha(path),
+            "Size_Bytes": path.stat().st_size
+        })
+
+registry_path = (
+    INFERENCE_DIR
+    / "Temporal_Statistical_Inference_Registry.json"
+)
+
+write_json({
+
+    "Version": VERSION,
+
+    "Bootstrap_Method":
+        "Rao_Wu_Rescaled_PSU_Bootstrap",
+
+    "Bootstrap_Replications_Per_Cycle":
+        N_BOOTSTRAP,
+
+    "Confidence_Level":
+        CONFIDENCE_LEVEL,
+
+    "Random_Seed":
+        SEED,
+
+    "Primary_Models":
+        PRIMARY_MODELS,
+
+    "Primary_Probability_Scenario":
+        PRIMARY_SCENARIO,
+
+    "Primary_Evaluation":
+        "Common_Domain_Weighted",
+
+    "Primary_Hypotheses": [
+        "M4_minus_M2_Temporal_AUROC",
+        "M4_minus_M2_Temporal_Brier_Score"
+    ],
+
+    "Multiplicity_Adjustment":
+        "Holm",
+
+    "Confidence_Interval_Method":
+        "Percentile_Bootstrap",
+
+    "P_Value_Method":
+        "Two_Sided_Centered_Bootstrap",
+
+    "Inference_Conditional_On_Frozen_Models":
+        True,
+
+    "Training_Uncertainty_Propagated":
+        False,
+
+    "Historical_Conformal_Coverage_In_Sample":
+        True,
+
+    "Temporal_Conformal_Coverage_Independent":
+        True,
+
+    "Source_Hashes":
+        SOURCE_HASHES,
+
+    "Output_Artifacts":
+        artifact_registry,
+
+    "Base_Models_Retrained":
+        False,
+
+    "Calibrators_Refitted":
+        False,
+
+    "Conformal_Thresholds_Refitted":
+        False,
+
+    "Temporal_Test_Optimization":
+        False
+
+}, registry_path)
+
+# ============================================================
+# 30. FINAL CHECKPOINT
+# ============================================================
+
+checkpoint_out = {
+
+    "Stage": "27H",
+
+    "Version": VERSION,
+
+    "Execution_Date_UTC":
+        datetime.now(
+            timezone.utc
+        ).isoformat(),
+
+    "Status":
+        "Completed"
+        if all_passed
+        else "Review_Required",
+
+    "All_Integrity_Checks_Passed":
+        all_passed,
+
+    "All_Unit_Tests_Passed":
+        all_passed,
+
+    "All_Automated_Validation_Checks_Passed":
+        all_passed,
+
+    "All_Metric_Reproduction_Checks_Passed":
+        bool(
+            metric_reproduction["Passed"].all()
+        ),
+
+    "All_Primary_Inference_Checks_Passed":
+        bool(
+            primary_paired[
+                "Reliable_Inference"
+            ].all()
+        ),
+
+    "Temporal_Test_Loaded":
+        True,
+
+    "Temporal_Outcomes_Loaded":
+        True,
+
+    "Temporal_Cohort_N":
+        len(temporal),
+
+    "Common_Weighted_Comparison_N":
+        5680,
+
+    "Models_Evaluated":
+        MODELS,
+
+    "Primary_Models":
+        PRIMARY_MODELS,
+
+    "Formal_Statistical_Inference_Performed":
+        True,
+
+    "Survey_Adjusted_Bootstrap_Performed":
+        True,
+
+    "Bootstrap_Method":
+        "Rao_Wu_Rescaled_PSU_Bootstrap",
+
+    "Bootstrap_Replications":
+        N_BOOTSTRAP,
+
+    "Confidence_Level":
+        CONFIDENCE_LEVEL,
+
+    "Primary_Hypotheses":
+        int(primary_mask.sum()),
+
+    "Holm_Correction_Performed":
+        True,
+
+    "Confidence_Interval_Estimands":
+        len(all_ci),
+
+    "Unreliable_Estimands":
+        len(unreliable_ci),
+
+    "Primary_Significant_Hypotheses":
+        int(
+            primary_paired[
+                "Primary_Significant_After_Holm"
+            ].sum()
+        ),
+
+    "Inference_Conditional_On_Frozen_Models":
+        True,
+
+    "Base_Models_Retrained":
+        False,
+
+    "Preprocessing_Refitted":
+        False,
+
+    "Calibrators_Refitted":
+        False,
+
+    "Conformal_Thresholds_Refitted":
+        False,
+
+    "Model_Selection_Changed":
+        False,
+
+    "Calibration_Selection_Changed":
+        False,
+
+    "Feature_Selection_Changed":
+        False,
+
+    "Threshold_Optimization_Performed":
+        False,
+
+    "Deployment_Threshold_Selected":
+        False,
+
+    "Monetary_Costs_Included":
+        False,
+
+    "Final_Protocol_Locked":
+        True,
+
+    "Frozen_Protocol_Modified":
+        False,
+
+    "Original_Data_Modified":
+        False,
+
+    "Cell27I_Authorized":
+        all_passed,
+
+    "Final_Protocol_SHA256":
+        c26["Protocol_SHA256"],
+
+    "Manifest_SHA256":
+        c26["Manifest_SHA256"],
+
+    "Report_Path":
+        relative(report_path),
+
+    "Report_SHA256":
+        sha(report_path),
+
+    "Inference_Registry_Path":
+        relative(registry_path),
+
+    "Inference_Registry_SHA256":
+        sha(registry_path),
+
+    "Excel_Worksheets":
+        len(SHEETS),
+
+    "Publication_Figures":
+        len(figure_registry),
+
+    "Automated_Checks":
+        len(validation),
+
+    "Automated_Checks_Passed":
+        int(validation["Passed"].sum()),
+
+    "Execution_Minutes":
+        (time.time()-START)/60
+
+}
+
+write_json(
+    checkpoint_out,
+    CP / "Cell_27H_Checkpoint.json"
+)
+
+# ============================================================
+# 31. FINAL OUTPUT
+# ============================================================
+
+print("\n" + "="*80)
+
+print(
+    "CELL 27H COMPLETED SUCCESSFULLY"
+)
+
+print("="*80)
+
+display(summary)
+
+print("\nPRIMARY TEMPORAL PERFORMANCE")
+
+display(
+    primary_performance.loc[
+        primary_performance["Partition"].eq(
+            "Temporal_Test"
+        ),
+        [
+            "Model_ID",
+            "Metric",
+            "Estimate",
+            "Bootstrap_SE",
+            "CI_Lower",
+            "CI_Upper",
+            "Reliable_Inference"
+        ]
+    ]
+)
+
+print("\nPRIMARY HYPOTHESIS TESTS")
+
+display(
+    primary_paired[
+        [
+            "Metric",
+            "M2_Estimate",
+            "M4_Estimate",
+            "Estimate",
+            "CI_Lower",
+            "CI_Upper",
+            "Centered_Bootstrap_P_Value",
+            "Holm_Adjusted_P_Value",
+            "Primary_Significant_After_Holm"
+        ]
+    ]
+)
+
+print("\nTEMPORAL PERFORMANCE DRIFT")
+
+display(
+    primary_drift[
+        [
+            "Model_ID",
+            "Metric",
+            "Historical_Estimate",
+            "Temporal_Estimate",
+            "Estimate",
+            "CI_Lower",
+            "CI_Upper"
+        ]
+    ]
+)
+
+print("\nTEMPORAL CONFORMAL COVERAGE")
+
+display(
+    primary_conformal.loc[
+        primary_conformal["Partition"].eq(
+            "Temporal_Test"
+        )
+        & primary_conformal["Metric"].isin([
+            "Marginal_Coverage",
+            "Positive_Class_Coverage",
+            "Negative_Class_Coverage",
+            "Deferral_Rate",
+            "Selective_Risk"
+        ]),
+        [
+            "Model_ID",
+            "Method_or_Policy",
+            "Metric",
+            "Estimate",
+            "CI_Lower",
+            "CI_Upper"
+        ]
+    ]
+)
+
+print("\nDCA AT THRESHOLD 0.10")
+
+display(
+    primary_dca.loc[
+        primary_dca["Partition"].eq(
+            "Temporal_Test"
+        )
+        & primary_dca["Threshold"].eq("0.10"),
+        [
+            "Model_ID",
+            "Method_or_Policy",
+            "Estimate",
+            "CI_Lower",
+            "CI_Upper"
+        ]
+    ]
+)
+
+print("\nUNRELIABLE ESTIMANDS")
+
+display(
+    unreliable_ci.head(20)
+)
+
+print("\nReport:", report_path)
+
+print("\nFigures:", FIGURES)
+
+print("\nBootstrap checkpoints:", BOOT_DIR)
+
+print(
+    "\nExecution time:",
+    round(
+        (time.time()-START)/60,
+        2
+    ),
+    "minutes"
+)
+
+print(
+    "\nCell 27I authorized:",
+    checkpoint_out[
+        "Cell27I_Authorized"
+    ]
+)
+
+print("="*80)

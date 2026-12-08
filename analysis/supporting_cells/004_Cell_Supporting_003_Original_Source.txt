@@ -1,0 +1,25 @@
+# Fix duplicated ZIP extensions
+
+from pathlib import Path
+
+RAW_DIR = Path(
+    '/content/drive/MyDrive/NHANES_Research/01_Raw_Data'
+)
+
+for file in RAW_DIR.glob('*.zip.zip'):
+
+    new_name = file.with_suffix('')
+
+    if new_name.exists():
+        print(f"[SKIPPED] {new_name.name} already exists")
+        continue
+
+    file.rename(new_name)
+
+    print(f"[FIXED] {file.name} --> {new_name.name}")
+
+print("\nUpdated file names:")
+print("=" * 50)
+
+for file in sorted(RAW_DIR.iterdir()):
+    print(file.name)

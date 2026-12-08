@@ -1,0 +1,154 @@
+
+# ============================================================
+# CELL 28A — Numerical Precision Fix and Resume
+# ============================================================
+
+import numpy as np
+import pandas as pd
+
+NUMERICAL_TOLERANCE = 1e-10
+
+rate_columns = [
+    "Referral_Rate",
+    "Sensitivity",
+    "Specificity"
+]
+
+print("=" * 70)
+print("DIAGNOSING NUMERICAL BOUNDARY ISSUES")
+print("=" * 70)
+
+# 1. Diagnose before applying any correction
+
+for col in rate_columns:
+
+    values = policy_df[col].to_numpy(dtype=float)
+
+    invalid = (
+        (values < 0)
+        | (values > 1)
+        | ~np.isfinite(values)
+    )
+
+    print(f"\nColumn: {col}")
+    print(f"Minimum: {np.nanmin(values):.18f}")
+    print(f"Maximum: {np.nanmax(values):.18f}")
+    print(f"Out-of-bound values: {invalid.sum()}")
+
+    if invalid.any():
+
+        print(
+            policy_df.loc[
+                invalid,
+                [
+                    "Configuration_ID",
+                    "Policy",
+                    col
+                ]
+            ].to_string(index=False)
+        )
+
+    # Stop if the problem is more than numerical precision.
+
+    serious_error = (
+        (values < -NUMERICAL_TOLERANCE)
+        | (values > 1 + NUMERICAL_TOLERANCE)
+        | ~np.isfinite(values)
+    )
+
+    if serious_error.any():
+
+        raise RuntimeError(
+            f"Substantive numerical error detected in {col}. "
+            "Do not apply clipping before investigation."
+        )
+
+# 2. Correct negligible floating-point boundary errors
+
+for col in rate_columns:
+
+    policy_df[col] = policy_df[col].clip(0, 1)
+
+# 3. Remove only the superseded failed validation record
+
+checks[:] = [
+    record for record in checks
+    if not (
+        record["Check"]
+        == "All referral rates within bounds"
+        and record["Status"] == "FAIL"
+    )
+]
+
+# 4. Repeat validation with numerical tolerance
+
+for col in rate_columns:
+
+    values = policy_df[col].to_numpy(dtype=float)
+
+    valid = (
+        np.isfinite(values).all()
+        and (values >= 0).all()
+        and (values <= 1).all()
+    )
+
+    check(
+        f"Numerical boundary validation: {col}",
+        valid
+    )
+
+# 5. Rebuild the publication table
+
+primary_table = policy_df.loc[
+    (
+        policy_df["Probability_Scenario"]
+        == PRIMARY_SCENARIO
+    )
+    & np.isclose(
+        policy_df["Alpha"],
+        PRIMARY_ALPHA
+    )
+    & (policy_df["Method"] == "Mondrian")
+    & policy_df["Policy"].isin([
+        "Conformal_Positive_And_Deferred",
+        "Probability_PT_10",
+        "Probability_Equivalent_Threshold",
+        "Temporal_Matched_Sensitivity_Deterministic",
+        "Temporal_Matched_Sensitivity_Fractional",
+        "Temporal_Matched_Referral_Rate_Deterministic",
+        "Historical_Matched_Sensitivity",
+        "Historical_Matched_Referral_Rate"
+    ])
+].copy()
+
+primary_table = primary_table[
+    [
+        "Model_ID",
+        "Policy",
+        "Threshold",
+        "Threshold_Source",
+        "Sensitivity",
+        "Specificity",
+        "Referral_Rate",
+        "Net_Benefit",
+        "False_Positive_per_1000",
+        "Missed_Positive_per_1000"
+    ]
+]
+
+# 6. Verify that only negligible errors were corrected
+
+print("\n" + "=" * 70)
+print("NUMERICAL VALIDATION COMPLETED")
+print("=" * 70)
+
+print(
+    policy_df[rate_columns]
+    .agg(["min", "max"])
+    .to_string()
+)
+
+print("\nAll rate columns are now within [0, 1].")
+print("No model retraining performed.")
+print("No bootstrap recalculation performed.")
+print("Ready to resume Cell 28 from Section 22.")

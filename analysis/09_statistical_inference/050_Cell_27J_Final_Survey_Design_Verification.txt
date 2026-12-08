@@ -1,0 +1,4316 @@
+# ============================================================
+# CELL 27J
+# FINAL SURVEY DESIGN AND STATISTICAL VERIFICATION
+#
+# Version: 27J.1.0
+#
+# Purpose:
+# Verify the survey design frame used for statistical
+# inference and identify whether a bootstrap rerun is needed.
+#
+# No model retraining
+# No probability recalibration
+# No conformal refitting
+# No threshold optimization
+# No modification of original datasets
+# ============================================================
+
+import os
+import re
+import gc
+import json
+import time
+import hashlib
+import warnings
+
+from pathlib import Path
+from datetime import datetime, timezone
+
+import numpy as np
+import pandas as pd
+
+from IPython.display import display
+
+from openpyxl.styles import (
+    Font,
+    PatternFill,
+    Alignment
+)
+
+from openpyxl.utils import get_column_letter
+
+warnings.filterwarnings(
+    "ignore",
+    category=FutureWarning
+)
+
+START = time.time()
+
+VERSION = "27J.1.0"
+
+# ============================================================
+# 1. GOOGLE DRIVE AND DIRECTORIES
+# ============================================================
+
+BASE = Path(
+    "/content/drive/MyDrive/NHANES_Research"
+)
+
+if not BASE.exists():
+
+    from google.colab import drive
+
+    drive.mount("/content/drive")
+
+assert BASE.exists(), "Research directory not found."
+
+CHECKPOINTS = BASE / "09_Checkpoints"
+
+RESULTS = BASE / "07_Results"
+
+PROCESSED = BASE / "02_Processed_Data"
+
+PROTOCOL_DIR = (
+    BASE
+    / "06_Uncertainty"
+    / "Final_Research_Protocol"
+)
+
+OUTPUT = (
+    RESULTS
+    / "Temporal_Validation"
+    / "27J_Final_Survey_Verification"
+)
+
+ARTIFACTS = OUTPUT / "Verification_Artifacts"
+
+for folder in [OUTPUT, ARTIFACTS]:
+
+    folder.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+# ============================================================
+# 2. GENERAL HELPERS
+# ============================================================
+
+AUDIT = []
+
+REVIEW = []
+
+SOURCE_REGISTRY = []
+
+
+def sha256(path):
+
+    h = hashlib.sha256()
+
+    with open(path, "rb") as f:
+
+        for chunk in iter(
+            lambda: f.read(1024 * 1024),
+            b""
+        ):
+
+            h.update(chunk)
+
+    return h.hexdigest()
+
+
+def read_json(path):
+
+    with open(
+        path,
+        encoding="utf-8"
+    ) as f:
+
+        return json.load(f)
+
+
+def write_json(data, path):
+
+    path = Path(path)
+
+    temporary = path.with_suffix(
+        path.suffix + ".tmp"
+    )
+
+    with open(
+        temporary,
+        "w",
+        encoding="utf-8"
+    ) as f:
+
+        json.dump(
+            data,
+            f,
+            indent=4,
+            default=str,
+            allow_nan=False
+        )
+
+    os.replace(
+        temporary,
+        path
+    )
+
+
+def resolve(path):
+
+    path = Path(path)
+
+    if path.is_absolute():
+
+        return path
+
+    return BASE / path
+
+
+def relative(path):
+
+    return str(
+        Path(path).relative_to(BASE)
+    )
+
+
+def checkpoint(stage):
+
+    return read_json(
+
+        CHECKPOINTS
+
+        / f"Cell_{stage}_Checkpoint.json"
+
+    )
+
+
+def audit(
+    name,
+    passed,
+    details="",
+    critical=False
+):
+
+    passed = bool(passed)
+
+    AUDIT.append({
+
+        "Check": name,
+
+        "Passed": passed,
+
+        "Critical": critical,
+
+        "Details": str(details)
+
+    })
+
+    if critical and not passed:
+
+        raise AssertionError(
+            f"{name}: {details}"
+        )
+
+    return passed
+
+
+def add_review(
+    topic,
+    status,
+    explanation
+):
+
+    REVIEW.append({
+
+        "Topic": topic,
+
+        "Status": status,
+
+        "Explanation": explanation
+
+    })
+
+
+def register_source(
+    name,
+    path,
+    expected_hash=None
+):
+
+    path = resolve(path)
+
+    audit(
+
+        f"Source exists: {name}",
+
+        path.exists(),
+
+        str(path),
+
+        critical=True
+
+    )
+
+    actual_hash = sha256(path)
+
+    if expected_hash is not None:
+
+        audit(
+
+            f"Source hash verified: {name}",
+
+            actual_hash == expected_hash,
+
+            actual_hash,
+
+            critical=True
+
+        )
+
+    SOURCE_REGISTRY.append({
+
+        "Source": name,
+
+        "Path": relative(path),
+
+        "SHA256": actual_hash,
+
+        "Size_Bytes": path.stat().st_size,
+
+        "Expected_Hash_Available":
+
+            expected_hash is not None
+
+    })
+
+    return path
+
+
+def find_unique_file(
+    root,
+    filename
+):
+
+    matches = list(
+        Path(root).rglob(filename)
+    )
+
+    audit(
+
+        f"Unique file: {filename}",
+
+        len(matches) == 1,
+
+        [str(p) for p in matches],
+
+        critical=True
+
+    )
+
+    return matches[0]
+
+
+def require_columns(
+    df,
+    columns,
+    name
+):
+
+    missing = set(columns) - set(df.columns)
+
+    audit(
+
+        f"Required columns: {name}",
+
+        not missing,
+
+        sorted(missing),
+
+        critical=True
+
+    )
+
+
+def numeric(series):
+
+    return pd.to_numeric(
+        series,
+        errors="coerce"
+    )
+
+
+def safe_ratio(a, b):
+
+    return a / b if b > 0 else np.nan
+
+
+# ============================================================
+# 3. VERIFY LOCKED RESEARCH PROTOCOL
+# ============================================================
+
+print("\n[1/10] Verifying frozen protocol...")
+
+c26 = checkpoint("26")
+
+c27h = checkpoint("27H")
+
+c27i = checkpoint("27I")
+
+audit(
+
+    "Final protocol locked",
+
+    c26["Final_Protocol_Locked"],
+
+    critical=True
+
+)
+
+audit(
+
+    "Cell 27H inference completed",
+
+    c27h["Formal_Statistical_Inference_Performed"],
+
+    critical=True
+
+)
+
+audit(
+
+    "Cell 27I completed",
+
+    c27i["Analytical_Pipeline_Completed"],
+
+    critical=True
+
+)
+
+audit(
+
+    "Cell 27I integrity passed",
+
+    c27i["All_Integrity_Checks_Passed"],
+
+    critical=True
+
+)
+
+protocol_path = register_source(
+
+    "Final research protocol",
+
+    PROTOCOL_DIR / "Final_Research_Protocol.json",
+
+    c26["Protocol_SHA256"]
+
+)
+
+manifest_path = register_source(
+
+    "Frozen artifact manifest",
+
+    PROTOCOL_DIR / "Frozen_Artifact_Manifest.json",
+
+    c26["Manifest_SHA256"]
+
+)
+
+protocol = read_json(protocol_path)
+
+manifest = read_json(manifest_path)
+
+frozen_rows = []
+
+for artifact in manifest["Artifacts"]:
+
+    path = resolve(
+        artifact["Path"]
+    )
+
+    passed = (
+
+        path.exists()
+
+        and sha256(path)
+        == artifact["SHA256"]
+
+        and path.stat().st_size
+        == artifact["Size_Bytes"]
+
+    )
+
+    audit(
+
+        f"Frozen artifact: {path.name}",
+
+        passed,
+
+        artifact["Path"],
+
+        critical=True
+
+    )
+
+    frozen_rows.append({
+
+        "Path": artifact["Path"],
+
+        "SHA256": artifact["SHA256"],
+
+        "Verified": passed
+
+    })
+
+frozen_audit = pd.DataFrame(
+    frozen_rows
+)
+
+print(
+    "Frozen artifacts verified:",
+    len(frozen_audit)
+)
+
+# ============================================================
+# 4. LOAD ORIGINAL NHANES DEMOGRAPHICS
+# ============================================================
+
+print("\n[2/10] Loading original demographic files...")
+
+INDIVIDUAL = (
+    PROCESSED
+    / "Individual_Datasets"
+)
+
+CYCLES = {
+
+    "2017-2020": {
+
+        "File": "P_DEMO.parquet",
+
+        "Expected_Full_N": 15560,
+
+        "Expected_Adult_N": 9232,
+
+        "Weight": "WTMECPRP",
+
+        "Partition": "Historical_Assessment"
+
+    },
+
+    "2021-2023": {
+
+        "File": "DEMO_L.parquet",
+
+        "Expected_Full_N": 11933,
+
+        "Expected_Adult_N": 7809,
+
+        "Weight": "WTMEC2YR",
+
+        "Partition": "Temporal_Test"
+
+    }
+
+}
+
+FULL_FRAMES = {}
+
+ADULT_FRAMES = {}
+
+population_rows = []
+
+missing_design_rows = []
+
+for cycle, info in CYCLES.items():
+
+    path = find_unique_file(
+
+        INDIVIDUAL,
+
+        info["File"]
+
+    )
+
+    register_source(
+
+        f"{cycle} original demographics",
+
+        path
+
+    )
+
+    demo = pd.read_parquet(path)
+
+    required = [
+
+        "SEQN",
+
+        "RIDAGEYR",
+
+        "RIDSTATR",
+
+        "SDMVSTRA",
+
+        "SDMVPSU",
+
+        info["Weight"]
+
+    ]
+
+    require_columns(
+
+        demo,
+
+        required,
+
+        cycle
+
+    )
+
+    demo = demo[required].copy()
+
+    demo = demo.rename(columns={
+
+        "SEQN": "Participant_ID",
+
+        "RIDAGEYR": "Age",
+
+        "RIDSTATR": "Exam_Status",
+
+        "SDMVSTRA": "Survey_Stratum",
+
+        "SDMVPSU": "Survey_PSU",
+
+        info["Weight"]: "MEC_Weight"
+
+    })
+
+    for col in demo.columns:
+
+        demo[col] = numeric(
+            demo[col]
+        )
+
+    audit(
+
+        f"{cycle}: participant IDs unique",
+
+        demo["Participant_ID"].is_unique
+
+        and demo["Participant_ID"].notna().all(),
+
+        critical=True
+
+    )
+
+    audit(
+
+        f"{cycle}: expected full population",
+
+        len(demo) == info["Expected_Full_N"],
+
+        len(demo),
+
+        critical=True
+
+    )
+
+    demo["Adult_20_Plus"] = (
+        demo["Age"] >= 20
+    )
+
+    demo["Examined"] = (
+        demo["Exam_Status"] == 2
+    )
+
+    demo["Valid_Design"] = (
+
+        demo["Survey_Stratum"].notna()
+
+        & demo["Survey_PSU"].notna()
+
+        & np.isfinite(demo["Survey_Stratum"])
+
+        & np.isfinite(demo["Survey_PSU"])
+
+        & demo["Survey_Stratum"].gt(0)
+
+        & demo["Survey_PSU"].gt(0)
+
+    )
+
+    demo["MEC_Eligible"] = (
+
+        demo["MEC_Weight"].notna()
+
+        & np.isfinite(demo["MEC_Weight"])
+
+        & demo["MEC_Weight"].gt(0)
+
+    )
+
+    adults = demo.loc[
+        demo["Adult_20_Plus"]
+    ].copy()
+
+    audit(
+
+        f"{cycle}: expected adult population",
+
+        len(adults) == info["Expected_Adult_N"],
+
+        len(adults),
+
+        critical=True
+
+    )
+
+    missing = demo.loc[
+        ~demo["Valid_Design"]
+    ].copy()
+
+    if len(missing):
+
+        missing["Cycle"] = cycle
+
+        missing_design_rows.append(
+            missing
+        )
+
+    FULL_FRAMES[cycle] = demo
+
+    ADULT_FRAMES[cycle] = adults
+
+    population_rows.append({
+
+        "Cycle": cycle,
+
+        "Full_Population_N": len(demo),
+
+        "Adult_Population_N": len(adults),
+
+        "Under_20_or_Age_Missing_N":
+
+            len(demo) - len(adults),
+
+        "Examined_N":
+
+            int(demo["Examined"].sum()),
+
+        "Full_Valid_Design_N":
+
+            int(demo["Valid_Design"].sum()),
+
+        "Adult_Valid_Design_N":
+
+            int(adults["Valid_Design"].sum()),
+
+        "Full_MEC_Eligible_N":
+
+            int(demo["MEC_Eligible"].sum()),
+
+        "Adult_MEC_Eligible_N":
+
+            int(adults["MEC_Eligible"].sum())
+
+    })
+
+population_summary = pd.DataFrame(
+    population_rows
+)
+
+missing_design = (
+
+    pd.concat(
+        missing_design_rows,
+        ignore_index=True
+    )
+
+    if missing_design_rows
+
+    else pd.DataFrame(
+
+        columns=[
+
+            "Cycle",
+
+            "Participant_ID",
+
+            "Age",
+
+            "Survey_Stratum",
+
+            "Survey_PSU"
+
+        ]
+
+    )
+
+)
+
+display(population_summary)
+
+# ============================================================
+# 5. RECONSTRUCT COMPLETE PSU FRAMES
+# ============================================================
+
+print("\n[3/10] Reconstructing survey PSU frames...")
+
+DESIGN_COLS = [
+
+    "Survey_Stratum",
+
+    "Survey_PSU"
+
+]
+
+
+def psu_keys(df):
+
+    valid = df.dropna(
+        subset=DESIGN_COLS
+    )
+
+    return set(
+
+        zip(
+
+            valid["Survey_Stratum"].astype(int),
+
+            valid["Survey_PSU"].astype(int)
+
+        )
+
+    )
+
+
+def build_psu_frame(
+    full,
+    adults,
+    cycle
+):
+
+    full_valid = full.loc[
+        full["Valid_Design"]
+    ].copy()
+
+    adult_valid = adults.loc[
+        adults["Valid_Design"]
+    ].copy()
+
+    full_psu = (
+
+        full_valid
+
+        .groupby(DESIGN_COLS)
+
+        .agg(
+
+            Full_N=("Participant_ID", "size"),
+
+            Examined_N=("Examined", "sum"),
+
+            MEC_Eligible_N=("MEC_Eligible", "sum")
+
+        )
+
+        .reset_index()
+
+    )
+
+    adult_psu = (
+
+        adult_valid
+
+        .groupby(DESIGN_COLS)
+
+        .agg(
+
+            Adult_N=("Participant_ID", "size"),
+
+            Adult_MEC_Eligible_N=("MEC_Eligible", "sum")
+
+        )
+
+        .reset_index()
+
+    )
+
+    frame = full_psu.merge(
+
+        adult_psu,
+
+        on=DESIGN_COLS,
+
+        how="outer",
+
+        validate="one_to_one",
+
+        indicator=True
+
+    )
+
+    frame["Adult_PSU_Present"] = (
+
+        frame["_merge"] == "both"
+
+    )
+
+    count_cols = [
+
+        "Full_N",
+
+        "Examined_N",
+
+        "MEC_Eligible_N",
+
+        "Adult_N",
+
+        "Adult_MEC_Eligible_N"
+
+    ]
+
+    frame[count_cols] = (
+
+        frame[count_cols]
+
+        .fillna(0)
+
+        .astype(int)
+
+    )
+
+    frame["Excluded_By_Adult_Filter_N"] = (
+
+        frame["Full_N"]
+
+        - frame["Adult_N"]
+
+    )
+
+    frame["Cycle"] = cycle
+
+    return frame.drop(
+        columns="_merge"
+    )
+
+
+def design_summary(
+    df,
+    cycle,
+    frame_name
+):
+
+    keys = psu_keys(df)
+
+    strata = {}
+
+    for s, p in keys:
+
+        strata.setdefault(
+            s,
+            set()
+        ).add(p)
+
+    n_strata = len(strata)
+
+    n_psus = len(keys)
+
+    singleton = sum(
+
+        len(psus) == 1
+
+        for psus in strata.values()
+
+    )
+
+    return {
+
+        "Cycle": cycle,
+
+        "Frame": frame_name,
+
+        "Strata": n_strata,
+
+        "PSUs": n_psus,
+
+        "Design_Degrees_of_Freedom":
+
+            n_psus - n_strata,
+
+        "Singleton_Strata": singleton
+
+    }
+
+
+PSU_FRAMES = {}
+
+design_rows = []
+
+stratum_rows = []
+
+adult_comparison_rows = []
+
+for cycle in CYCLES:
+
+    full = FULL_FRAMES[cycle]
+
+    adults = ADULT_FRAMES[cycle]
+
+    psu = build_psu_frame(
+
+        full,
+
+        adults,
+
+        cycle
+
+    )
+
+    PSU_FRAMES[cycle] = psu
+
+    full_keys = psu_keys(
+
+        full.loc[full["Valid_Design"]]
+
+    )
+
+    adult_keys = psu_keys(
+
+        adults.loc[adults["Valid_Design"]]
+
+    )
+
+    lost_keys = full_keys - adult_keys
+
+    extra_keys = adult_keys - full_keys
+
+    identical = full_keys == adult_keys
+
+    adult_comparison_rows.append({
+
+        "Cycle": cycle,
+
+        "Full_PSU_Count": len(full_keys),
+
+        "Adult_PSU_Count": len(adult_keys),
+
+        "PSUs_Lost_By_Age_Filter":
+
+            len(lost_keys),
+
+        "Unexpected_Adult_PSUs":
+
+            len(extra_keys),
+
+        "Identical_PSU_Support": identical,
+
+        "Lost_PSU_Keys": str(sorted(lost_keys)),
+
+        "Interpretation": (
+
+            "Adult restriction preserves all masked "
+            "stratum-PSU combinations."
+
+            if identical
+
+            else
+
+            "Adult restriction changes the PSU support; "
+            "variance estimation requires review."
+
+        )
+
+    })
+
+    audit(
+
+        f"{cycle}: adult PSU support preserved",
+
+        identical,
+
+        f"Lost PSUs: {sorted(lost_keys)}"
+
+    )
+
+    design_rows.extend([
+
+        design_summary(
+
+            full.loc[full["Valid_Design"]],
+
+            cycle,
+
+            "Full_Cycle"
+
+        ),
+
+        design_summary(
+
+            adults.loc[adults["Valid_Design"]],
+
+            cycle,
+
+            "Adults_20_Plus"
+
+        )
+
+    ])
+
+    for stratum, group in psu.groupby(
+        "Survey_Stratum"
+    ):
+
+        full_n = len(group)
+
+        adult_n = int(
+
+            group["Adult_PSU_Present"].sum()
+
+        )
+
+        stratum_rows.append({
+
+            "Cycle": cycle,
+
+            "Survey_Stratum": stratum,
+
+            "Full_PSUs": full_n,
+
+            "Adult_PSUs": adult_n,
+
+            "Full_Participants":
+
+                int(group["Full_N"].sum()),
+
+            "Adult_Participants":
+
+                int(group["Adult_N"].sum()),
+
+            "Identical_PSU_Count":
+
+                full_n == adult_n,
+
+            "Full_Singleton":
+
+                full_n == 1,
+
+            "Adult_Singleton":
+
+                adult_n == 1
+
+        })
+
+design_comparison = pd.DataFrame(
+    design_rows
+)
+
+adult_comparison = pd.DataFrame(
+    adult_comparison_rows
+)
+
+stratum_comparison = pd.DataFrame(
+    stratum_rows
+)
+
+full_psu_table = pd.concat(
+
+    PSU_FRAMES.values(),
+
+    ignore_index=True
+
+)
+
+display(design_comparison)
+
+display(adult_comparison)
+
+# ============================================================
+# 6. VERIFY ACTUAL ANALYTICAL DOMAINS
+# ============================================================
+
+print("\n[4/10] Verifying analytical survey domains...")
+
+c27e = checkpoint("27E")
+
+temporal_path = register_source(
+
+    "Temporal decision artifact",
+
+    c27e["Temporal_Decisions_Path"],
+
+    c27e["Temporal_Decisions_SHA256"]
+
+)
+
+historical_path = register_source(
+
+    "Historical conformal assessment",
+
+    PROCESSED
+
+    / "Modeling_Partitions"
+
+    / "Conformal_Calibration.parquet"
+
+)
+
+temporal_columns = [
+
+    "Participant_ID",
+
+    "Albuminuria",
+
+    "Survey_Stratum",
+
+    "Survey_PSU",
+
+    "MEC_Weight",
+
+    "Phlebotomy_Weight",
+
+    "Eligible_Unweighted",
+
+    "Eligible_MEC_Weighted",
+
+    "Eligible_Phlebotomy_Weighted",
+
+    "Eligible_Common_Weighted"
+
+]
+
+historical_columns = [
+
+    "Participant_ID",
+
+    "Albuminuria",
+
+    "Survey_Stratum",
+
+    "Survey_PSU",
+
+    "MEC_Weight"
+
+]
+
+temporal = pd.read_parquet(
+
+    temporal_path,
+
+    columns=temporal_columns
+
+)
+
+historical = pd.read_parquet(
+
+    historical_path,
+
+    columns=historical_columns
+
+)
+
+for df, label in [
+
+    (temporal, "Temporal"),
+
+    (historical, "Historical")
+
+]:
+
+    audit(
+
+        f"{label}: unique participants",
+
+        df["Participant_ID"].is_unique,
+
+        critical=True
+
+    )
+
+    audit(
+
+        f"{label}: binary outcome",
+
+        df["Albuminuria"].isin([0, 1]).all(),
+
+        critical=True
+
+    )
+
+audit(
+
+    "Temporal sample size",
+
+    len(temporal) == 5910,
+
+    len(temporal),
+
+    critical=True
+
+)
+
+audit(
+
+    "Historical sample size",
+
+    len(historical) == 2496,
+
+    len(historical),
+
+    critical=True
+
+)
+
+for flag in [
+
+    "Eligible_Unweighted",
+
+    "Eligible_MEC_Weighted",
+
+    "Eligible_Phlebotomy_Weighted",
+
+    "Eligible_Common_Weighted"
+
+]:
+
+    audit(
+
+        f"Valid eligibility flag: {flag}",
+
+        temporal[flag].notna().all()
+
+        and temporal[flag].isin(
+
+            [True, False, 0, 1]
+
+        ).all(),
+
+        critical=True
+
+    )
+
+    temporal[flag] = temporal[flag].astype(bool)
+
+common = temporal.loc[
+
+    temporal["Eligible_Common_Weighted"]
+
+].copy()
+
+audit(
+
+    "Common weighted domain size",
+
+    len(common) == 5680,
+
+    len(common),
+
+    critical=True
+
+)
+
+audit(
+
+    "Positive common phlebotomy weights",
+
+    common["Phlebotomy_Weight"].gt(0).all()
+
+    and np.isfinite(
+
+        common["Phlebotomy_Weight"]
+
+    ).all(),
+
+    critical=True
+
+)
+
+# ------------------------------------------------------------
+# Compare analytical design variables with original DEMO files
+# ------------------------------------------------------------
+
+participant_audits = []
+
+weight_comparisons = []
+
+for cycle, analytical in [
+
+    ("2017-2020", historical),
+
+    ("2021-2023", temporal)
+
+]:
+
+    original = FULL_FRAMES[cycle][[
+
+        "Participant_ID",
+
+        "Age",
+
+        "Survey_Stratum",
+
+        "Survey_PSU",
+
+        "MEC_Weight"
+
+    ]].copy()
+
+    merged = analytical.merge(
+
+        original,
+
+        on="Participant_ID",
+
+        how="left",
+
+        suffixes=("_Analytical", "_Original"),
+
+        validate="one_to_one",
+
+        indicator=True
+
+    )
+
+    id_match = merged["_merge"].eq("both")
+
+    stratum_match = (
+
+        merged["Survey_Stratum_Analytical"]
+
+        == merged["Survey_Stratum_Original"]
+
+    )
+
+    psu_match = (
+
+        merged["Survey_PSU_Analytical"]
+
+        == merged["Survey_PSU_Original"]
+
+    )
+
+    weight_match = np.isclose(
+
+        merged["MEC_Weight_Analytical"],
+
+        merged["MEC_Weight_Original"],
+
+        atol=1e-10,
+
+        rtol=1e-10,
+
+        equal_nan=True
+
+    )
+
+    age_match = merged["Age"].ge(20)
+
+    audit(
+
+        f"{cycle}: analytical IDs match DEMO",
+
+        id_match.all(),
+
+        critical=True
+
+    )
+
+    audit(
+
+        f"{cycle}: stratum assignments match",
+
+        stratum_match.all(),
+
+        critical=True
+
+    )
+
+    audit(
+
+        f"{cycle}: PSU assignments match",
+
+        psu_match.all(),
+
+        critical=True
+
+    )
+
+    audit(
+
+        f"{cycle}: original MEC weights match",
+
+        weight_match.all(),
+
+        critical=True
+
+    )
+
+    audit(
+
+        f"{cycle}: all analytical participants adults",
+
+        age_match.all(),
+
+        critical=True
+
+    )
+
+    participant_audits.append({
+
+        "Cycle": cycle,
+
+        "Participants": len(merged),
+
+        "Matched_IDs": int(id_match.sum()),
+
+        "Matched_Strata": int(stratum_match.sum()),
+
+        "Matched_PSUs": int(psu_match.sum()),
+
+        "Matched_MEC_Weights": int(weight_match.sum()),
+
+        "Adults_20_Plus": int(age_match.sum())
+
+    })
+
+    weight_comparisons.append({
+
+        "Cycle": cycle,
+
+        "Maximum_Absolute_MEC_Weight_Difference":
+
+            float(
+
+                (
+
+                    merged["MEC_Weight_Analytical"]
+
+                    - merged["MEC_Weight_Original"]
+
+                ).abs().max()
+
+            ),
+
+        "All_MEC_Weights_Match":
+
+            bool(weight_match.all())
+
+    })
+
+participant_audit = pd.DataFrame(
+    participant_audits
+)
+
+weight_comparison = pd.DataFrame(
+    weight_comparisons
+)
+
+display(participant_audit)
+
+# ============================================================
+# 7. VERIFY PHLEBOTOMY WEIGHTS
+# ============================================================
+
+print("\n[5/10] Verifying temporal phlebotomy weights...")
+
+biopro_path = find_unique_file(
+
+    INDIVIDUAL,
+
+    "BIOPRO_L.parquet"
+
+)
+
+register_source(
+
+    "Original temporal BIOPRO",
+
+    biopro_path
+
+)
+
+biopro = pd.read_parquet(
+
+    biopro_path,
+
+    columns=["SEQN", "WTPH2YR"]
+
+)
+
+biopro = biopro.rename(columns={
+
+    "SEQN": "Participant_ID",
+
+    "WTPH2YR": "Original_Phlebotomy_Weight"
+
+})
+
+audit(
+
+    "Original BIOPRO participant IDs unique",
+
+    biopro["Participant_ID"].is_unique,
+
+    critical=True
+
+)
+
+phleb = temporal[[
+
+    "Participant_ID",
+
+    "Phlebotomy_Weight",
+
+    "Eligible_Phlebotomy_Weighted",
+
+    "Eligible_Common_Weighted"
+
+]].merge(
+
+    biopro,
+
+    on="Participant_ID",
+
+    how="left",
+
+    validate="one_to_one",
+
+    indicator=True
+
+)
+
+original_weight = numeric(
+
+    phleb["Original_Phlebotomy_Weight"]
+
+)
+
+corrected_weight = numeric(
+
+    phleb["Phlebotomy_Weight"]
+
+)
+
+# Near-zero values are identified for comparison.
+# This cell does not change original weights.
+# The previously completed XPT verification remains
+# the evidence supporting any zero correction.
+
+NEAR_ZERO_LIMIT = 1e-10
+
+phleb["Original_Near_Zero"] = (
+
+    original_weight.gt(0)
+
+    & original_weight.lt(NEAR_ZERO_LIMIT)
+
+)
+
+phleb["Original_Positive_Weight"] = (
+
+    original_weight.ge(NEAR_ZERO_LIMIT)
+
+    & np.isfinite(original_weight)
+
+)
+
+phleb["Corrected_Positive_Weight"] = (
+
+    corrected_weight.gt(0)
+
+    & np.isfinite(corrected_weight)
+
+)
+
+phleb["Positive_Weight_Matches"] = np.where(
+
+    phleb["Original_Positive_Weight"],
+
+    np.isclose(
+
+        original_weight,
+
+        corrected_weight,
+
+        atol=1e-10,
+
+        rtol=1e-10
+
+    ),
+
+    True
+
+)
+
+phleb["Eligibility_Matches"] = (
+
+    phleb["Corrected_Positive_Weight"]
+
+    == phleb["Eligible_Phlebotomy_Weighted"]
+
+)
+
+phleb["Unexpected_Positive_Weight"] = (
+
+    phleb["Corrected_Positive_Weight"]
+
+    & ~phleb["Original_Positive_Weight"]
+
+)
+
+audit(
+
+    "Positive phlebotomy weights preserved",
+
+    phleb["Positive_Weight_Matches"].all(),
+
+    critical=True
+
+)
+
+audit(
+
+    "Corrected phlebotomy eligibility consistent",
+
+    phleb["Eligibility_Matches"].all(),
+
+    critical=True
+
+)
+
+audit(
+
+    "No unexpected positive phlebotomy weights",
+
+    not phleb["Unexpected_Positive_Weight"].any(),
+
+    critical=True
+
+)
+
+expected_common = (
+
+    temporal["Eligible_MEC_Weighted"]
+
+    & temporal["Eligible_Phlebotomy_Weighted"]
+
+)
+
+audit(
+
+    "Common eligibility equals intersection",
+
+    (
+
+        temporal["Eligible_Common_Weighted"]
+
+        == expected_common
+
+    ).all(),
+
+    critical=True
+
+)
+
+phlebotomy_summary = pd.DataFrame([{
+
+    "Temporal_N": len(phleb),
+
+    "Matched_BIOPRO_N":
+
+        int(phleb["_merge"].eq("both").sum()),
+
+    "Original_Positive_Weights":
+
+        int(phleb["Original_Positive_Weight"].sum()),
+
+    "Original_Near_Zero_Weights":
+
+        int(phleb["Original_Near_Zero"].sum()),
+
+    "Corrected_Positive_Weights":
+
+        int(phleb["Corrected_Positive_Weight"].sum()),
+
+    "Eligible_Phlebotomy_N":
+
+        int(phleb["Eligible_Phlebotomy_Weighted"].sum()),
+
+    "Eligible_Common_N":
+
+        int(phleb["Eligible_Common_Weighted"].sum()),
+
+    "Unexpected_Positive_Weights":
+
+        int(phleb["Unexpected_Positive_Weight"].sum()),
+
+    "All_Eligibility_Checks_Passed":
+
+        bool(phleb["Eligibility_Matches"].all())
+
+}])
+
+display(phlebotomy_summary)
+
+# ============================================================
+# 8. VERIFY EMPTY DOMAIN PSUs
+# ============================================================
+
+print("\n[6/10] Evaluating analytical domain PSU support...")
+
+DOMAINS = [
+
+    (
+
+        "2017-2020",
+
+        "Historical_Assessment",
+
+        historical,
+
+        "MEC_Weight"
+
+    ),
+
+    (
+
+        "2021-2023",
+
+        "Temporal_Unweighted",
+
+        temporal.loc[
+
+            temporal["Eligible_Unweighted"]
+
+        ],
+
+        None
+
+    ),
+
+    (
+
+        "2021-2023",
+
+        "Temporal_MEC",
+
+        temporal.loc[
+
+            temporal["Eligible_MEC_Weighted"]
+
+        ],
+
+        "MEC_Weight"
+
+    ),
+
+    (
+
+        "2021-2023",
+
+        "Temporal_Phlebotomy",
+
+        temporal.loc[
+
+            temporal["Eligible_Phlebotomy_Weighted"]
+
+        ],
+
+        "Phlebotomy_Weight"
+
+    ),
+
+    (
+
+        "2021-2023",
+
+        "Temporal_Common",
+
+        common,
+
+        "Phlebotomy_Weight"
+
+    )
+
+]
+
+domain_psu_rows = []
+
+domain_summary_rows = []
+
+for cycle, domain, data, weight_col in DOMAINS:
+
+    frame = PSU_FRAMES[cycle][
+
+        DESIGN_COLS + ["Full_N", "Adult_N"]
+
+    ].copy()
+
+    grouped = (
+
+        data
+
+        .groupby(DESIGN_COLS)
+
+        .agg(
+
+            Domain_N=("Participant_ID", "size"),
+
+            Positive_N=("Albuminuria", "sum")
+
+        )
+
+        .reset_index()
+
+    )
+
+    merged = frame.merge(
+
+        grouped,
+
+        on=DESIGN_COLS,
+
+        how="left",
+
+        validate="one_to_one"
+
+    )
+
+    merged[["Domain_N", "Positive_N"]] = (
+
+        merged[["Domain_N", "Positive_N"]]
+
+        .fillna(0)
+
+        .astype(int)
+
+    )
+
+    merged["Negative_N"] = (
+
+        merged["Domain_N"]
+
+        - merged["Positive_N"]
+
+    )
+
+    merged["Empty_Domain_PSU"] = (
+
+        merged["Domain_N"] == 0
+
+    )
+
+    merged["No_Positive_Cases"] = (
+
+        merged["Positive_N"] == 0
+
+    )
+
+    merged["Cycle"] = cycle
+
+    merged["Domain"] = domain
+
+    audit(
+
+        f"Domain count reproduced: {domain}",
+
+        merged["Domain_N"].sum() == len(data),
+
+        critical=True
+
+    )
+
+    if weight_col is not None:
+
+        weights = data[weight_col].to_numpy(float)
+
+        audit(
+
+            f"Valid domain weights: {domain}",
+
+            np.isfinite(weights).all()
+
+            and (weights > 0).all(),
+
+            critical=True
+
+        )
+
+        effective_n = (
+
+            weights.sum()**2
+
+            / np.sum(weights**2)
+
+        )
+
+        prevalence = np.average(
+
+            data["Albuminuria"],
+
+            weights=weights
+
+        )
+
+    else:
+
+        effective_n = float(len(data))
+
+        prevalence = data["Albuminuria"].mean()
+
+    full_strata = merged["Survey_Stratum"].nunique()
+
+    full_psus = len(merged)
+
+    nonempty = merged.loc[
+
+        ~merged["Empty_Domain_PSU"]
+
+    ]
+
+    domain_summary_rows.append({
+
+        "Cycle": cycle,
+
+        "Domain": domain,
+
+        "Participants": len(data),
+
+        "Positive_N":
+
+            int(data["Albuminuria"].sum()),
+
+        "Full_Strata": full_strata,
+
+        "Full_PSUs": full_psus,
+
+        "Nonempty_Domain_Strata":
+
+            nonempty["Survey_Stratum"].nunique(),
+
+        "Nonempty_Domain_PSUs": len(nonempty),
+
+        "Empty_Domain_PSUs":
+
+            int(merged["Empty_Domain_PSU"].sum()),
+
+        "PSUs_Without_Positive_Cases":
+
+            int(merged["No_Positive_Cases"].sum()),
+
+        "Full_Design_Degrees_of_Freedom":
+
+            full_psus - full_strata,
+
+        "Effective_Sample_Size_Kish":
+
+            float(effective_n),
+
+        "Prevalence":
+
+            float(prevalence),
+
+        "Weight_Variable":
+
+            weight_col or "None"
+
+    })
+
+    domain_psu_rows.append(
+        merged
+    )
+
+domain_psu = pd.concat(
+
+    domain_psu_rows,
+
+    ignore_index=True
+
+)
+
+domain_summary = pd.DataFrame(
+    domain_summary_rows
+)
+
+display(domain_summary)
+
+# ============================================================
+# 9. COMPARE WITH CELL 27H SURVEY DESIGN
+# ============================================================
+
+print("\n[7/10] Comparing with Cell 27H inference frame...")
+
+report_27h = register_source(
+
+    "Cell 27H statistical inference report",
+
+    c27h["Report_Path"],
+
+    c27h["Report_SHA256"]
+
+)
+
+with pd.ExcelFile(report_27h) as book:
+
+    audit(
+
+        "Cell 27H survey design worksheet exists",
+
+        "Survey_Design" in book.sheet_names,
+
+        critical=True
+
+    )
+
+    original_design = pd.read_excel(
+
+        book,
+
+        sheet_name="Survey_Design"
+
+    )
+
+    available_sheets = book.sheet_names
+
+    replicate_audit = (
+
+        pd.read_excel(
+
+            book,
+
+            sheet_name="Replicate_Factor_Audit"
+
+        )
+
+        if "Replicate_Factor_Audit" in available_sheets
+
+        else pd.DataFrame()
+
+    )
+
+    bootstrap_stability = (
+
+        pd.read_excel(
+
+            book,
+
+            sheet_name="Bootstrap_Stability"
+
+        )
+
+        if "Bootstrap_Stability" in available_sheets
+
+        else pd.DataFrame()
+
+    )
+
+print("\nRecorded Cell 27H survey design:")
+
+display(original_design)
+
+
+def normalized_name(name):
+
+    return re.sub(
+
+        r"[^a-z0-9]",
+
+        "",
+
+        str(name).lower()
+
+    )
+
+
+def find_column(
+    df,
+    aliases
+):
+
+    normalized = {
+
+        normalized_name(col): col
+
+        for col in df.columns
+
+    }
+
+    for alias in aliases:
+
+        key = normalized_name(alias)
+
+        if key in normalized:
+
+            return normalized[key]
+
+    return None
+
+
+column_map = {
+
+    "Partition": find_column(
+
+        original_design,
+
+        ["Partition", "Cycle", "Dataset"]
+
+    ),
+
+    "Strata": find_column(
+
+        original_design,
+
+        [
+
+            "Strata",
+
+            "N_Strata",
+
+            "Number_of_Strata",
+
+            "Full_Strata",
+
+            "Full_Design_Strata"
+
+        ]
+
+    ),
+
+    "PSUs": find_column(
+
+        original_design,
+
+        [
+
+            "PSUs",
+
+            "N_PSUs",
+
+            "Number_of_PSUs",
+
+            "Full_PSUs",
+
+            "Full_Design_PSUs"
+
+        ]
+
+    ),
+
+    "DF": find_column(
+
+        original_design,
+
+        [
+
+            "Design_Degrees_of_Freedom",
+
+            "Design_DF",
+
+            "Degrees_of_Freedom",
+
+            "DF"
+
+        ]
+
+    ),
+
+    "Singletons": find_column(
+
+        original_design,
+
+        [
+
+            "Singleton_Strata",
+
+            "Singleton_Strata_N",
+
+            "N_Singleton_Strata"
+
+        ]
+
+    ),
+
+    "Frame_N": find_column(
+
+        original_design,
+
+        [
+
+            "Full_Design_N",
+
+            "Design_Frame_N",
+
+            "Frame_N",
+
+            "Full_Frame_N"
+
+        ]
+
+    )
+
+}
+
+mapping_table = pd.DataFrame([
+
+    {
+
+        "Required_Field": key,
+
+        "Detected_Column": value
+
+    }
+
+    for key, value in column_map.items()
+
+])
+
+recorded_comparison_rows = []
+
+required_fields = [
+
+    "Partition",
+
+    "Strata",
+
+    "PSUs",
+
+    "DF"
+
+]
+
+mapping_complete = all(
+
+    column_map[field] is not None
+
+    for field in required_fields
+
+)
+
+audit(
+
+    "Cell 27H design column mapping",
+
+    mapping_complete,
+
+    column_map
+
+)
+
+if mapping_complete:
+
+    for cycle, info in CYCLES.items():
+
+        partition = info["Partition"]
+
+        selected = original_design.loc[
+
+            original_design[
+
+                column_map["Partition"]
+
+            ].astype(str).eq(partition)
+
+        ]
+
+        if selected.empty:
+
+            selected = original_design.loc[
+
+                original_design[
+
+                    column_map["Partition"]
+
+                ].astype(str).eq(cycle)
+
+            ]
+
+        if len(selected) != 1:
+
+            add_review(
+
+                f"{cycle} recorded inference frame",
+
+                "Manual_Review_Required",
+
+                "Unable to identify exactly one recorded "
+                "design row for this cycle."
+
+            )
+
+            continue
+
+        row = selected.iloc[0]
+
+        full = design_comparison.loc[
+
+            design_comparison["Cycle"].eq(cycle)
+
+            & design_comparison["Frame"].eq("Full_Cycle")
+
+        ].iloc[0]
+
+        recorded_strata = numeric(
+
+            pd.Series([row[column_map["Strata"]]])
+
+        ).iloc[0]
+
+        recorded_psus = numeric(
+
+            pd.Series([row[column_map["PSUs"]]])
+
+        ).iloc[0]
+
+        recorded_df = numeric(
+
+            pd.Series([row[column_map["DF"]]])
+
+        ).iloc[0]
+
+        recorded_n = (
+
+            row[column_map["Frame_N"]]
+
+            if column_map["Frame_N"] is not None
+
+            else np.nan
+
+        )
+
+        same_counts = (
+
+            recorded_strata == full["Strata"]
+
+            and recorded_psus == full["PSUs"]
+
+            and recorded_df
+
+            == full["Design_Degrees_of_Freedom"]
+
+        )
+
+        recorded_comparison_rows.append({
+
+            "Cycle": cycle,
+
+            "Recorded_Frame_N": recorded_n,
+
+            "Original_Full_N":
+
+                info["Expected_Full_N"],
+
+            "Original_Adult_N":
+
+                info["Expected_Adult_N"],
+
+            "Recorded_Strata": recorded_strata,
+
+            "Original_Full_Strata": full["Strata"],
+
+            "Recorded_PSUs": recorded_psus,
+
+            "Original_Full_PSUs": full["PSUs"],
+
+            "Recorded_Design_DF": recorded_df,
+
+            "Original_Full_Design_DF":
+
+                full["Design_Degrees_of_Freedom"],
+
+            "Design_Counts_Match": same_counts
+
+        })
+
+        audit(
+
+            f"{cycle}: recorded design counts match",
+
+            same_counts
+
+        )
+
+recorded_comparison = pd.DataFrame(
+    recorded_comparison_rows
+)
+
+display(recorded_comparison)
+
+# ============================================================
+# 10. LOCATE ACTUAL BOOTSTRAP PSU FRAME ARTIFACTS
+# ============================================================
+
+print("\n[8/10] Inspecting bootstrap frame artifacts...")
+
+# Only files explicitly linked by Cell 27H are considered
+# evidence of the frame used in statistical inference.
+#
+# Other PSU files are not silently substituted.
+
+bootstrap_frame_rows = []
+
+bootstrap_frame_keys = {}
+
+candidate_artifacts = []
+
+for key, value in c27h.items():
+
+    if not isinstance(value, str):
+
+        continue
+
+    lower = key.lower()
+
+    if not lower.endswith("_path"):
+
+        continue
+
+    if not any(
+
+        token in lower
+
+        for token in [
+
+            "psu",
+
+            "design",
+
+            "replicate",
+
+            "bootstrap",
+
+            "frame"
+
+        ]
+
+    ):
+
+        continue
+
+    path = resolve(value)
+
+    candidate_artifacts.append({
+
+        "Checkpoint_Field": key,
+
+        "Path": str(path),
+
+        "Exists": path.exists()
+
+    })
+
+    if not path.exists():
+
+        continue
+
+    if path.suffix.lower() not in [
+
+        ".parquet",
+
+        ".csv"
+
+    ]:
+
+        continue
+
+    hash_key = key[:-5] + "_SHA256"
+
+    expected_hash = c27h.get(hash_key)
+
+    register_source(
+
+        f"Cell 27H artifact: {key}",
+
+        path,
+
+        expected_hash
+
+    )
+
+    # Avoid loading large replicate matrices in full.
+
+    if path.suffix.lower() == ".parquet":
+
+        import pyarrow.parquet as pq
+
+        cols = pq.ParquetFile(path).schema.names
+
+    else:
+
+        cols = pd.read_csv(
+
+            path,
+
+            nrows=0
+
+        ).columns.tolist()
+
+    schema = pd.DataFrame(
+        columns=cols
+    )
+
+    stratum_col = find_column(
+
+        schema,
+
+        ["Survey_Stratum", "Stratum", "SDMVSTRA"]
+
+    )
+
+    psu_col = find_column(
+
+        schema,
+
+        ["Survey_PSU", "PSU", "SDMVPSU"]
+
+    )
+
+    cycle_col = find_column(
+
+        schema,
+
+        ["Cycle", "Partition", "NHANES_Cycle"]
+
+    )
+
+    if stratum_col is None or psu_col is None:
+
+        continue
+
+    selected_cols = [
+
+        stratum_col,
+
+        psu_col
+
+    ]
+
+    if cycle_col is not None:
+
+        selected_cols.append(cycle_col)
+
+    if path.suffix.lower() == ".parquet":
+
+        frame = pd.read_parquet(
+
+            path,
+
+            columns=selected_cols
+
+        )
+
+    else:
+
+        frame = pd.read_csv(
+
+            path,
+
+            usecols=selected_cols
+
+        )
+
+    frame = frame.rename(columns={
+
+        stratum_col: "Survey_Stratum",
+
+        psu_col: "Survey_PSU"
+
+    })
+
+    if cycle_col is not None:
+
+        groups = frame.groupby(
+
+            cycle_col,
+
+            dropna=False
+
+        )
+
+    else:
+
+        groups = [
+
+            ("Unspecified", frame)
+
+        ]
+
+    for label, group in groups:
+
+        label = str(label)
+
+        keys = psu_keys(group)
+
+        for cycle, info in CYCLES.items():
+
+            full_keys = psu_keys(
+
+                FULL_FRAMES[cycle].loc[
+
+                    FULL_FRAMES[cycle]["Valid_Design"]
+
+                ]
+
+            )
+
+            label_matches = (
+
+                label == cycle
+
+                or label == info["Partition"]
+
+            )
+
+            # When the cycle is not explicit, exact PSU
+            # equality is reported as a candidate match,
+            # not proof that the frame was used.
+
+            if not label_matches and label != "Unspecified":
+
+                continue
+
+            identical = keys == full_keys
+
+            bootstrap_frame_rows.append({
+
+                "Checkpoint_Field": key,
+
+                "Artifact_Path": relative(path),
+
+                "Recorded_Label": label,
+
+                "Compared_Cycle": cycle,
+
+                "Artifact_PSU_Count": len(keys),
+
+                "Original_Full_PSU_Count":
+
+                    len(full_keys),
+
+                "Missing_PSUs":
+
+                    len(full_keys - keys),
+
+                "Extra_PSUs":
+
+                    len(keys - full_keys),
+
+                "Identical_PSU_Keys": identical,
+
+                "Explicit_Cycle_Label": label_matches,
+
+                "Hash_Verified":
+
+                    expected_hash is not None,
+
+                "Missing_PSU_Keys":
+
+                    str(sorted(full_keys - keys)),
+
+                "Extra_PSU_Keys":
+
+                    str(sorted(keys - full_keys))
+
+            })
+
+bootstrap_artifact_candidates = pd.DataFrame(
+
+    candidate_artifacts,
+
+    columns=[
+
+        "Checkpoint_Field",
+
+        "Path",
+
+        "Exists"
+
+    ]
+
+)
+
+bootstrap_frame_comparison = pd.DataFrame(
+
+    bootstrap_frame_rows,
+
+    columns=[
+
+        "Checkpoint_Field",
+
+        "Artifact_Path",
+
+        "Recorded_Label",
+
+        "Compared_Cycle",
+
+        "Artifact_PSU_Count",
+
+        "Original_Full_PSU_Count",
+
+        "Missing_PSUs",
+
+        "Extra_PSUs",
+
+        "Identical_PSU_Keys",
+
+        "Explicit_Cycle_Label",
+
+        "Hash_Verified",
+
+        "Missing_PSU_Keys",
+
+        "Extra_PSU_Keys"
+
+    ]
+
+)
+
+display(bootstrap_artifact_candidates)
+
+display(bootstrap_frame_comparison)
+
+# ============================================================
+# 11. RAO-WU BOOTSTRAP STRUCTURAL VERIFICATION
+# ============================================================
+
+print("\n[9/10] Checking bootstrap design properties...")
+
+# This is a synthetic verification of the rescaled
+# PSU bootstrap construction.
+#
+# It does NOT reproduce the Cell 27H bootstrap results
+# and does NOT establish statistical interval validity.
+#
+# For n_h sampled PSUs in stratum h:
+#
+# Draw n_h - 1 PSUs with replacement.
+#
+# Factor:
+# n_h / (n_h - 1) * multiplicity
+#
+# Expected factor = 1.
+
+RNG = np.random.default_rng(42)
+
+DIAGNOSTIC_REPLICATES = 2000
+
+factor_rows = []
+
+for cycle, frame in PSU_FRAMES.items():
+
+    for stratum, group in frame.groupby(
+
+        "Survey_Stratum"
+
+    ):
+
+        n_psu = len(group)
+
+        if n_psu < 2:
+
+            factor_rows.append({
+
+                "Cycle": cycle,
+
+                "Survey_Stratum": stratum,
+
+                "PSUs": n_psu,
+
+                "Diagnostic_Replicates": 0,
+
+                "Expected_Factor": 1.0,
+
+                "Mean_Factor": np.nan,
+
+                "Max_Factor_Mean_Deviation": np.nan,
+
+                "Maximum_Sum_Error": np.nan,
+
+                "Structural_Check_Passed": False,
+
+                "Status": "Singleton_Stratum"
+
+            })
+
+            continue
+
+        multiplicities = RNG.multinomial(
+
+            n_psu - 1,
+
+            np.repeat(
+
+                1.0 / n_psu,
+
+                n_psu
+
+            ),
+
+            size=DIAGNOSTIC_REPLICATES
+
+        )
+
+        factors = (
+
+            n_psu
+
+            / (n_psu - 1)
+
+            * multiplicities
+
+        )
+
+        max_sum_error = np.max(
+
+            np.abs(
+
+                factors.sum(axis=1)
+
+                - n_psu
+
+            )
+
+        )
+
+        max_mean_deviation = np.max(
+
+            np.abs(
+
+                factors.mean(axis=0)
+
+                - 1.0
+
+            )
+
+        )
+
+        passed = (
+
+            np.isfinite(factors).all()
+
+            and (factors >= 0).all()
+
+            and max_sum_error < 1e-10
+
+        )
+
+        factor_rows.append({
+
+            "Cycle": cycle,
+
+            "Survey_Stratum": stratum,
+
+            "PSUs": n_psu,
+
+            "Diagnostic_Replicates":
+
+                DIAGNOSTIC_REPLICATES,
+
+            "Expected_Factor": 1.0,
+
+            "Mean_Factor":
+
+                float(factors.mean()),
+
+            "Max_Factor_Mean_Deviation":
+
+                float(max_mean_deviation),
+
+            "Maximum_Sum_Error":
+
+                float(max_sum_error),
+
+            "Structural_Check_Passed": passed,
+
+            "Status": "Synthetic_Diagnostic"
+
+        })
+
+factor_diagnostics = pd.DataFrame(
+    factor_rows
+)
+
+synthetic_passed = bool(
+
+    factor_diagnostics[
+
+        "Structural_Check_Passed"
+
+    ].all()
+
+)
+
+audit(
+
+    "Synthetic rescaled bootstrap factor checks",
+
+    synthetic_passed
+
+)
+
+# ============================================================
+# 12. FINAL METHODOLOGICAL DECISION
+# ============================================================
+
+adult_support_preserved = bool(
+
+    adult_comparison[
+
+        "Identical_PSU_Support"
+
+    ].all()
+
+)
+
+recorded_counts_match = (
+
+    len(recorded_comparison) == len(CYCLES)
+
+    and recorded_comparison[
+
+        "Design_Counts_Match"
+
+    ].all()
+
+)
+
+full_singletons = int(
+
+    design_comparison.loc[
+
+        design_comparison["Frame"].eq("Full_Cycle"),
+
+        "Singleton_Strata"
+
+    ].sum()
+
+)
+
+# Strong evidence requires a linked artifact with
+# explicit cycle labels, matching PSU keys and
+# a verified checkpoint hash.
+
+exact_frame_evidence = {}
+
+for cycle in CYCLES:
+
+    matched = bootstrap_frame_comparison.loc[
+
+        bootstrap_frame_comparison[
+
+            "Compared_Cycle"
+
+        ].eq(cycle)
+
+        & bootstrap_frame_comparison[
+
+            "Explicit_Cycle_Label"
+
+        ].eq(True)
+
+        & bootstrap_frame_comparison[
+
+            "Identical_PSU_Keys"
+
+        ].eq(True)
+
+        & bootstrap_frame_comparison[
+
+            "Hash_Verified"
+
+        ].eq(True)
+
+    ]
+
+    exact_frame_evidence[cycle] = (
+
+        len(matched) > 0
+
+    )
+
+all_exact_frames_verified = all(
+
+    exact_frame_evidence.values()
+
+)
+
+# A different number of individuals does not by itself
+# require a bootstrap rerun.
+#
+# What matters for a PSU-based resampling scheme is:
+#
+# 1. Complete PSU and stratum support.
+# 2. Correct participant design assignments.
+# 3. Correct survey weights.
+# 4. Correct domain handling.
+# 5. Correct implementation of replicate factors.
+
+if not adult_support_preserved:
+
+    decision = "BOOTSTRAP_FRAME_REVIEW_REQUIRED"
+
+    rerun_status = "Potentially_Required"
+
+    explanation = (
+
+        "The adult restriction removes at least one "
+        "masked PSU from the full-cycle frame. "
+        "Determine whether the original bootstrap "
+        "retained that PSU before deciding on a rerun."
+
+    )
+
+elif not recorded_counts_match:
+
+    decision = "RECORDED_DESIGN_REVIEW_REQUIRED"
+
+    rerun_status = "Undetermined"
+
+    explanation = (
+
+        "Recorded design counts could not be fully "
+        "reconciled with the reconstructed full-cycle "
+        "design. Review the actual Cell 27H frame."
+
+    )
+
+elif full_singletons > 0:
+
+    decision = "SINGLETON_STRATA_REVIEW_REQUIRED"
+
+    rerun_status = "Undetermined"
+
+    explanation = (
+
+        "Singleton strata require an explicitly "
+        "justified variance estimation strategy."
+
+    )
+
+elif not synthetic_passed:
+
+    decision = "BOOTSTRAP_STRUCTURE_REVIEW_REQUIRED"
+
+    rerun_status = "Undetermined"
+
+    explanation = (
+
+        "The synthetic bootstrap structural checks "
+        "identified a design or implementation issue."
+
+    )
+
+elif not all_exact_frames_verified:
+
+    decision = "PSU_SUPPORT_VERIFIED_IMPLEMENTATION_PENDING"
+
+    rerun_status = "Not_Indicated_By_Frame_Counts"
+
+    explanation = (
+
+        "The adult and full-cycle frames preserve "
+        "identical masked PSU support and the recorded "
+        "design counts agree. However, the exact "
+        "bootstrap frame and implementation used "
+        "in Cell 27H could not be fully verified "
+        "from the linked artifacts alone."
+
+    )
+
+else:
+
+    decision = "FRAME_STRUCTURE_VERIFIED"
+
+    rerun_status = "Not_Indicated_By_Frame_Structure"
+
+    explanation = (
+
+        "Full-cycle and adult PSU support agree, "
+        "recorded design counts match, and linked "
+        "bootstrap artifacts reproduce the full "
+        "PSU keys. No rerun is indicated solely "
+        "by the difference in participant frame size. "
+        "Independent methodological review remains "
+        "necessary."
+
+    )
+
+add_review(
+
+    "Adult versus full-cycle frame",
+
+    (
+
+        "Verified"
+
+        if adult_support_preserved
+
+        else "Review_Required"
+
+    ),
+
+    "Comparison based on exact stratum-PSU combinations."
+
+)
+
+add_review(
+
+    "Recorded inference design counts",
+
+    (
+
+        "Verified"
+
+        if recorded_counts_match
+
+        else "Review_Required"
+
+    ),
+
+    "Comparison with Cell 27H Survey_Design worksheet."
+
+)
+
+add_review(
+
+    "Actual bootstrap frame artifact",
+
+    (
+
+        "Structural_Match_Verified"
+
+        if all_exact_frames_verified
+
+        else "Manual_Review_Required"
+
+    ),
+
+    "Exact PSU support must be verified from the "
+    "artifacts used in the original inference."
+
+)
+
+add_review(
+
+    "Survey design assignments",
+
+    "Verified",
+
+    "Analytical participant stratum and PSU assignments "
+    "match original demographic records."
+
+)
+
+add_review(
+
+    "Survey weights",
+
+    "Numerical_Consistency_Verified",
+
+    "MEC and positive phlebotomy weights were compared "
+    "with the original processed component datasets. "
+    "Official weight applicability remains a separate "
+    "methodological question."
+
+)
+
+add_review(
+
+    "Rao-Wu bootstrap implementation",
+
+    "Manual_Review_Required",
+
+    "Review the actual Cell 27H source code, including "
+    "PSU resampling, replicate weight construction, "
+    "domain handling and paired comparisons."
+
+)
+
+add_review(
+
+    "NHANES variance estimation guidance",
+
+    "External_Methodological_Review_Required",
+
+    "Confirm suitability of the selected bootstrap "
+    "method for the NHANES masked variance design "
+    "and consider comparison with an appropriate "
+    "design-based variance estimator."
+
+)
+
+add_review(
+
+    "Confidence interval validity",
+
+    "Not_Established_By_Structural_Audit",
+
+    "Matching PSU support and finite bootstrap "
+    "replicates do not establish nominal confidence "
+    "interval coverage."
+
+)
+
+add_review(
+
+    "Conditional model inference",
+
+    "Document_In_Manuscript",
+
+    "Intervals condition on the frozen prediction "
+    "pipeline and do not propagate model training "
+    "or calibration estimation uncertainty."
+
+)
+
+review_table = pd.DataFrame(
+    REVIEW
+)
+
+decision_table = pd.DataFrame([{
+
+    "Decision": decision,
+
+    "Bootstrap_Rerun_Status": rerun_status,
+
+    "Adult_PSU_Support_Preserved":
+
+        adult_support_preserved,
+
+    "Recorded_Design_Counts_Match":
+
+        bool(recorded_counts_match),
+
+    "Full_Design_Singleton_Strata":
+
+        full_singletons,
+
+    "Exact_Historical_Bootstrap_Frame_Verified":
+
+        exact_frame_evidence["2017-2020"],
+
+    "Exact_Temporal_Bootstrap_Frame_Verified":
+
+        exact_frame_evidence["2021-2023"],
+
+    "Synthetic_Bootstrap_Checks_Passed":
+
+        synthetic_passed,
+
+    "Final_Statistical_Methodology_Approved":
+
+        False,
+
+    "Explanation": explanation
+
+}])
+
+# ============================================================
+# 13. SAVE VERIFICATION ARTIFACTS
+# ============================================================
+
+ARTIFACT_TABLES = {
+
+    "Full_PSU_Frame":
+
+        full_psu_table,
+
+    "Domain_PSU_Frame":
+
+        domain_psu,
+
+    "Participant_Design_Audit":
+
+        participant_audit,
+
+    "Phlebotomy_Weight_Audit":
+
+        phleb,
+
+    "Bootstrap_Frame_Comparison":
+
+        bootstrap_frame_comparison,
+
+    "Synthetic_Bootstrap_Diagnostics":
+
+        factor_diagnostics
+
+}
+
+artifact_rows = []
+
+for name, table in ARTIFACT_TABLES.items():
+
+    path = (
+
+        ARTIFACTS
+
+        / f"Cell27J_{name}.parquet"
+
+    )
+
+    table.to_parquet(
+
+        path,
+
+        index=False
+
+    )
+
+    artifact_rows.append({
+
+        "Artifact": name,
+
+        "Path": relative(path),
+
+        "SHA256": sha256(path),
+
+        "Rows": len(table),
+
+        "Columns": len(table.columns)
+
+    })
+
+artifact_registry = pd.DataFrame(
+    artifact_rows
+)
+
+# ============================================================
+# 14. VERIFY ORIGINAL FILES REMAIN UNCHANGED
+# ============================================================
+
+for source in SOURCE_REGISTRY:
+
+    path = resolve(
+        source["Path"]
+    )
+
+    audit(
+
+        f"Source unchanged: {source['Source']}",
+
+        sha256(path) == source["SHA256"],
+
+        critical=True
+
+    )
+
+for artifact in manifest["Artifacts"]:
+
+    path = resolve(
+        artifact["Path"]
+    )
+
+    audit(
+
+        f"Final frozen verification: {path.name}",
+
+        sha256(path) == artifact["SHA256"],
+
+        critical=True
+
+    )
+
+audit(
+
+    "Final protocol unchanged",
+
+    sha256(protocol_path)
+
+    == c26["Protocol_SHA256"],
+
+    critical=True
+
+)
+
+audit_table = pd.DataFrame(
+    AUDIT
+)
+
+source_registry = pd.DataFrame(
+    SOURCE_REGISTRY
+)
+
+critical_checks = audit_table.loc[
+
+    audit_table["Critical"]
+
+]
+
+all_integrity_passed = bool(
+
+    critical_checks["Passed"].all()
+
+)
+
+# ============================================================
+# 15. EXECUTIVE SUMMARY
+# ============================================================
+
+summary = pd.DataFrame([
+
+    {
+
+        "Metric": "Historical full population",
+
+        "Value": len(FULL_FRAMES["2017-2020"])
+
+    },
+
+    {
+
+        "Metric": "Historical adult population",
+
+        "Value": len(ADULT_FRAMES["2017-2020"])
+
+    },
+
+    {
+
+        "Metric": "Temporal full population",
+
+        "Value": len(FULL_FRAMES["2021-2023"])
+
+    },
+
+    {
+
+        "Metric": "Temporal adult population",
+
+        "Value": len(ADULT_FRAMES["2021-2023"])
+
+    },
+
+    {
+
+        "Metric": "Temporal analytical population",
+
+        "Value": len(temporal)
+
+    },
+
+    {
+
+        "Metric": "Temporal common weighted domain",
+
+        "Value": len(common)
+
+    },
+
+    {
+
+        "Metric": "PSUs lost due to adult restriction",
+
+        "Value": int(
+
+            adult_comparison[
+
+                "PSUs_Lost_By_Age_Filter"
+
+            ].sum()
+
+        )
+
+    },
+
+    {
+
+        "Metric": "Adult PSU support preserved",
+
+        "Value": adult_support_preserved
+
+    },
+
+    {
+
+        "Metric": "Recorded design counts match",
+
+        "Value": bool(recorded_counts_match)
+
+    },
+
+    {
+
+        "Metric": "Full design singleton strata",
+
+        "Value": full_singletons
+
+    },
+
+    {
+
+        "Metric": "Exact historical bootstrap frame verified",
+
+        "Value": exact_frame_evidence["2017-2020"]
+
+    },
+
+    {
+
+        "Metric": "Exact temporal bootstrap frame verified",
+
+        "Value": exact_frame_evidence["2021-2023"]
+
+    },
+
+    {
+
+        "Metric": "Frozen artifacts verified",
+
+        "Value": len(frozen_audit)
+
+    },
+
+    {
+
+        "Metric": "Integrity checks passed",
+
+        "Value": all_integrity_passed
+
+    },
+
+    {
+
+        "Metric": "Total automated checks",
+
+        "Value": len(audit_table)
+
+    },
+
+    {
+
+        "Metric": "Automated checks passed",
+
+        "Value": int(audit_table["Passed"].sum())
+
+    },
+
+    {
+
+        "Metric": "Final structural decision",
+
+        "Value": decision
+
+    },
+
+    {
+
+        "Metric": "Bootstrap rerun status",
+
+        "Value": rerun_status
+
+    },
+
+    {
+
+        "Metric": "Statistical methodology final approval",
+
+        "Value": False
+
+    }
+
+])
+
+# ============================================================
+# 16. EXPORT FINAL VERIFICATION REPORT
+# ============================================================
+
+print("\n[10/10] Exporting final verification report...")
+
+TABLES = {
+
+    "Summary":
+
+        summary,
+
+    "Final_Decision":
+
+        decision_table,
+
+    "Population_Summary":
+
+        population_summary,
+
+    "Design_Comparison":
+
+        design_comparison,
+
+    "Adult_PSU_Comparison":
+
+        adult_comparison,
+
+    "Stratum_Comparison":
+
+        stratum_comparison,
+
+    "Full_PSU_Frame":
+
+        full_psu_table,
+
+    "Missing_Design_Records":
+
+        missing_design,
+
+    "Participant_Design_Audit":
+
+        participant_audit,
+
+    "MEC_Weight_Comparison":
+
+        weight_comparison,
+
+    "Phlebotomy_Summary":
+
+        phlebotomy_summary,
+
+    "Phlebotomy_Weight_Audit":
+
+        phleb,
+
+    "Domain_Summary":
+
+        domain_summary,
+
+    "Domain_PSU_Frame":
+
+        domain_psu,
+
+    "Recorded_Cell27H_Design":
+
+        original_design,
+
+    "Design_Column_Mapping":
+
+        mapping_table,
+
+    "Recorded_Design_Comparison":
+
+        recorded_comparison,
+
+    "Bootstrap_Artifact_Candidates":
+
+        bootstrap_artifact_candidates,
+
+    "Bootstrap_Frame_Comparison":
+
+        bootstrap_frame_comparison,
+
+    "Synthetic_Bootstrap_Checks":
+
+        factor_diagnostics,
+
+    "Original_Replicate_Audit":
+
+        replicate_audit,
+
+    "Original_Bootstrap_Stability":
+
+        bootstrap_stability,
+
+    "Methodological_Review":
+
+        review_table,
+
+    "Frozen_Artifact_Audit":
+
+        frozen_audit,
+
+    "Automated_Validation":
+
+        audit_table,
+
+    "Source_Registry":
+
+        source_registry,
+
+    "Artifact_Registry":
+
+        artifact_registry
+
+}
+
+report_path = (
+
+    OUTPUT
+
+    / "27J_Final_Survey_Design_Verification.xlsx"
+
+)
+
+temporary_report = report_path.with_suffix(
+    ".tmp.xlsx"
+)
+
+with pd.ExcelWriter(
+
+    temporary_report,
+
+    engine="openpyxl"
+
+) as writer:
+
+    for name, table in TABLES.items():
+
+        sheet = name[:31]
+
+        table.to_excel(
+
+            writer,
+
+            sheet_name=sheet,
+
+            index=False
+
+        )
+
+        ws = writer.sheets[sheet]
+
+        ws.freeze_panes = "A2"
+
+        ws.auto_filter.ref = ws.dimensions
+
+        ws.sheet_view.showGridLines = False
+
+        for cell in ws[1]:
+
+            cell.font = Font(
+
+                name="Times New Roman",
+
+                size=11,
+
+                bold=True,
+
+                color="FFFFFF"
+
+            )
+
+            cell.fill = PatternFill(
+
+                "solid",
+
+                fgColor="263E55"
+
+            )
+
+            cell.alignment = Alignment(
+
+                vertical="center",
+
+                wrap_text=True
+
+            )
+
+        ws.row_dimensions[1].height = 32
+
+        for row in ws.iter_rows(min_row=2):
+
+            for cell in row:
+
+                cell.font = Font(
+
+                    name="Times New Roman",
+
+                    size=11
+
+                )
+
+                if isinstance(cell.value, float):
+
+                    cell.number_format = "0.000000"
+
+        for idx in range(
+
+            1,
+
+            ws.max_column + 1
+
+        ):
+
+            values = [
+
+                str(
+
+                    ws.cell(
+
+                        row=r,
+
+                        column=idx
+
+                    ).value or ""
+
+                )
+
+                for r in range(
+
+                    1,
+
+                    min(ws.max_row, 100) + 1
+
+                )
+
+            ]
+
+            width = min(
+
+                max(
+
+                    max(
+
+                        map(len, values),
+
+                        default=12
+
+                    ) + 2,
+
+                    14
+
+                ),
+
+                75
+
+            )
+
+            ws.column_dimensions[
+
+                get_column_letter(idx)
+
+            ].width = width
+
+os.replace(
+
+    temporary_report,
+
+    report_path
+
+)
+
+for name, table in TABLES.items():
+
+    table.to_csv(
+
+        OUTPUT / f"Cell27J_{name}.csv",
+
+        index=False
+
+    )
+
+with pd.ExcelFile(report_path) as book:
+
+    assert len(book.sheet_names) == len(TABLES)
+
+# ============================================================
+# 17. WRITE FINAL VERIFICATION NARRATIVE
+# ============================================================
+
+narrative = f"""
+# Final Survey Design Verification
+
+Version: {VERSION}
+
+## Purpose
+
+This verification evaluates whether the difference
+between the full-cycle and adult-only survey design
+frames changes the masked stratum-PSU support used
+for survey-adjusted statistical inference.
+
+## Results
+
+Historical full population:
+{len(FULL_FRAMES["2017-2020"]):,}
+
+Historical adult population:
+{len(ADULT_FRAMES["2017-2020"]):,}
+
+Temporal full population:
+{len(FULL_FRAMES["2021-2023"]):,}
+
+Temporal adult population:
+{len(ADULT_FRAMES["2021-2023"]):,}
+
+Temporal analytical population:
+{len(temporal):,}
+
+Temporal common weighted domain:
+{len(common):,}
+
+Adult PSU support preserved:
+{adult_support_preserved}
+
+Recorded design counts match:
+{bool(recorded_counts_match)}
+
+Exact historical bootstrap frame verified:
+{exact_frame_evidence["2017-2020"]}
+
+Exact temporal bootstrap frame verified:
+{exact_frame_evidence["2021-2023"]}
+
+Full design singleton strata:
+{full_singletons}
+
+## Decision
+
+{decision}
+
+## Bootstrap rerun status
+
+{rerun_status}
+
+## Interpretation
+
+{explanation}
+
+## Important limitations
+
+This structural audit does not establish the
+statistical validity of the bootstrap confidence
+intervals.
+
+The actual Cell 27H implementation, official
+NHANES survey guidance, domain handling, and
+variance estimation assumptions must be reviewed.
+
+The synthetic bootstrap diagnostic is not a
+reproduction of the original inference.
+
+No predictive model, calibrator, conformal
+threshold or clinical decision threshold was
+modified.
+
+The original research results remain unchanged.
+
+Final statistical methodology approval: False.
+
+Journal submission approval: False.
+"""
+
+narrative_path = (
+
+    OUTPUT
+
+    / "Final_Survey_Verification_Summary.md"
+
+)
+
+narrative_path.write_text(
+
+    narrative.strip(),
+
+    encoding="utf-8"
+
+)
+
+# ============================================================
+# 18. FINAL CHECKPOINT
+# ============================================================
+
+final_checkpoint = {
+
+    "Stage": "27J",
+
+    "Version": VERSION,
+
+    "Execution_Date_UTC":
+
+        datetime.now(timezone.utc).isoformat(),
+
+    "Status":
+
+        "Structural_Verification_Completed",
+
+    "All_Integrity_Checks_Passed":
+
+        all_integrity_passed,
+
+    "All_Automated_Checks_Passed":
+
+        bool(audit_table["Passed"].all()),
+
+    "Survey_Design_Verification_Completed":
+
+        True,
+
+    "Adult_PSU_Support_Preserved":
+
+        adult_support_preserved,
+
+    "Recorded_Design_Counts_Match":
+
+        bool(recorded_counts_match),
+
+    "Exact_Bootstrap_Frame_Verified":
+
+        all_exact_frames_verified,
+
+    "Exact_Historical_Bootstrap_Frame_Verified":
+
+        exact_frame_evidence["2017-2020"],
+
+    "Exact_Temporal_Bootstrap_Frame_Verified":
+
+        exact_frame_evidence["2021-2023"],
+
+    "Synthetic_Bootstrap_Checks_Passed":
+
+        synthetic_passed,
+
+    "Full_Design_Singleton_Strata":
+
+        full_singletons,
+
+    "PSUs_Lost_By_Adult_Restriction":
+
+        int(
+
+            adult_comparison[
+
+                "PSUs_Lost_By_Age_Filter"
+
+            ].sum()
+
+        ),
+
+    "Final_Structural_Decision":
+
+        decision,
+
+    "Bootstrap_Rerun_Status":
+
+        rerun_status,
+
+    "Bootstrap_Inference_Recomputed":
+
+        False,
+
+    "New_Hypothesis_Testing_Performed":
+
+        False,
+
+    "Base_Models_Retrained":
+
+        False,
+
+    "Preprocessing_Refitted":
+
+        False,
+
+    "Calibrators_Refitted":
+
+        False,
+
+    "Conformal_Thresholds_Refitted":
+
+        False,
+
+    "Threshold_Optimization_Performed":
+
+        False,
+
+    "Original_Data_Modified":
+
+        False,
+
+    "Frozen_Protocol_Modified":
+
+        False,
+
+    "Previous_Results_Modified":
+
+        False,
+
+    "Final_Protocol_Locked":
+
+        True,
+
+    "Frozen_Artifacts_Verified":
+
+        len(frozen_audit),
+
+    "Temporal_Cohort_N":
+
+        len(temporal),
+
+    "Common_Weighted_Comparison_N":
+
+        len(common),
+
+    "Final_Statistical_Methodology_Approved":
+
+        False,
+
+    "External_Methodological_Review_Required":
+
+        True,
+
+    "Literature_Review_Can_Proceed":
+
+        True,
+
+    "Journal_Submission_Ready":
+
+        False,
+
+    "Final_Protocol_SHA256":
+
+        sha256(protocol_path),
+
+    "Frozen_Manifest_SHA256":
+
+        sha256(manifest_path),
+
+    "Cell27H_Report_SHA256":
+
+        sha256(report_27h),
+
+    "Report_Path":
+
+        relative(report_path),
+
+    "Report_SHA256":
+
+        sha256(report_path),
+
+    "Narrative_Path":
+
+        relative(narrative_path),
+
+    "Narrative_SHA256":
+
+        sha256(narrative_path),
+
+    "Excel_Worksheets":
+
+        len(TABLES),
+
+    "Automated_Checks":
+
+        len(audit_table),
+
+    "Automated_Checks_Passed":
+
+        int(audit_table["Passed"].sum()),
+
+    "Execution_Minutes":
+
+        (time.time() - START) / 60
+
+}
+
+write_json(
+
+    final_checkpoint,
+
+    CHECKPOINTS
+
+    / "Cell_27J_Checkpoint.json"
+
+)
+
+# ============================================================
+# 19. FINAL DISPLAY
+# ============================================================
+
+print("\n" + "="*80)
+
+print("CELL 27J COMPLETED")
+
+print("="*80)
+
+print("\nPOPULATION SUMMARY")
+
+display(population_summary)
+
+print("\nFULL VS ADULT SURVEY DESIGN")
+
+display(design_comparison)
+
+print("\nEXACT PSU SUPPORT COMPARISON")
+
+display(adult_comparison)
+
+print("\nANALYTICAL DOMAIN SUMMARY")
+
+display(domain_summary)
+
+print("\nRECORDED CELL 27H DESIGN COMPARISON")
+
+display(recorded_comparison)
+
+print("\nACTUAL BOOTSTRAP FRAME COMPARISON")
+
+display(bootstrap_frame_comparison)
+
+print("\nPHLEBOTOMY WEIGHT VERIFICATION")
+
+display(phlebotomy_summary)
+
+print("\nFINAL DECISION")
+
+display(decision_table.T)
+
+print("\nMETHODOLOGICAL REVIEW")
+
+display(review_table)
+
+print("\nFAILED OR UNRESOLVED AUTOMATED CHECKS")
+
+display(
+
+    audit_table.loc[
+
+        ~audit_table["Passed"]
+
+    ]
+
+)
+
+print("\n" + "="*80)
+
+print("FINAL STRUCTURAL DECISION:")
+
+print(decision)
+
+print("\nBOOTSTRAP RERUN STATUS:")
+
+print(rerun_status)
+
+print("\nINTERPRETATION:")
+
+print(explanation)
+
+print("\nREPORT SAVED TO:")
+
+print(report_path)
+
+print("\nCHECKPOINT SAVED TO:")
+
+print(
+
+    CHECKPOINTS
+
+    / "Cell_27J_Checkpoint.json"
+
+)
+
+print("\nExecution time:")
+
+print(
+
+    round(
+
+        (time.time() - START) / 60,
+
+        2
+
+    ),
+
+    "minutes"
+
+)
+
+print("="*80)
+
+gc.collect()

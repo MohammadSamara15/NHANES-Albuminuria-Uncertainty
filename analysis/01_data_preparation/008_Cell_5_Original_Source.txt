@@ -1,0 +1,618 @@
+# ============================================================
+# Cell 5: Cross-Cycle Variable Harmonization Assessment
+# ============================================================
+
+import pandas as pd
+import numpy as np
+import json
+
+from pathlib import Path
+from datetime import datetime
+from itertools import combinations
+
+# ------------------------------------------------------------
+# 1. Project directories
+# ------------------------------------------------------------
+
+BASE_DIR = Path('/content/drive/MyDrive/NHANES_Research')
+
+MERGED_DIR = BASE_DIR / '02_Processed_Data' / 'Merged_Cycles'
+
+HARMONIZATION_DIR = (
+    BASE_DIR / '07_Results' / 'Data_Harmonization'
+)
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+HARMONIZATION_DIR.mkdir(parents=True, exist_ok=True)
+CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+
+CYCLES = ['2015-2016', '2017-2020', '2021-2023']
+
+# ------------------------------------------------------------
+# 2. Load merged datasets from Google Drive
+# ------------------------------------------------------------
+
+merged_datasets = {}
+adult_datasets = {}
+
+for cycle in CYCLES:
+
+    file_path = (
+        MERGED_DIR /
+        f"NHANES_{cycle.replace('-', '_')}_Merged.parquet"
+    )
+
+    df = pd.read_parquet(file_path)
+
+    assert df['SEQN'].is_unique
+    assert df.columns.is_unique
+
+    merged_datasets[cycle] = df
+
+    adult_datasets[cycle] = df.loc[
+        df['RIDAGEYR'] >= 20
+    ].copy()
+
+    print(
+        f"[OK] {cycle} | "
+        f"Total: {len(df):,} | "
+        f"Adults: {len(adult_datasets[cycle]):,} | "
+        f"Columns: {df.shape[1]}"
+    )
+
+# ------------------------------------------------------------
+# 3. Identify common and cycle-specific variables
+# ------------------------------------------------------------
+
+variable_sets = {
+    cycle: set(df.columns)
+    for cycle, df in merged_datasets.items()
+}
+
+common_variables = set.intersection(
+    *variable_sets.values()
+)
+
+all_variables = set.union(
+    *variable_sets.values()
+)
+
+print("\n" + "=" * 70)
+print("CROSS-CYCLE VARIABLE AVAILABILITY")
+print("=" * 70)
+
+print(f"Total distinct variable names: {len(all_variables)}")
+print(f"Common variable names: {len(common_variables)}")
+
+availability_records = []
+
+for variable in sorted(all_variables):
+
+    record = {'Variable': variable}
+
+    for cycle in CYCLES:
+
+        df = adult_datasets[cycle]
+
+        available = variable in df.columns
+
+        record[f'Available_{cycle}'] = available
+
+        if available:
+
+            record[f'Missing_Pct_{cycle}'] = (
+                df[variable].isna().mean() * 100
+            )
+
+            record[f'Unique_Values_{cycle}'] = (
+                df[variable].nunique()
+            )
+
+        else:
+
+            record[f'Missing_Pct_{cycle}'] = np.nan
+            record[f'Unique_Values_{cycle}'] = np.nan
+
+    record['Available_Cycles'] = sum(
+        variable in variable_sets[c]
+        for c in CYCLES
+    )
+
+    availability_records.append(record)
+
+availability_df = pd.DataFrame(availability_records)
+
+common_df = availability_df.loc[
+    availability_df['Available_Cycles'] == 3
+].copy()
+
+two_cycles_df = availability_df.loc[
+    availability_df['Available_Cycles'] == 2
+].copy()
+
+one_cycle_df = availability_df.loc[
+    availability_df['Available_Cycles'] == 1
+].copy()
+
+print(f"Available in all 3 cycles: {len(common_df)}")
+print(f"Available in 2 cycles: {len(two_cycles_df)}")
+print(f"Available in 1 cycle: {len(one_cycle_df)}")
+
+# ------------------------------------------------------------
+# 4. Pairwise variable overlap
+# ------------------------------------------------------------
+
+overlap_records = []
+
+for cycle_a, cycle_b in combinations(CYCLES, 2):
+
+    set_a = variable_sets[cycle_a]
+    set_b = variable_sets[cycle_b]
+
+    intersection = set_a & set_b
+    union = set_a | set_b
+
+    overlap_records.append({
+        'Cycle_A': cycle_a,
+        'Cycle_B': cycle_b,
+        'Common_Variables': len(intersection),
+        'Union_Variables': len(union),
+        'Jaccard_Similarity': (
+            len(intersection) / len(union)
+        )
+    })
+
+overlap_df = pd.DataFrame(overlap_records)
+
+print("\nPAIRWISE VARIABLE OVERLAP")
+
+display(overlap_df.round(4))
+
+# ------------------------------------------------------------
+# 5. Preliminary candidate variable dictionary
+# ------------------------------------------------------------
+
+candidate_variables = {
+
+    'Demographics': {
+        'RIDAGEYR': 'Age',
+        'RIAGENDR': 'Gender',
+        'RIDRETH3': 'Race/Ethnicity',
+        'DMDEDUC2': 'Education',
+        'INDFMPIR': 'Family income-to-poverty ratio'
+    },
+
+    'Anthropometric': {
+        'BMXBMI': 'Body mass index',
+        'BMXWT': 'Body weight',
+        'BMXHT': 'Height',
+        'BMXWAIST': 'Waist circumference'
+    },
+
+    'Medical_History': {
+        'DIQ010': 'Diagnosed diabetes',
+        'BPQ020': 'Diagnosed hypertension',
+        'BPQ040A': 'Blood pressure medication history',
+        'MCQ160B': 'Congestive heart failure',
+        'MCQ160C': 'Coronary heart disease',
+        'MCQ160D': 'Angina',
+        'MCQ160E': 'Heart attack',
+        'MCQ160F': 'Stroke'
+    },
+
+    'Lifestyle': {
+        'SMQ020': 'Lifetime cigarette smoking',
+        'SMQ040': 'Current smoking status',
+        'PAQ605': 'Vigorous work activity',
+        'PAQ620': 'Moderate work activity',
+        'PAQ650': 'Vigorous recreational activity',
+        'PAQ665': 'Moderate recreational activity',
+        'PAD680': 'Sedentary time'
+    },
+
+    'Healthcare': {
+        'HIQ011': 'Health insurance coverage',
+        'HUQ030': 'Routine healthcare access'
+    },
+
+    'Hematology': {
+        'LBXWBCSI': 'White blood cell count',
+        'LBXRBCSI': 'Red blood cell count',
+        'LBXHGB': 'Hemoglobin',
+        'LBXHCT': 'Hematocrit',
+        'LBXMCVSI': 'Mean corpuscular volume',
+        'LBXPLTSI': 'Platelet count',
+        'LBXRDW': 'Red cell distribution width'
+    },
+
+    'Biochemistry': {
+        'LBXSCR': 'Serum creatinine',
+        'LBXSBU': 'Blood urea nitrogen',
+        'LBXSAL': 'Serum albumin',
+        'LBXSUA': 'Uric acid',
+        'LBXSATSI': 'ALT',
+        'LBXSASSI': 'AST',
+        'LBXSAPSI': 'Alkaline phosphatase',
+        'LBXSTP': 'Total protein',
+        'LBXSNA': 'Sodium',
+        'LBXSK': 'Potassium',
+        'LBXSCL': 'Chloride',
+        'LBXSCA': 'Calcium',
+        'LBXSPH': 'Phosphorus'
+    },
+
+    'Metabolic': {
+        'LBXGH': 'HbA1c',
+        'LBDHDD': 'HDL cholesterol',
+        'LBXTC': 'Total cholesterol'
+    },
+
+    'Inflammation': {
+        'LBXHSCRP': 'High-sensitivity CRP'
+    },
+
+    'Optional_Fasting': {
+        'LBXGLU': 'Fasting glucose',
+        'LBXTR': 'Triglycerides'
+    },
+
+    'Outcome_Components': {
+        'URXUMA': 'Urine albumin',
+        'URXUCR': 'Urine creatinine',
+        'URDACT': 'Urine albumin-to-creatinine ratio'
+    }
+}
+
+# ------------------------------------------------------------
+# 6. Assess candidate variable availability
+# ------------------------------------------------------------
+
+candidate_records = []
+
+for category, variables in candidate_variables.items():
+
+    for variable, description in variables.items():
+
+        record = {
+            'Category': category,
+            'Variable': variable,
+            'Description': description,
+            'Role': (
+                'Outcome_Component'
+                if category == 'Outcome_Components'
+                else 'Optional_Predictor'
+                if category == 'Optional_Fasting'
+                else 'Candidate_Predictor'
+            )
+        }
+
+        for cycle in CYCLES:
+
+            df = adult_datasets[cycle]
+
+            available = variable in df.columns
+
+            record[f'Available_{cycle}'] = available
+
+            record[f'Missing_Pct_{cycle}'] = (
+                df[variable].isna().mean() * 100
+                if available else np.nan
+            )
+
+        record['Available_Cycles'] = sum(
+            variable in variable_sets[c]
+            for c in CYCLES
+        )
+
+        candidate_records.append(record)
+
+candidate_df = pd.DataFrame(candidate_records)
+
+candidate_common_df = candidate_df.loc[
+    candidate_df['Available_Cycles'] == 3
+].copy()
+
+candidate_review_df = candidate_df.loc[
+    candidate_df['Available_Cycles'] < 3
+].copy()
+
+print("\n" + "=" * 70)
+print("CANDIDATE VARIABLE SUMMARY")
+print("=" * 70)
+
+print(f"Total candidate entries: {len(candidate_df)}")
+
+print(
+    f"Available in all cycles: "
+    f"{len(candidate_common_df)}"
+)
+
+print(
+    f"Require harmonization review: "
+    f"{len(candidate_review_df)}"
+)
+
+display(
+    candidate_df.groupby('Category')
+    .agg(
+        Candidate_Entries=('Variable', 'count'),
+        Available_All_Cycles=(
+            'Available_Cycles',
+            lambda x: (x == 3).sum()
+        )
+    )
+    .reset_index()
+)
+
+print("\nCANDIDATES REQUIRING REVIEW")
+
+display(candidate_review_df)
+
+# ------------------------------------------------------------
+# 7. Blood pressure harmonization assessment
+# ------------------------------------------------------------
+
+bp_mapping = {
+
+    'SBP_1': {
+        '2015-2016': 'BPXSY1',
+        '2017-2020': 'BPXOSY1',
+        '2021-2023': 'BPXOSY1'
+    },
+
+    'SBP_2': {
+        '2015-2016': 'BPXSY2',
+        '2017-2020': 'BPXOSY2',
+        '2021-2023': 'BPXOSY2'
+    },
+
+    'SBP_3': {
+        '2015-2016': 'BPXSY3',
+        '2017-2020': 'BPXOSY3',
+        '2021-2023': 'BPXOSY3'
+    },
+
+    'DBP_1': {
+        '2015-2016': 'BPXDI1',
+        '2017-2020': 'BPXODI1',
+        '2021-2023': 'BPXODI1'
+    },
+
+    'DBP_2': {
+        '2015-2016': 'BPXDI2',
+        '2017-2020': 'BPXODI2',
+        '2021-2023': 'BPXODI2'
+    },
+
+    'DBP_3': {
+        '2015-2016': 'BPXDI3',
+        '2017-2020': 'BPXODI3',
+        '2021-2023': 'BPXODI3'
+    }
+}
+
+bp_records = []
+
+for harmonized_name, mapping in bp_mapping.items():
+
+    for cycle, original_name in mapping.items():
+
+        df = adult_datasets[cycle]
+
+        available = original_name in df.columns
+
+        bp_records.append({
+
+            'Harmonized_Variable': harmonized_name,
+            'Cycle': cycle,
+            'Original_Variable': original_name,
+            'Available': available,
+            'Missing_Percentage': (
+                df[original_name].isna().mean() * 100
+                if available else np.nan
+            ),
+            'Protocol_Review_Required': True
+        })
+
+bp_mapping_df = pd.DataFrame(bp_records)
+
+print("\nBLOOD PRESSURE MAPPING")
+
+display(bp_mapping_df.round(2))
+
+# ------------------------------------------------------------
+# 8. Identify survey design variables
+# ------------------------------------------------------------
+
+survey_records = []
+
+for cycle, df in merged_datasets.items():
+
+    survey_columns = [
+        col for col in df.columns
+        if col.startswith(('WT', 'SDMV'))
+    ]
+
+    for col in survey_columns:
+
+        survey_records.append({
+
+            'Cycle': cycle,
+            'Variable': col,
+            'Missing_Percentage': (
+                df[col].isna().mean() * 100
+            ),
+            'Role': 'Survey_Design_Not_Predictor'
+        })
+
+survey_df = pd.DataFrame(survey_records)
+
+print("\nSURVEY DESIGN VARIABLES")
+
+display(survey_df.round(2))
+
+# ------------------------------------------------------------
+# 9. Preliminary outcome availability
+# ------------------------------------------------------------
+
+outcome_records = []
+
+for cycle, df in adult_datasets.items():
+
+    record = {
+        'Cycle': cycle,
+        'Adults': len(df),
+        'URDACT_Available': 'URDACT' in df.columns
+    }
+
+    if 'URDACT' in df.columns:
+
+        uacr = pd.to_numeric(
+            df['URDACT'],
+            errors='coerce'
+        )
+
+        valid = (
+            uacr.notna()
+            & np.isfinite(uacr)
+            & (uacr >= 0)
+        )
+
+        positive = valid & (uacr >= 30)
+        negative = valid & (uacr < 30)
+
+        record.update({
+
+            'Valid_UACR': int(valid.sum()),
+            'Missing_or_Invalid_UACR': int((~valid).sum()),
+            'Albuminuria_Cases': int(positive.sum()),
+            'Non_Albuminuria_Cases': int(negative.sum()),
+            'Unweighted_Prevalence_Pct': (
+                100 * positive.sum() / valid.sum()
+                if valid.sum() > 0 else np.nan
+            )
+        })
+
+    outcome_records.append(record)
+
+outcome_df = pd.DataFrame(outcome_records)
+
+print("\n" + "=" * 70)
+print("PRELIMINARY OUTCOME AVAILABILITY")
+print("=" * 70)
+
+display(outcome_df.round(3))
+
+# ------------------------------------------------------------
+# 10. Save harmonization assessment reports
+# ------------------------------------------------------------
+
+report_path = (
+    HARMONIZATION_DIR /
+    '04_Variable_Harmonization_Assessment.xlsx'
+)
+
+with pd.ExcelWriter(
+    report_path,
+    engine='openpyxl'
+) as writer:
+
+    availability_df.to_excel(
+        writer, sheet_name='All_Variables', index=False
+    )
+
+    common_df.to_excel(
+        writer, sheet_name='Common_Variables', index=False
+    )
+
+    two_cycles_df.to_excel(
+        writer, sheet_name='Two_Cycles', index=False
+    )
+
+    one_cycle_df.to_excel(
+        writer, sheet_name='One_Cycle', index=False
+    )
+
+    overlap_df.to_excel(
+        writer, sheet_name='Pairwise_Overlap', index=False
+    )
+
+    candidate_df.to_excel(
+        writer, sheet_name='Candidate_Variables', index=False
+    )
+
+    candidate_review_df.to_excel(
+        writer, sheet_name='Candidates_Review', index=False
+    )
+
+    bp_mapping_df.to_excel(
+        writer, sheet_name='BP_Mapping', index=False
+    )
+
+    survey_df.to_excel(
+        writer, sheet_name='Survey_Design', index=False
+    )
+
+    outcome_df.to_excel(
+        writer, sheet_name='Outcome_Availability', index=False
+    )
+
+# Machine-readable reports
+
+reports = {
+    'Variable_Availability': availability_df,
+    'Common_Variables': common_df,
+    'Candidate_Variables': candidate_df,
+    'Candidates_Review': candidate_review_df,
+    'Blood_Pressure_Mapping': bp_mapping_df,
+    'Survey_Design_Variables': survey_df,
+    'Outcome_Availability': outcome_df
+}
+
+for name, report in reports.items():
+
+    report.to_csv(
+        HARMONIZATION_DIR / f'{name}.csv',
+        index=False
+    )
+
+# ------------------------------------------------------------
+# 11. Save checkpoint
+# ------------------------------------------------------------
+
+checkpoint = {
+
+    'Stage': 'Cell_5_Harmonization_Assessment',
+    'Status': 'Assessment_Completed',
+    'Execution_Date': datetime.now().isoformat(),
+    'Cycles': len(CYCLES),
+    'Total_Distinct_Variables': len(all_variables),
+    'Common_Variable_Names': len(common_variables),
+    'Candidate_Entries': len(candidate_df),
+    'Candidates_Available_All_Cycles': len(candidate_common_df),
+    'Candidates_Require_Review': len(candidate_review_df),
+    'Codebook_Review_Completed': False
+
+}
+
+checkpoint_path = (
+    CHECKPOINT_DIR / 'Cell_5_Checkpoint.json'
+)
+
+with open(checkpoint_path, 'w') as f:
+
+    json.dump(checkpoint, f, indent=4)
+
+print("\n" + "=" * 70)
+print("FINAL HARMONIZATION ASSESSMENT")
+print("=" * 70)
+
+for key, value in checkpoint.items():
+    print(f"{key}: {value}")
+
+print(f"\n[OK] Report saved to:\n{report_path}")
+
+print(f"\n[OK] Checkpoint saved to:\n{checkpoint_path}")
+
+print("\nCell 5 assessment completed successfully.")

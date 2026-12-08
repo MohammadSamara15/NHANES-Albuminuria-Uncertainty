@@ -1,0 +1,206 @@
+# ============================================================
+# Cell 2: Import Libraries and Verify Raw Data Files
+# ============================================================
+
+import os
+import sys
+import random
+import zipfile
+import platform
+import json
+import numpy as np
+import pandas as pd
+
+from pathlib import Path
+from datetime import datetime
+
+# ------------------------------------------------------------
+# 1. Reproducibility
+# ------------------------------------------------------------
+
+RANDOM_SEED = 42
+
+random.seed(RANDOM_SEED)
+np.random.seed(RANDOM_SEED)
+
+# ------------------------------------------------------------
+# 2. Define project directories
+# ------------------------------------------------------------
+
+BASE_DIR = Path('/content/drive/MyDrive/NHANES_Research')
+
+RAW_DIR = BASE_DIR / '01_Raw_Data'
+PROCESSED_DIR = BASE_DIR / '02_Processed_Data'
+RESULTS_DIR = BASE_DIR / '07_Results'
+LOGS_DIR = BASE_DIR / '10_Logs'
+
+# ------------------------------------------------------------
+# 3. Define expected ZIP files
+# ------------------------------------------------------------
+
+ZIP_FILES = {
+    '2015-2016': RAW_DIR / 'NHANES_2015_2016.zip',
+    '2017-2020': RAW_DIR / 'NHANES_2017_2020.zip',
+    '2021-2023': RAW_DIR / 'NHANES_2021_2023.zip'
+}
+
+# ------------------------------------------------------------
+# 4. Verify file availability and ZIP integrity
+# ------------------------------------------------------------
+
+inventory = []
+
+for cycle, file_path in ZIP_FILES.items():
+
+    print("=" * 65)
+    print(f"NHANES Cycle: {cycle}")
+    print("=" * 65)
+
+    if not file_path.exists():
+        print(f"[ERROR] File not found: {file_path.name}")
+        continue
+
+    print(f"[OK] File found: {file_path.name}")
+    print(f"File size: {file_path.stat().st_size / 1024**2:.2f} MB")
+
+    try:
+        with zipfile.ZipFile(file_path, 'r') as z:
+
+            corrupted_file = z.testzip()
+
+            if corrupted_file is not None:
+                print(f"[ERROR] Corrupted file: {corrupted_file}")
+                continue
+
+            print("[OK] ZIP integrity verified")
+
+            xpt_files = [
+                f for f in z.namelist()
+                if f.lower().endswith('.xpt')
+                and not f.startswith('__MACOSX/')
+            ]
+
+            print(f"Number of XPT files: {len(xpt_files)}")
+            print("\nAvailable datasets:")
+
+            for file in sorted(xpt_files):
+
+                file_name = Path(file).name
+
+                print(f"  - {file_name}")
+
+                inventory.append({
+                    'Cycle': cycle,
+                    'ZIP_File': file_path.name,
+                    'Dataset': file_name,
+                    'Internal_Path': file,
+                    'Size_MB': round(
+                        z.getinfo(file).file_size / 1024**2, 4
+                    )
+                })
+
+    except zipfile.BadZipFile:
+        print("[ERROR] Invalid ZIP file")
+
+# ------------------------------------------------------------
+# 5. Create dataset inventory
+# ------------------------------------------------------------
+
+inventory_df = pd.DataFrame(
+    inventory,
+    columns=[
+        'Cycle', 'ZIP_File', 'Dataset',
+        'Internal_Path', 'Size_MB'
+    ]
+)
+
+print("\n" + "=" * 65)
+print("DATA INVENTORY SUMMARY")
+print("=" * 65)
+
+if not inventory_df.empty:
+
+    summary = (
+        inventory_df.groupby('Cycle')
+        .agg(
+            Number_of_Files=('Dataset', 'count'),
+            Total_Size_MB=('Size_MB', 'sum')
+        )
+        .reset_index()
+    )
+
+    display(summary)
+
+    # Verify BPXO_L availability
+    bp_available = (
+        (inventory_df['Cycle'] == '2021-2023') &
+        (inventory_df['Dataset'].str.upper() == 'BPXO_L.XPT')
+    ).any()
+
+    print(f"\nBPXO_L available: {bp_available}")
+
+    # Check duplicate dataset names
+    duplicates = inventory_df[
+        inventory_df.duplicated(
+            subset=['Cycle', 'Dataset'],
+            keep=False
+        )
+    ]
+
+    print(f"Duplicate dataset entries: {len(duplicates)}")
+
+    if not duplicates.empty:
+        display(duplicates)
+
+    # --------------------------------------------------------
+    # 6. Save inventory to Google Drive
+    # --------------------------------------------------------
+
+    inventory_path = RESULTS_DIR / '01_Raw_Data_Inventory.xlsx'
+
+    with pd.ExcelWriter(inventory_path, engine='openpyxl') as writer:
+
+        inventory_df.to_excel(
+            writer,
+            sheet_name='File_Inventory',
+            index=False
+        )
+
+        summary.to_excel(
+            writer,
+            sheet_name='Cycle_Summary',
+            index=False
+        )
+
+        duplicates.to_excel(
+            writer,
+            sheet_name='Duplicate_Files',
+            index=False
+        )
+
+    print(f"\n[OK] Inventory saved to:\n{inventory_path}")
+
+else:
+    print("[ERROR] No XPT files were found.")
+
+# ------------------------------------------------------------
+# 7. Save reproducibility information
+# ------------------------------------------------------------
+
+environment_info = {
+    'Execution_Date': datetime.now().isoformat(),
+    'Random_Seed': RANDOM_SEED,
+    'Python_Version': sys.version,
+    'Platform': platform.platform(),
+    'NumPy_Version': np.__version__,
+    'Pandas_Version': pd.__version__
+}
+
+environment_path = LOGS_DIR / 'Environment_Info.json'
+
+with open(environment_path, 'w') as f:
+    json.dump(environment_info, f, indent=4)
+
+print(f"\n[OK] Environment information saved to:\n{environment_path}")
+
+print("\nCell 2 completed. Review the validation results.")

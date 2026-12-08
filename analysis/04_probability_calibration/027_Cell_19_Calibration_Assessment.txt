@@ -1,0 +1,3200 @@
+
+# ============================================================
+# Cell 19: Independent Probability Calibration Assessment
+# ============================================================
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import joblib
+import json
+import hashlib
+import warnings
+
+from pathlib import Path
+from datetime import datetime
+from scipy.special import logit, expit
+from scipy.optimize import brentq
+from IPython.display import display
+
+from sklearn.linear_model import LogisticRegression
+from sklearn.exceptions import ConvergenceWarning
+
+from sklearn.metrics import (
+    roc_auc_score,
+    average_precision_score,
+    brier_score_loss,
+    log_loss
+)
+
+# ------------------------------------------------------------
+# 1. Project directories
+# ------------------------------------------------------------
+
+BASE_DIR = Path(
+    '/content/drive/MyDrive/NHANES_Research'
+)
+
+PARTITION_DIR = (
+    BASE_DIR / '02_Processed_Data'
+    / 'Modeling_Partitions'
+)
+
+SELECTION_DIR = (
+    BASE_DIR / '07_Results'
+    / 'Model_Selection'
+)
+
+CALIBRATION_DIR = (
+    BASE_DIR / '07_Results'
+    / 'Probability_Calibration'
+)
+
+REPORT_DIR = (
+    BASE_DIR / '07_Results'
+    / 'Calibration_Assessment'
+)
+
+PREDICTION_DIR = (
+    REPORT_DIR / 'Assessment_Predictions'
+)
+
+FIGURE_DIR = (
+    BASE_DIR / '08_Figures'
+    / 'Calibration_Assessment'
+)
+
+CHECKPOINT_DIR = (
+    BASE_DIR / '09_Checkpoints'
+)
+
+for directory in [
+    REPORT_DIR,
+    PREDICTION_DIR,
+    FIGURE_DIR,
+    CHECKPOINT_DIR
+]:
+    directory.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+EPSILON = 1e-6
+N_BINS = 10
+
+# ------------------------------------------------------------
+# 2. File integrity functions
+# ------------------------------------------------------------
+
+def file_hash(path):
+
+    digest = hashlib.sha256()
+
+    with open(path, 'rb') as f:
+
+        for block in iter(
+            lambda: f.read(1024 * 1024),
+            b''
+        ):
+            digest.update(block)
+
+    return digest.hexdigest()
+
+
+def load_json(path):
+
+    with open(path, 'r') as f:
+        return json.load(f)
+
+
+def save_json(data, path):
+
+    temp_path = path.with_suffix('.tmp')
+
+    with open(temp_path, 'w') as f:
+
+        json.dump(
+            data,
+            f,
+            indent=4,
+            default=str
+        )
+
+    temp_path.replace(path)
+
+# ------------------------------------------------------------
+# 3. Verify previous checkpoints and registries
+# ------------------------------------------------------------
+
+checkpoint17 = load_json(
+    CHECKPOINT_DIR
+    / 'Cell_17_Checkpoint.json'
+)
+
+checkpoint18 = load_json(
+    CHECKPOINT_DIR
+    / 'Cell_18_Checkpoint.json'
+)
+
+model_registry_path = (
+    SELECTION_DIR
+    / 'Selected_Model_Registry.json'
+)
+
+protocol_path = (
+    SELECTION_DIR
+    / 'Research_Protocol_v17.json'
+)
+
+calibration_registry_path = (
+    CALIBRATION_DIR
+    / 'Calibration_Registry.json'
+)
+
+assert checkpoint17[
+    'All_Model_Integrity_Checks_Passed'
+]
+
+assert file_hash(
+    model_registry_path
+) == checkpoint17[
+    'Model_Registry_SHA256'
+]
+
+assert file_hash(
+    protocol_path
+) == checkpoint17[
+    'Research_Protocol_SHA256'
+]
+
+assert file_hash(
+    calibration_registry_path
+) == checkpoint18[
+    'Calibration_Registry_SHA256'
+]
+
+model_registry = load_json(
+    model_registry_path
+)
+
+protocol = load_json(
+    protocol_path
+)
+
+calibration_registry = load_json(
+    calibration_registry_path
+)
+
+assert calibration_registry[
+    'Base_Registry_SHA256'
+] == file_hash(model_registry_path)
+
+assert calibration_registry[
+    'Research_Protocol_SHA256'
+] == file_hash(protocol_path)
+
+assert not calibration_registry[
+    'Temporal_Test_Access_Allowed'
+]
+
+models = model_registry['Models']
+
+calibrators = calibration_registry[
+    'Calibrators'
+]
+
+assert len(models) == 6
+assert len(calibrators) == 12
+
+print("[OK] Model and calibration registries verified.")
+
+# ------------------------------------------------------------
+# 4. Load independent assessment partition
+# ------------------------------------------------------------
+
+assessment_path = (
+    PARTITION_DIR
+    / 'Conformal_Calibration.parquet'
+)
+
+assessment = pd.read_parquet(
+    assessment_path
+).reset_index(drop=True)
+
+assert len(assessment) == 2496
+
+assert assessment[
+    'Participant_ID'
+].is_unique
+
+assert assessment[
+    'NHANES_Cycle'
+].eq('2017-2020').all()
+
+assert assessment[
+    'Albuminuria'
+].notna().all()
+
+y = assessment[
+    'Albuminuria'
+].astype(int).to_numpy()
+
+assert set(np.unique(y)) == {0, 1}
+
+print("\nASSESSMENT DATA")
+
+print("Participants:", len(y))
+
+print("Positive cases:", int(y.sum()))
+
+print(
+    "Negative cases:",
+    int((y == 0).sum())
+)
+
+print(
+    "Unweighted prevalence:",
+    round(y.mean(), 6)
+)
+
+# ------------------------------------------------------------
+# 5. Verify partition independence
+# ------------------------------------------------------------
+
+assessment_ids = set(
+    assessment['Participant_ID']
+)
+
+previous_partitions = {
+
+    'Development':
+        PARTITION_DIR
+        / 'Development.parquet',
+
+    'Model_Validation':
+        PARTITION_DIR
+        / 'Model_Validation.parquet',
+
+    'Probability_Calibration':
+        PARTITION_DIR
+        / 'Probability_Calibration.parquet'
+
+}
+
+partition_records = []
+
+for name, path in previous_partitions.items():
+
+    previous_ids = pd.read_parquet(
+        path,
+        columns=['Participant_ID']
+    )
+
+    overlap = assessment_ids.intersection(
+        previous_ids['Participant_ID']
+    )
+
+    assert len(overlap) == 0, (
+        f"Participant overlap with {name}"
+    )
+
+    partition_records.append({
+
+        'Partition': name,
+
+        'Previous_Partition_N':
+            len(previous_ids),
+
+        'Assessment_N':
+            len(assessment),
+
+        'Overlapping_Participants':
+            len(overlap),
+
+        'Check_Passed': True
+
+    })
+
+partition_audit_df = pd.DataFrame(
+    partition_records
+)
+
+probability_calibration_path = (
+    PARTITION_DIR
+    / 'Probability_Calibration.parquet'
+)
+
+assert file_hash(
+    probability_calibration_path
+) == calibration_registry[
+    'Calibration_Data_SHA256'
+]
+
+print("[OK] No participant overlap detected.")
+
+# ------------------------------------------------------------
+# 6. Prepare survey weights
+# ------------------------------------------------------------
+
+w_raw = assessment[
+    'MEC_Weight'
+].to_numpy(dtype=float)
+
+assert np.isfinite(w_raw).all()
+assert (w_raw > 0).all()
+
+full_cycle_counts = {
+
+    0: 7151,
+    1: 1168
+
+}
+
+partition_factors = {
+
+    outcome:
+
+        full_cycle_counts[outcome]
+        / int((y == outcome).sum())
+
+    for outcome in [0, 1]
+
+}
+
+w_adjusted = w_raw * np.array([
+
+    partition_factors[int(outcome)]
+
+    for outcome in y
+
+])
+
+assert np.isfinite(w_adjusted).all()
+assert (w_adjusted > 0).all()
+
+weighted_prevalence = np.average(
+    y,
+    weights=w_adjusted
+)
+
+kish_ess = (
+
+    w_adjusted.sum() ** 2
+
+    / np.square(w_adjusted).sum()
+
+)
+
+weight_summary_df = pd.DataFrame([{
+
+    'Assessment_N': len(y),
+
+    'Positive_Cases': int(y.sum()),
+
+    'Negative_Cases': int((y == 0).sum()),
+
+    'Unweighted_Prevalence': y.mean(),
+
+    'Weighted_Prevalence':
+        weighted_prevalence,
+
+    'Kish_Effective_Sample_Size':
+        kish_ess,
+
+    'Minimum_Adjusted_Weight':
+        w_adjusted.min(),
+
+    'Maximum_Adjusted_Weight':
+        w_adjusted.max()
+
+}])
+
+print(
+    "Weighted prevalence:",
+    round(weighted_prevalence, 6)
+)
+
+# ------------------------------------------------------------
+# 7. Apply frozen laboratory corrections for M5
+# ------------------------------------------------------------
+
+correction_spec = protocol[
+    'Laboratory_Harmonization'
+][
+    '2017_2020_Correction_Specification'
+]
+
+adjusted_assessment = assessment.copy(
+    deep=True
+)
+
+correction_records = []
+
+for variable, spec in correction_spec[
+    'Corrections'
+].items():
+
+    x = assessment[
+        variable
+    ].astype(float)
+
+    assert np.isfinite(x.dropna()).all()
+
+    method = str(
+        spec['Method']
+    ).lower().strip()
+
+    if method == 'linear':
+
+        corrected = (
+
+            spec['Slope'] * x
+
+            + spec['Intercept']
+
+        )
+
+    elif method in [
+        'log10',
+        'log10_linear',
+        'log10_deming'
+    ]:
+
+        assert (x.dropna() > 0).all()
+
+        corrected = np.power(
+
+            10,
+
+            spec['Slope'] * np.log10(x)
+
+            + spec['Intercept']
+
+        )
+
+    else:
+
+        raise ValueError(
+            f"Unknown correction method: {method}"
+        )
+
+    assert np.isfinite(
+        corrected.dropna()
+    ).all()
+
+    assert x.isna().equals(
+        corrected.isna()
+    )
+
+    assert (
+        corrected.dropna() >= 0
+    ).all()
+
+    adjusted_assessment[
+        variable
+    ] = corrected
+
+    correction_records.append({
+
+        'Variable': variable,
+
+        'Valid_N':
+            int(x.notna().sum()),
+
+        'Mean_Original':
+            x.mean(),
+
+        'Mean_Adjusted':
+            corrected.mean(),
+
+        'Mean_Absolute_Adjustment':
+            (corrected - x).abs().mean(),
+
+        'Missingness_Unchanged':
+            True
+
+    })
+
+correction_audit_df = pd.DataFrame(
+    correction_records
+)
+
+unchanged_columns = [
+
+    column
+
+    for column in assessment.columns
+
+    if column not in correction_spec[
+        'Corrections'
+    ]
+
+]
+
+pd.testing.assert_frame_equal(
+
+    assessment[unchanged_columns],
+
+    adjusted_assessment[unchanged_columns]
+
+)
+
+# ------------------------------------------------------------
+# 8. Probability validation and calibration functions
+# ------------------------------------------------------------
+
+def validate_probabilities(p):
+
+    p = np.asarray(
+        p,
+        dtype=float
+    )
+
+    assert p.ndim == 1
+
+    assert np.isfinite(p).all()
+
+    assert (
+        (p >= 0) & (p <= 1)
+    ).all()
+
+    return p
+
+
+def apply_calibrator(artifact, p):
+
+    p = validate_probabilities(p)
+
+    method = artifact['Method']
+
+    calibrator = artifact['Calibrator']
+
+    epsilon = artifact.get(
+        'Logit_Epsilon',
+        EPSILON
+    )
+
+    if method == 'Uncalibrated':
+
+        result = p.copy()
+
+    elif method == 'Platt_Scaling':
+
+        transformed = logit(
+
+            np.clip(
+                p,
+                epsilon,
+                1 - epsilon
+            )
+
+        ).reshape(-1, 1)
+
+        result = calibrator.predict_proba(
+            transformed
+        )[:, 1]
+
+    elif method == 'Isotonic_Regression':
+
+        result = calibrator.predict(p)
+
+    else:
+
+        raise ValueError(
+            f"Unknown calibration method: {method}"
+        )
+
+    return validate_probabilities(result)
+
+# ------------------------------------------------------------
+# 9. Reliability bins
+# ------------------------------------------------------------
+
+def reliability_table(
+    y,
+    p,
+    weights=None,
+    n_bins=10
+):
+
+    p = validate_probabilities(p)
+
+    w = (
+
+        np.ones(len(y), dtype=float)
+
+        if weights is None
+
+        else np.asarray(
+            weights,
+            dtype=float
+        )
+
+    )
+
+    edges = np.linspace(
+        0,
+        1,
+        n_bins + 1
+    )
+
+    bin_ids = np.searchsorted(
+
+        edges,
+
+        p,
+
+        side='right'
+
+    ) - 1
+
+    bin_ids = np.clip(
+
+        bin_ids,
+
+        0,
+
+        n_bins - 1
+
+    )
+
+    records = []
+
+    for i in range(n_bins):
+
+        mask = bin_ids == i
+
+        if not mask.any():
+            continue
+
+        observed = np.average(
+
+            y[mask],
+
+            weights=w[mask]
+
+        )
+
+        predicted = np.average(
+
+            p[mask],
+
+            weights=w[mask]
+
+        )
+
+        fraction = (
+
+            w[mask].sum()
+
+            / w.sum()
+
+        )
+
+        absolute_error = abs(
+            observed - predicted
+        )
+
+        records.append({
+
+            'Requested_Bins': n_bins,
+
+            'Bin': i + 1,
+
+            'Lower_Bound': edges[i],
+
+            'Upper_Bound': edges[i + 1],
+
+            'N': int(mask.sum()),
+
+            'Positive_Cases':
+                int(y[mask].sum()),
+
+            'Weight_Fraction':
+                fraction,
+
+            'Mean_Predicted_Probability':
+                predicted,
+
+            'Observed_Event_Frequency':
+                observed,
+
+            'Absolute_Calibration_Error':
+                absolute_error,
+
+            'ECE_Contribution':
+
+                fraction * absolute_error,
+
+            'Sparse_Bin':
+
+                int(mask.sum()) < 30
+
+        })
+
+    return pd.DataFrame(records)
+
+# ------------------------------------------------------------
+# 10. Calibration intercept and slope
+# ------------------------------------------------------------
+# Calibration-in-the-large:
+# Estimate intercept while fixing slope at 1.
+#
+# Calibration slope:
+# Fit logistic regression of observed outcome
+# on the logit of predicted probabilities.
+#
+# These regressions are diagnostic only.
+# They do not modify saved calibrators.
+
+def calibration_parameters(
+    y,
+    p,
+    weights=None
+):
+
+    p = validate_probabilities(p)
+
+    z = logit(
+
+        np.clip(
+            p,
+            EPSILON,
+            1 - EPSILON
+        )
+
+    )
+
+    w = (
+
+        np.ones(len(y), dtype=float)
+
+        if weights is None
+
+        else np.asarray(
+            weights,
+            dtype=float
+        )
+
+    )
+
+    w = w / w.mean()
+
+    def intercept_equation(alpha):
+
+        return np.sum(
+
+            w * (
+                y - expit(alpha + z)
+            )
+
+        )
+
+    intercept = brentq(
+
+        intercept_equation,
+
+        -100,
+
+        100
+
+    )
+
+    if np.std(z) < 1e-10:
+
+        return {
+
+            'Calibration_Intercept':
+                float(intercept),
+
+            'Calibration_Slope':
+                np.nan,
+
+            'Joint_Intercept':
+                np.nan,
+
+            'Slope_Status':
+                'Undefined_Constant_Predictions'
+
+        }
+
+    try:
+
+        diagnostic_model = LogisticRegression(
+
+            penalty=None,
+
+            solver='lbfgs',
+
+            max_iter=5000
+
+        )
+
+        with warnings.catch_warnings():
+
+            warnings.simplefilter(
+                'error',
+                ConvergenceWarning
+            )
+
+            diagnostic_model.fit(
+
+                z.reshape(-1, 1),
+
+                y,
+
+                sample_weight=w
+
+            )
+
+        return {
+
+            'Calibration_Intercept':
+                float(intercept),
+
+            'Calibration_Slope':
+                float(
+                    diagnostic_model.coef_[0, 0]
+                ),
+
+            'Joint_Intercept':
+                float(
+                    diagnostic_model.intercept_[0]
+                ),
+
+            'Slope_Status':
+                'Estimated'
+
+        }
+
+    except Exception as error:
+
+        return {
+
+            'Calibration_Intercept':
+                float(intercept),
+
+            'Calibration_Slope':
+                np.nan,
+
+            'Joint_Intercept':
+                np.nan,
+
+            'Slope_Status':
+                f'Failed: {str(error)}'
+
+        }
+
+# ------------------------------------------------------------
+# 11. Load fixed reference prevalence
+# ------------------------------------------------------------
+# Brier Skill Score reference is derived from the
+# earlier probability calibration partition,
+# not from assessment outcomes.
+
+reference_data = pd.read_parquet(
+
+    probability_calibration_path,
+
+    columns=[
+        'Albuminuria',
+        'MEC_Weight'
+    ]
+
+)
+
+reference_y = reference_data[
+    'Albuminuria'
+].astype(int).to_numpy()
+
+reference_w = reference_data[
+    'MEC_Weight'
+].to_numpy(dtype=float)
+
+reference_factors = {
+
+    outcome:
+
+        full_cycle_counts[outcome]
+
+        / int(
+            (reference_y == outcome).sum()
+        )
+
+    for outcome in [0, 1]
+
+}
+
+reference_w_adjusted = (
+
+    reference_w
+
+    * np.array([
+
+        reference_factors[int(outcome)]
+
+        for outcome in reference_y
+
+    ])
+
+)
+
+reference_prevalence = {
+
+    'Unweighted':
+
+        float(reference_y.mean()),
+
+    'Survey_Weighted':
+
+        float(
+
+            np.average(
+
+                reference_y,
+
+                weights=reference_w_adjusted
+
+            )
+
+        )
+
+}
+
+# ------------------------------------------------------------
+# 12. Comprehensive assessment metrics
+# ------------------------------------------------------------
+
+def evaluate(
+    y,
+    p,
+    evaluation,
+    weights=None
+):
+
+    p = validate_probabilities(p)
+
+    reliability = reliability_table(
+
+        y,
+
+        p,
+
+        weights,
+
+        n_bins=N_BINS
+
+    )
+
+    observed = np.average(
+        y,
+        weights=weights
+    )
+
+    predicted = np.average(
+        p,
+        weights=weights
+    )
+
+    brier = brier_score_loss(
+
+        y,
+
+        p,
+
+        sample_weight=weights
+
+    )
+
+    baseline_p = np.full(
+
+        len(y),
+
+        reference_prevalence[evaluation]
+
+    )
+
+    baseline_brier = brier_score_loss(
+
+        y,
+
+        baseline_p,
+
+        sample_weight=weights
+
+    )
+
+    skill = (
+
+        1 - brier / baseline_brier
+
+        if baseline_brier > 0
+
+        else np.nan
+
+    )
+
+    parameters = calibration_parameters(
+
+        y,
+
+        p,
+
+        weights
+
+    )
+
+    return {
+
+        'N': len(y),
+
+        'Positive_Cases':
+            int(y.sum()),
+
+        'AUROC':
+
+            roc_auc_score(
+
+                y,
+
+                p,
+
+                sample_weight=weights
+
+            ),
+
+        'AUPRC':
+
+            average_precision_score(
+
+                y,
+
+                p,
+
+                sample_weight=weights
+
+            ),
+
+        'Brier_Score': brier,
+
+        'Reference_Brier_Score':
+            baseline_brier,
+
+        'Brier_Skill_Score': skill,
+
+        'Log_Loss':
+
+            log_loss(
+
+                y,
+
+                p,
+
+                labels=[0, 1],
+
+                sample_weight=weights
+
+            ),
+
+        'ECE':
+
+            reliability[
+                'ECE_Contribution'
+            ].sum(),
+
+        'MCE':
+
+            reliability[
+                'Absolute_Calibration_Error'
+            ].max(),
+
+        'Observed_Prevalence':
+            observed,
+
+        'Mean_Predicted_Probability':
+            predicted,
+
+        'Observed_Expected_Ratio':
+
+            observed / predicted
+
+            if predicted > 0
+
+            else np.nan,
+
+        'Mean_Prediction_Bias':
+
+            predicted - observed,
+
+        'Nonempty_Bins':
+            len(reliability),
+
+        'Sparse_Bins':
+
+            int(
+                reliability['Sparse_Bin'].sum()
+            ),
+
+        **parameters
+
+    }
+
+# ------------------------------------------------------------
+# 13. Initialize result containers
+# ------------------------------------------------------------
+
+metric_records = []
+
+reliability_records = []
+
+distribution_records = []
+
+bin_sensitivity_records = []
+
+integrity_records = []
+
+prediction_df = assessment[[
+
+    'Participant_ID',
+
+    'Albuminuria',
+
+    'MEC_Weight',
+
+    'Survey_Stratum',
+
+    'Survey_PSU'
+
+]].copy()
+
+prediction_df[
+    'Partition_Adjusted_Weight'
+] = w_adjusted
+
+# ------------------------------------------------------------
+# 14. Generate frozen model predictions
+# ------------------------------------------------------------
+
+for record in models:
+
+    model_id = record['Model_ID']
+
+    print("\n" + "=" * 60)
+
+    print("Assessing model:", model_id)
+
+    print("=" * 60)
+
+    model_path = (
+        BASE_DIR / record['Model_Path']
+    )
+
+    assert file_hash(
+        model_path
+    ) == record['Model_SHA256']
+
+    model = joblib.load(model_path)
+
+    features = record['Features']
+
+    assert list(model.classes_) == [0, 1]
+
+    if hasattr(model, 'feature_names_in_'):
+
+        assert list(
+            model.feature_names_in_
+        ) == features
+
+    input_data = (
+
+        adjusted_assessment
+
+        if record['Measurement_Scenario']
+        == 'CDC_Adjusted'
+
+        else assessment
+
+    )
+
+    raw_p = validate_probabilities(
+
+        model.predict_proba(
+
+            input_data[features]
+
+        )[:, 1]
+
+    )
+
+    probability_scenarios = {
+
+        'Original': {
+
+            'Method': 'Uncalibrated',
+
+            'Probabilities': raw_p
+
+        }
+
+    }
+
+    prediction_df[
+        f'{model_id}__Original'
+    ] = raw_p
+
+    # --------------------------------------------------------
+    # 15. Apply saved calibrators without refitting
+    # --------------------------------------------------------
+
+    for strategy in [
+
+        'Unweighted',
+
+        'Survey_Weighted'
+
+    ]:
+
+        matches = [
+
+            item
+
+            for item in calibrators
+
+            if item['Model_ID'] == model_id
+
+            and item['Fitting_Strategy']
+            == strategy
+
+        ]
+
+        assert len(matches) == 1
+
+        entry = matches[0]
+
+        calibrator_path = (
+
+            BASE_DIR
+
+            / entry['Calibrator_Path']
+
+        )
+
+        assert file_hash(
+            calibrator_path
+        ) == entry['Calibrator_SHA256']
+
+        artifact = joblib.load(
+            calibrator_path
+        )
+
+        assert artifact[
+            'Model_ID'
+        ] == model_id
+
+        assert artifact[
+            'Method'
+        ] == entry['Method']
+
+        assert artifact[
+            'Fitting_Strategy'
+        ] == strategy
+
+        assert artifact[
+            'Base_Model_SHA256'
+        ] == record['Model_SHA256']
+
+        assert artifact[
+            'Measurement_Scenario'
+        ] == record['Measurement_Scenario']
+
+        calibrated_p = apply_calibrator(
+
+            artifact,
+
+            raw_p
+
+        )
+
+        scenario = (
+
+            'Unweighted_Calibration'
+
+            if strategy == 'Unweighted'
+
+            else 'Weighted_Calibration'
+
+        )
+
+        probability_scenarios[scenario] = {
+
+            'Method': artifact['Method'],
+
+            'Probabilities': calibrated_p
+
+        }
+
+        prediction_df[
+
+            f'{model_id}__{scenario}'
+
+        ] = calibrated_p
+
+        integrity_records.append({
+
+            'Model_ID': model_id,
+
+            'Calibration_Strategy':
+                strategy,
+
+            'Selected_Method':
+                artifact['Method'],
+
+            'Base_Model_Hash_Verified':
+                True,
+
+            'Calibrator_Hash_Verified':
+                True,
+
+            'Calibrator_Refitted':
+                False,
+
+            'Prediction_N':
+                len(calibrated_p)
+
+        })
+
+        print(
+            f"{strategy}: {artifact['Method']}"
+        )
+
+    # --------------------------------------------------------
+    # 16. Evaluate all probability scenarios
+    # --------------------------------------------------------
+
+    for scenario, item in (
+        probability_scenarios.items()
+    ):
+
+        p = item['Probabilities']
+
+        method = item['Method']
+
+        for evaluation, weights in [
+
+            ('Unweighted', None),
+
+            ('Survey_Weighted', w_adjusted)
+
+        ]:
+
+            metrics = evaluate(
+
+                y,
+
+                p,
+
+                evaluation,
+
+                weights
+
+            )
+
+            metric_records.append({
+
+                'Model_ID': model_id,
+
+                'Algorithm':
+                    record['Algorithm'],
+
+                'Feature_Set':
+                    record['Feature_Set'],
+
+                'Measurement_Scenario':
+                    record['Measurement_Scenario'],
+
+                'Priority':
+                    record['Priority'],
+
+                'Probability_Scenario':
+                    scenario,
+
+                'Calibration_Method':
+                    method,
+
+                'Evaluation':
+                    evaluation,
+
+                **metrics
+
+            })
+
+            reliability = reliability_table(
+
+                y,
+
+                p,
+
+                weights,
+
+                n_bins=N_BINS
+
+            )
+
+            for _, row in reliability.iterrows():
+
+                reliability_records.append({
+
+                    'Model_ID': model_id,
+
+                    'Probability_Scenario':
+                        scenario,
+
+                    'Evaluation':
+                        evaluation,
+
+                    **row.to_dict()
+
+                })
+
+            # ------------------------------------------------
+            # 17. ECE sensitivity to number of bins
+            # ------------------------------------------------
+
+            for n_bins in [5, 10, 15, 20]:
+
+                bins = reliability_table(
+
+                    y,
+
+                    p,
+
+                    weights,
+
+                    n_bins=n_bins
+
+                )
+
+                bin_sensitivity_records.append({
+
+                    'Model_ID':
+                        model_id,
+
+                    'Probability_Scenario':
+                        scenario,
+
+                    'Evaluation':
+                        evaluation,
+
+                    'Requested_Bins':
+                        n_bins,
+
+                    'Nonempty_Bins':
+                        len(bins),
+
+                    'Sparse_Bins':
+
+                        int(
+                            bins['Sparse_Bin'].sum()
+                        ),
+
+                    'ECE':
+
+                        bins[
+                            'ECE_Contribution'
+                        ].sum(),
+
+                    'MCE':
+
+                        bins[
+                            'Absolute_Calibration_Error'
+                        ].max()
+
+                })
+
+        # ----------------------------------------------------
+        # 18. Probability distribution analysis
+        # ----------------------------------------------------
+
+        for group_name, mask in [
+
+            ('All', np.ones(len(y), dtype=bool)),
+
+            ('Negative', y == 0),
+
+            ('Positive', y == 1)
+
+        ]:
+
+            values = p[mask]
+
+            distribution_records.append({
+
+                'Model_ID':
+                    model_id,
+
+                'Probability_Scenario':
+                    scenario,
+
+                'Outcome_Group':
+                    group_name,
+
+                'N':
+                    len(values),
+
+                'Mean':
+                    values.mean(),
+
+                'SD':
+                    values.std(ddof=1),
+
+                'Minimum':
+                    values.min(),
+
+                'P05':
+                    np.quantile(values, 0.05),
+
+                'P25':
+                    np.quantile(values, 0.25),
+
+                'Median':
+                    np.median(values),
+
+                'P75':
+                    np.quantile(values, 0.75),
+
+                'P95':
+                    np.quantile(values, 0.95),
+
+                'Maximum':
+                    values.max(),
+
+                'Exactly_Zero':
+                    int((values == 0).sum()),
+
+                'Exactly_One':
+                    int((values == 1).sum())
+
+            })
+
+# ------------------------------------------------------------
+# 19. Assemble assessment results
+# ------------------------------------------------------------
+
+metrics_df = pd.DataFrame(
+    metric_records
+)
+
+reliability_df = pd.DataFrame(
+    reliability_records
+)
+
+distribution_df = pd.DataFrame(
+    distribution_records
+)
+
+bin_sensitivity_df = pd.DataFrame(
+    bin_sensitivity_records
+)
+
+integrity_df = pd.DataFrame(
+    integrity_records
+)
+
+assert len(metrics_df) == 36
+
+assert len(integrity_df) == 12
+
+assert len(bin_sensitivity_df) == 144
+
+assert len(distribution_df) == 54
+
+# ------------------------------------------------------------
+# 20. Compare calibrated and original predictions
+# ------------------------------------------------------------
+
+comparison_metrics = [
+
+    'AUROC',
+
+    'AUPRC',
+
+    'Brier_Score',
+
+    'Brier_Skill_Score',
+
+    'Log_Loss',
+
+    'ECE',
+
+    'MCE',
+
+    'Calibration_Intercept',
+
+    'Calibration_Slope',
+
+    'Observed_Expected_Ratio',
+
+    'Mean_Prediction_Bias'
+
+]
+
+original_df = metrics_df.loc[
+
+    metrics_df[
+        'Probability_Scenario'
+    ].eq('Original')
+
+].copy()
+
+calibrated_df = metrics_df.loc[
+
+    ~metrics_df[
+        'Probability_Scenario'
+    ].eq('Original')
+
+].copy()
+
+comparison_df = calibrated_df.merge(
+
+    original_df[[
+
+        'Model_ID',
+
+        'Evaluation',
+
+        *comparison_metrics
+
+    ]],
+
+    on=[
+
+        'Model_ID',
+
+        'Evaluation'
+
+    ],
+
+    suffixes=(
+        '_Calibrated',
+        '_Original'
+    ),
+
+    validate='many_to_one'
+
+)
+
+for metric in comparison_metrics:
+
+    comparison_df[
+        f'Change_{metric}'
+    ] = (
+
+        comparison_df[
+            f'{metric}_Calibrated'
+        ]
+
+        - comparison_df[
+            f'{metric}_Original'
+        ]
+
+    )
+
+comparison_df[
+    'Brier_Improvement_Pct'
+] = (
+
+    100
+
+    * (
+
+        comparison_df[
+            'Brier_Score_Original'
+        ]
+
+        - comparison_df[
+            'Brier_Score_Calibrated'
+        ]
+
+    )
+
+    / comparison_df[
+        'Brier_Score_Original'
+    ]
+
+)
+
+comparison_df[
+    'ECE_Reduction_Pct'
+] = np.where(
+
+    comparison_df[
+        'ECE_Original'
+    ] > 0,
+
+    100 * (
+
+        comparison_df[
+            'ECE_Original'
+        ]
+
+        - comparison_df[
+            'ECE_Calibrated'
+        ]
+
+    ) / comparison_df[
+        'ECE_Original'
+    ],
+
+    np.nan
+
+)
+
+comparison_df[
+    'Intercept_Absolute_Error_Improvement'
+] = (
+
+    comparison_df[
+        'Calibration_Intercept_Original'
+    ].abs()
+
+    - comparison_df[
+        'Calibration_Intercept_Calibrated'
+    ].abs()
+
+)
+
+comparison_df[
+    'Slope_Absolute_Error_Improvement'
+] = (
+
+    (
+
+        comparison_df[
+            'Calibration_Slope_Original'
+        ] - 1
+
+    ).abs()
+
+    - (
+
+        comparison_df[
+            'Calibration_Slope_Calibrated'
+        ] - 1
+
+    ).abs()
+
+)
+
+assert len(comparison_df) == 24
+
+# ------------------------------------------------------------
+# 21. Compare weighted and unweighted calibration
+# ------------------------------------------------------------
+
+strategy_records = []
+
+for keys, group in metrics_df.groupby([
+
+    'Model_ID',
+
+    'Evaluation'
+
+]):
+
+    model_id, evaluation = keys
+
+    indexed = group.set_index(
+        'Probability_Scenario'
+    )
+
+    for metric in comparison_metrics:
+
+        raw = indexed.loc[
+            'Original',
+            metric
+        ]
+
+        unweighted = indexed.loc[
+            'Unweighted_Calibration',
+            metric
+        ]
+
+        weighted = indexed.loc[
+            'Weighted_Calibration',
+            metric
+        ]
+
+        strategy_records.append({
+
+            'Model_ID':
+                model_id,
+
+            'Evaluation':
+                evaluation,
+
+            'Metric':
+                metric,
+
+            'Original':
+                raw,
+
+            'Unweighted_Calibration':
+                unweighted,
+
+            'Weighted_Calibration':
+                weighted,
+
+            'Weighted_Minus_Unweighted':
+
+                weighted - unweighted
+
+        })
+
+strategy_df = pd.DataFrame(
+    strategy_records
+)
+
+# ------------------------------------------------------------
+# 22. Primary model comparison
+# ------------------------------------------------------------
+
+primary_records = []
+
+for keys, group in metrics_df.loc[
+
+    metrics_df['Model_ID'].isin(
+        ['M2', 'M4']
+    )
+
+].groupby([
+
+    'Probability_Scenario',
+
+    'Evaluation'
+
+]):
+
+    scenario, evaluation = keys
+
+    indexed = group.set_index(
+        'Model_ID'
+    )
+
+    for metric in comparison_metrics:
+
+        m2 = indexed.loc[
+            'M2',
+            metric
+        ]
+
+        m4 = indexed.loc[
+            'M4',
+            metric
+        ]
+
+        primary_records.append({
+
+            'Probability_Scenario':
+                scenario,
+
+            'Evaluation':
+                evaluation,
+
+            'Metric':
+                metric,
+
+            'M2': m2,
+
+            'M4': m4,
+
+            'M4_Minus_M2':
+                m4 - m2
+
+        })
+
+primary_comparison_df = pd.DataFrame(
+    primary_records
+)
+
+# ------------------------------------------------------------
+# 23. Compare Cell 18 OOF and Cell 19 assessment
+# ------------------------------------------------------------
+
+previous_results = pd.read_excel(
+
+    CALIBRATION_DIR
+
+    / '18_Probability_Calibration.xlsx',
+
+    sheet_name='Selected_Performance'
+
+)
+
+previous_results[
+    'Probability_Scenario'
+] = previous_results[
+    'Calibration_Fitting'
+].map({
+
+    'Unweighted':
+        'Unweighted_Calibration',
+
+    'Survey_Weighted':
+        'Weighted_Calibration'
+
+})
+
+transfer_metrics = [
+
+    'AUROC',
+
+    'AUPRC',
+
+    'Brier_Score',
+
+    'Log_Loss',
+
+    'ECE'
+
+]
+
+transfer_df = metrics_df.loc[
+
+    ~metrics_df[
+        'Probability_Scenario'
+    ].eq('Original')
+
+].merge(
+
+    previous_results[[
+
+        'Model_ID',
+
+        'Probability_Scenario',
+
+        'Evaluation',
+
+        *transfer_metrics
+
+    ]],
+
+    on=[
+
+        'Model_ID',
+
+        'Probability_Scenario',
+
+        'Evaluation'
+
+    ],
+
+    suffixes=(
+        '_Assessment',
+        '_Calibration_OOF'
+    ),
+
+    validate='one_to_one'
+
+)
+
+for metric in transfer_metrics:
+
+    transfer_df[
+        f'Assessment_Minus_OOF_{metric}'
+    ] = (
+
+        transfer_df[
+            f'{metric}_Assessment'
+        ]
+
+        - transfer_df[
+            f'{metric}_Calibration_OOF'
+        ]
+
+    )
+
+assert len(transfer_df) == 24
+
+# ------------------------------------------------------------
+# 24. Calibration improvement summary
+# ------------------------------------------------------------
+
+summary_records = []
+
+for keys, group in comparison_df.groupby([
+
+    'Probability_Scenario',
+
+    'Evaluation'
+
+]):
+
+    scenario, evaluation = keys
+
+    summary_records.append({
+
+        'Probability_Scenario':
+            scenario,
+
+        'Evaluation':
+            evaluation,
+
+        'Models_Compared':
+            len(group),
+
+        'Brier_Improved':
+
+            int(
+                (group['Change_Brier_Score'] < -1e-12).sum()
+            ),
+
+        'Brier_Unchanged':
+
+            int(
+
+                np.isclose(
+
+                    group['Change_Brier_Score'],
+
+                    0,
+
+                    atol=1e-12,
+
+                    rtol=0
+
+                ).sum()
+
+            ),
+
+        'Brier_Worsened':
+
+            int(
+                (group['Change_Brier_Score'] > 1e-12).sum()
+            ),
+
+        'ECE_Improved':
+
+            int(
+                (group['Change_ECE'] < -1e-12).sum()
+            ),
+
+        'Log_Loss_Improved':
+
+            int(
+                (group['Change_Log_Loss'] < -1e-12).sum()
+            ),
+
+        'Intercept_Improved':
+
+            int(
+
+                (
+
+                    group[
+                        'Intercept_Absolute_Error_Improvement'
+                    ] > 1e-12
+
+                ).sum()
+
+            ),
+
+        'Slope_Improved':
+
+            int(
+
+                (
+
+                    group[
+                        'Slope_Absolute_Error_Improvement'
+                    ] > 1e-12
+
+                ).sum()
+
+            ),
+
+        'Mean_Brier_Change':
+
+            group[
+                'Change_Brier_Score'
+            ].mean(),
+
+        'Mean_ECE_Change':
+
+            group[
+                'Change_ECE'
+            ].mean()
+
+    })
+
+summary_df = pd.DataFrame(
+    summary_records
+)
+
+# ------------------------------------------------------------
+# 25. Save figure helper
+# ------------------------------------------------------------
+
+def save_figure(fig, name):
+
+    fig.tight_layout()
+
+    for extension in ['png', 'pdf']:
+
+        fig.savefig(
+
+            FIGURE_DIR
+            / f'{name}.{extension}',
+
+            dpi=300,
+
+            bbox_inches='tight'
+
+        )
+
+# ------------------------------------------------------------
+# 26. Independent reliability diagrams
+# ------------------------------------------------------------
+
+scenario_colors = {
+
+    'Original':
+        '#64748b',
+
+    'Unweighted_Calibration':
+        '#2563eb',
+
+    'Weighted_Calibration':
+        '#0d9488'
+
+}
+
+for model_id in [
+    'M1', 'M2', 'M3',
+    'M4', 'M5', 'M6'
+]:
+
+    for evaluation in [
+
+        'Unweighted',
+
+        'Survey_Weighted'
+
+    ]:
+
+        subset = reliability_df.loc[
+
+            reliability_df[
+                'Model_ID'
+            ].eq(model_id)
+
+            & reliability_df[
+                'Evaluation'
+            ].eq(evaluation)
+
+        ]
+
+        fig, ax = plt.subplots(
+            figsize=(7, 7)
+        )
+
+        ax.plot(
+
+            [0, 1],
+
+            [0, 1],
+
+            linestyle='--',
+
+            color='black',
+
+            label='Perfect calibration'
+
+        )
+
+        for scenario, color in (
+            scenario_colors.items()
+        ):
+
+            curve = subset.loc[
+
+                subset[
+                    'Probability_Scenario'
+                ].eq(scenario)
+
+            ].sort_values('Bin')
+
+            ax.plot(
+
+                curve[
+                    'Mean_Predicted_Probability'
+                ],
+
+                curve[
+                    'Observed_Event_Frequency'
+                ],
+
+                marker='o',
+
+                linewidth=2,
+
+                color=color,
+
+                label=scenario.replace('_', ' ')
+
+            )
+
+            sparse = curve.loc[
+                curve['Sparse_Bin']
+            ]
+
+            ax.scatter(
+
+                sparse[
+                    'Mean_Predicted_Probability'
+                ],
+
+                sparse[
+                    'Observed_Event_Frequency'
+                ],
+
+                facecolors='none',
+
+                edgecolors=color,
+
+                s=100
+
+            )
+
+        ax.set_xlim(0, 1)
+        ax.set_ylim(0, 1)
+
+        ax.set_xlabel(
+            'Mean predicted probability'
+        )
+
+        ax.set_ylabel(
+            'Observed event frequency'
+        )
+
+        ax.set_title(
+
+            f'{model_id}: Independent Calibration\n'
+
+            f'{evaluation.replace("_", " ")}'
+
+        )
+
+        ax.legend()
+
+        ax.grid(alpha=0.2)
+
+        save_figure(
+
+            fig,
+
+            f'19_{model_id}_{evaluation}_Reliability'
+
+        )
+
+        plt.close(fig)
+
+# ------------------------------------------------------------
+# 27. Brier Score comparison
+# ------------------------------------------------------------
+
+weighted_metrics = metrics_df.loc[
+
+    metrics_df[
+        'Evaluation'
+    ].eq('Survey_Weighted')
+
+].copy()
+
+scenario_order = [
+
+    'Original',
+
+    'Unweighted_Calibration',
+
+    'Weighted_Calibration'
+
+]
+
+plot_df = weighted_metrics.pivot(
+
+    index='Model_ID',
+
+    columns='Probability_Scenario',
+
+    values='Brier_Score'
+
+).reindex(columns=scenario_order)
+
+fig, ax = plt.subplots(
+    figsize=(11, 6)
+)
+
+plot_df.plot(
+
+    kind='bar',
+
+    ax=ax,
+
+    rot=0,
+
+    color=[
+
+        scenario_colors[s]
+
+        for s in scenario_order
+
+    ]
+
+)
+
+ax.set_ylabel(
+    'Survey-weighted Brier Score'
+)
+
+ax.set_title(
+    'Independent Assessment of Probability Accuracy'
+)
+
+ax.grid(
+    axis='y',
+    alpha=0.2
+)
+
+save_figure(
+    fig,
+    '19_Independent_Brier_Comparison'
+)
+
+plt.show()
+plt.close(fig)
+
+# ------------------------------------------------------------
+# 28. Calibration intercept comparison
+# ------------------------------------------------------------
+
+plot_df = weighted_metrics.pivot(
+
+    index='Model_ID',
+
+    columns='Probability_Scenario',
+
+    values='Calibration_Intercept'
+
+).reindex(columns=scenario_order)
+
+fig, ax = plt.subplots(
+    figsize=(11, 6)
+)
+
+plot_df.plot(
+
+    kind='bar',
+
+    ax=ax,
+
+    rot=0,
+
+    color=[
+
+        scenario_colors[s]
+
+        for s in scenario_order
+
+    ]
+
+)
+
+ax.axhline(
+
+    0,
+
+    color='black',
+
+    linestyle='--',
+
+    label='Ideal intercept'
+
+)
+
+ax.set_ylabel(
+    'Calibration intercept'
+)
+
+ax.set_title(
+    'Calibration-in-the-Large'
+)
+
+ax.grid(
+    axis='y',
+    alpha=0.2
+)
+
+ax.legend()
+
+save_figure(
+    fig,
+    '19_Calibration_Intercept'
+)
+
+plt.show()
+plt.close(fig)
+
+# ------------------------------------------------------------
+# 29. Calibration slope comparison
+# ------------------------------------------------------------
+
+plot_df = weighted_metrics.pivot(
+
+    index='Model_ID',
+
+    columns='Probability_Scenario',
+
+    values='Calibration_Slope'
+
+).reindex(columns=scenario_order)
+
+fig, ax = plt.subplots(
+    figsize=(11, 6)
+)
+
+plot_df.plot(
+
+    kind='bar',
+
+    ax=ax,
+
+    rot=0,
+
+    color=[
+
+        scenario_colors[s]
+
+        for s in scenario_order
+
+    ]
+
+)
+
+ax.axhline(
+
+    1,
+
+    color='black',
+
+    linestyle='--',
+
+    label='Ideal slope'
+
+)
+
+ax.set_ylabel(
+    'Calibration slope'
+)
+
+ax.set_title(
+    'Independent Calibration Slope Assessment'
+)
+
+ax.grid(
+    axis='y',
+    alpha=0.2
+)
+
+ax.legend()
+
+save_figure(
+    fig,
+    '19_Calibration_Slope'
+)
+
+plt.show()
+plt.close(fig)
+
+# ------------------------------------------------------------
+# 30. Observed versus predicted prevalence
+# ------------------------------------------------------------
+
+plot_df = weighted_metrics.pivot(
+
+    index='Model_ID',
+
+    columns='Probability_Scenario',
+
+    values='Mean_Predicted_Probability'
+
+).reindex(columns=scenario_order)
+
+fig, ax = plt.subplots(
+    figsize=(11, 6)
+)
+
+(plot_df * 100).plot(
+
+    kind='bar',
+
+    ax=ax,
+
+    rot=0,
+
+    color=[
+
+        scenario_colors[s]
+
+        for s in scenario_order
+
+    ]
+
+)
+
+ax.axhline(
+
+    weighted_prevalence * 100,
+
+    color='black',
+
+    linestyle='--',
+
+    label='Observed weighted prevalence'
+
+)
+
+ax.set_ylabel(
+    'Mean predicted probability (%)'
+)
+
+ax.set_title(
+    'Observed versus Expected Albuminuria Prevalence'
+)
+
+ax.legend()
+
+ax.grid(
+    axis='y',
+    alpha=0.2
+)
+
+save_figure(
+    fig,
+    '19_Observed_Expected_Prevalence'
+)
+
+plt.show()
+plt.close(fig)
+
+# ------------------------------------------------------------
+# 31. ECE sensitivity plots for primary models
+# ------------------------------------------------------------
+
+for model_id in ['M2', 'M4']:
+
+    subset = bin_sensitivity_df.loc[
+
+        bin_sensitivity_df[
+            'Model_ID'
+        ].eq(model_id)
+
+        & bin_sensitivity_df[
+            'Evaluation'
+        ].eq('Survey_Weighted')
+
+    ]
+
+    fig, ax = plt.subplots(
+        figsize=(8, 6)
+    )
+
+    for scenario, color in (
+        scenario_colors.items()
+    ):
+
+        curve = subset.loc[
+
+            subset[
+                'Probability_Scenario'
+            ].eq(scenario)
+
+        ].sort_values(
+            'Requested_Bins'
+        )
+
+        ax.plot(
+
+            curve['Requested_Bins'],
+
+            curve['ECE'],
+
+            marker='o',
+
+            linewidth=2,
+
+            color=color,
+
+            label=scenario.replace('_', ' ')
+
+        )
+
+    ax.set_xticks([5, 10, 15, 20])
+
+    ax.set_xlabel(
+        'Number of probability bins'
+    )
+
+    ax.set_ylabel('ECE')
+
+    ax.set_title(
+        f'{model_id}: ECE Binning Sensitivity'
+    )
+
+    ax.legend()
+
+    ax.grid(alpha=0.2)
+
+    save_figure(
+
+        fig,
+
+        f'19_{model_id}_ECE_Sensitivity'
+
+    )
+
+    plt.close(fig)
+
+# ------------------------------------------------------------
+# 32. Probability distributions for primary models
+# ------------------------------------------------------------
+
+for model_id in ['M2', 'M4']:
+
+    for scenario in scenario_order:
+
+        p = prediction_df[
+
+            f'{model_id}__{scenario}'
+
+        ].to_numpy()
+
+        fig, ax = plt.subplots(
+            figsize=(9, 6)
+        )
+
+        for outcome, color, label in [
+
+            (0, '#2563eb', 'Negative'),
+
+            (1, '#d97706', 'Positive')
+
+        ]:
+
+            mask = y == outcome
+
+            ax.hist(
+
+                p[mask],
+
+                bins=np.linspace(0, 1, 31),
+
+                weights=w_adjusted[mask],
+
+                density=True,
+
+                alpha=0.45,
+
+                color=color,
+
+                label=label
+
+            )
+
+        ax.set_xlabel(
+            'Predicted probability'
+        )
+
+        ax.set_ylabel(
+            'Survey-weighted density'
+        )
+
+        ax.set_title(
+
+            f'{model_id}: Probability Distribution\n'
+
+            f'{scenario.replace("_", " ")}'
+
+        )
+
+        ax.legend()
+
+        ax.grid(alpha=0.2)
+
+        save_figure(
+
+            fig,
+
+            f'19_{model_id}_{scenario}_Distribution'
+
+        )
+
+        plt.close(fig)
+
+# ------------------------------------------------------------
+# 33. Save assessment predictions
+# ------------------------------------------------------------
+
+prediction_path = (
+
+    PREDICTION_DIR
+
+    / 'Cell19_Assessment_Predictions.parquet'
+
+)
+
+prediction_df.to_parquet(
+
+    prediction_path,
+
+    index=False
+
+)
+
+# ------------------------------------------------------------
+# 34. Methodological notes
+# ------------------------------------------------------------
+
+notes_df = pd.DataFrame([
+
+    {
+        'Item': 'Assessment partition',
+
+        'Specification':
+            'Conformal calibration partition from '
+            '2017-March 2020; disjoint from model '
+            'training and probability calibration.'
+    },
+
+    {
+        'Item': 'Independence limitation',
+
+        'Specification':
+            'Participants were not used for calibrator '
+            'fitting, but the broader cycle was used '
+            'in earlier exploratory analyses.'
+    },
+
+    {
+        'Item': 'Calibration intercept',
+
+        'Specification':
+            'Estimated using logistic recalibration '
+            'with slope fixed at one.'
+    },
+
+    {
+        'Item': 'Calibration slope',
+
+        'Specification':
+            'Estimated using diagnostic logistic '
+            'regression on predicted probability logits.'
+    },
+
+    {
+        'Item': 'Diagnostic regression',
+
+        'Specification':
+            'Intercept and slope regressions are '
+            'diagnostic only and are not saved '
+            'as replacement calibrators.'
+    },
+
+    {
+        'Item': 'Brier Skill Score',
+
+        'Specification':
+            'Reference probabilities are fixed '
+            'prevalence estimates from the earlier '
+            'probability calibration partition.'
+    },
+
+    {
+        'Item': 'ECE and MCE',
+
+        'Specification':
+            'Ten equal-width bins in primary analysis; '
+            'sensitivity analysis with 5, 15 and 20 bins.'
+    },
+
+    {
+        'Item': 'Sparse bins',
+
+        'Specification':
+            'Bins with fewer than 30 observations '
+            'are flagged; MCE may be unstable.'
+    },
+
+    {
+        'Item': 'Primary calibration',
+
+        'Specification':
+            'Unweighted calibration retained as '
+            'specified in Cell 17.'
+    },
+
+    {
+        'Item': 'Weighted calibration',
+
+        'Specification':
+            'Retained as a sensitivity analysis; '
+            'no selection changes based on this partition.'
+    },
+
+    {
+        'Item': 'Conformal prediction',
+
+        'Specification':
+            'Assessment outcomes must not be used '
+            'to modify model or calibrator selection '
+            'before conformal calibration.'
+    },
+
+    {
+        'Item': 'Survey weighting',
+
+        'Specification':
+            'MEC weights adjusted for outcome-stratified '
+            'partition inclusion probabilities.'
+    },
+
+    {
+        'Item': 'Survey inference',
+
+        'Specification':
+            'Point estimates only; design-aware '
+            'confidence intervals remain pending.'
+    },
+
+    {
+        'Item': 'Laboratory corrections',
+
+        'Specification':
+            'M5 uses frozen provisional 2017-2020 '
+            'measurement corrections.'
+    },
+
+    {
+        'Item': 'OOF versus assessment',
+
+        'Specification':
+            'Differences reflect both partition '
+            'variation and full-partition calibrator '
+            'refitting; not pure temporal drift.'
+    },
+
+    {
+        'Item': 'Temporal test',
+
+        'Specification':
+            '2021-2023 temporal test data not accessed.'
+    }
+
+])
+
+# ------------------------------------------------------------
+# 35. Save Excel and CSV reports
+# ------------------------------------------------------------
+
+reports = {
+
+    'All_Assessment_Results':
+        metrics_df,
+
+    'Before_After_Comparison':
+        comparison_df,
+
+    'Calibration_Strategy':
+        strategy_df,
+
+    'Primary_Model_Comparison':
+        primary_comparison_df,
+
+    'OOF_vs_Assessment':
+        transfer_df,
+
+    'Improvement_Summary':
+        summary_df,
+
+    'Reliability_Bins':
+        reliability_df,
+
+    'ECE_Bin_Sensitivity':
+        bin_sensitivity_df,
+
+    'Probability_Distribution':
+        distribution_df,
+
+    'Partition_Audit':
+        partition_audit_df,
+
+    'Integrity_Audit':
+        integrity_df,
+
+    'Weight_Summary':
+        weight_summary_df,
+
+    'Correction_Audit':
+        correction_audit_df,
+
+    'Methodological_Notes':
+        notes_df
+
+}
+
+report_path = (
+
+    REPORT_DIR
+
+    / '19_Calibration_Assessment.xlsx'
+
+)
+
+with pd.ExcelWriter(
+
+    report_path,
+
+    engine='openpyxl'
+
+) as writer:
+
+    for name, table in reports.items():
+
+        table.to_excel(
+
+            writer,
+
+            sheet_name=name,
+
+            index=False
+
+        )
+
+        table.to_csv(
+
+            REPORT_DIR
+            / f'Cell19_{name}.csv',
+
+            index=False
+
+        )
+
+# ------------------------------------------------------------
+# 36. Save checkpoint
+# ------------------------------------------------------------
+
+checkpoint = {
+
+    'Stage':
+        'Cell_19_Calibration_Assessment',
+
+    'Status':
+        'Completed_Pending_Review',
+
+    'Execution_Date':
+        datetime.now().isoformat(),
+
+    'Assessment_Partition':
+        'Conformal_Calibration',
+
+    'Assessment_N':
+        len(y),
+
+    'Positive_Cases':
+        int(y.sum()),
+
+    'Negative_Cases':
+        int((y == 0).sum()),
+
+    'Models_Assessed':
+        len(models),
+
+    'Probability_Scenarios_Per_Model':
+        3,
+
+    'Evaluation_Strategies':
+        2,
+
+    'Total_Assessment_Records':
+        len(metrics_df),
+
+    'All_Partition_Checks_Passed':
+        True,
+
+    'All_Model_Integrity_Checks_Passed':
+        True,
+
+    'Calibration_Intercept_Evaluated':
+        True,
+
+    'Calibration_Slope_Evaluated':
+        True,
+
+    'Slope_Estimation_Failures':
+
+        int(
+
+            ~metrics_df[
+                'Slope_Status'
+            ].eq('Estimated')
+
+        .sum()) if False else int(
+
+            (
+
+                ~metrics_df[
+                    'Slope_Status'
+                ].eq('Estimated')
+
+            ).sum()
+
+        ),
+
+    'Base_Models_Retrained':
+        False,
+
+    'Calibrators_Refitted':
+        False,
+
+    'Calibration_Selection_Changed':
+        False,
+
+    'Primary_Calibration_Fitting':
+        'Unweighted',
+
+    'Assessment_Data_SHA256':
+        file_hash(assessment_path),
+
+    'Assessment_Predictions_SHA256':
+        file_hash(prediction_path),
+
+    'Calibration_Registry_SHA256':
+        file_hash(calibration_registry_path),
+
+    'Conformal_Calibration_Performed':
+        False,
+
+    'Temporal_Test_Loaded':
+        False,
+
+    'Temporal_Test_Access_Allowed':
+        False,
+
+    'Final_Protocol_Locked':
+        False
+
+}
+
+save_json(
+
+    checkpoint,
+
+    CHECKPOINT_DIR
+    / 'Cell_19_Checkpoint.json'
+
+)
+
+# ------------------------------------------------------------
+# 37. Display final results
+# ------------------------------------------------------------
+
+print("\n" + "=" * 70)
+
+print("INDEPENDENT CALIBRATION ASSESSMENT")
+
+print("=" * 70)
+
+for key, value in checkpoint.items():
+
+    print(f"{key}: {value}")
+
+print("\nASSESSMENT DATA AND WEIGHTS")
+
+display(
+    weight_summary_df.round(6)
+)
+
+print("\nSURVEY-WEIGHTED ASSESSMENT")
+
+display(
+
+    weighted_metrics[[
+
+        'Model_ID',
+
+        'Probability_Scenario',
+
+        'Calibration_Method',
+
+        'AUROC',
+
+        'AUPRC',
+
+        'Brier_Score',
+
+        'Brier_Skill_Score',
+
+        'Log_Loss',
+
+        'ECE',
+
+        'Calibration_Intercept',
+
+        'Calibration_Slope',
+
+        'Observed_Expected_Ratio'
+
+    ]].round(6)
+
+)
+
+print("\nCALIBRATION IMPROVEMENT SUMMARY")
+
+display(
+    summary_df.round(6)
+)
+
+print("\nPRIMARY MODEL COMPARISON")
+
+display(
+
+    primary_comparison_df.loc[
+
+        primary_comparison_df[
+            'Evaluation'
+        ].eq('Survey_Weighted')
+
+    ].round(6)
+
+)
+
+print("\nPARTITION INDEPENDENCE")
+
+display(
+    partition_audit_df
+)
+
+print("\nMODEL AND CALIBRATOR INTEGRITY")
+
+display(
+    integrity_df
+)
+
+print(f"\n[OK] Excel report:\n{report_path}")
+
+print(f"\n[OK] Predictions:\n{prediction_path}")
+
+print("\nCell 19 completed successfully.")
+
+print("\nNo models or calibrators were modified.")
+
+print("\nTemporal test remains reserved.")

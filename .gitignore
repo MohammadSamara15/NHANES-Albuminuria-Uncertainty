@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Credentials
+.env
+.env.*
+*.pem
+*.key
+credentials.json
+secrets.json
+
+# Operating system
+.DS_Store
+Thumbs.db
+
+# Research data and generated artifacts
+01_Raw_Data/
+02_Processed_Data/
+03_EDA/
+04_Models/
+05_Calibration/
+06_Uncertainty/
+07_Results/
+08_Figures/
+09_Checkpoints/
+10_Logs/
+11_Publication_Repository/
+
+# Serialized data and models
+*.parquet
+*.xpt
+*.XPT
+*.joblib
+*.pkl
+*.pickle
+*.npy
+*.npz
+*.zip
+
+# Temporary files
+*.partial
+*.tmp

@@ -1,0 +1,1191 @@
+# ============================================================
+# Cell 16A: CDC-Based Laboratory Measurement Harmonization
+# ============================================================
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import json
+
+from pathlib import Path
+from datetime import datetime
+from scipy.stats import ks_2samp
+from IPython.display import display
+
+# ------------------------------------------------------------
+# 1. Directories
+# ------------------------------------------------------------
+
+BASE_DIR = Path('/content/drive/MyDrive/NHANES_Research')
+
+PARTITION_DIR = (
+    BASE_DIR / '02_Processed_Data' / 'Modeling_Partitions'
+)
+
+OUTPUT_DIR = (
+    BASE_DIR / '02_Processed_Data' / 'Laboratory_Adjusted'
+)
+
+REPORT_DIR = (
+    BASE_DIR / '07_Results' / 'Laboratory_Corrections'
+)
+
+FIGURE_DIR = (
+    BASE_DIR / '08_Figures' / 'Laboratory_Corrections'
+)
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+for directory in [
+    OUTPUT_DIR,
+    REPORT_DIR,
+    FIGURE_DIR,
+    CHECKPOINT_DIR
+]:
+    directory.mkdir(parents=True, exist_ok=True)
+
+# ------------------------------------------------------------
+# 2. Load permitted modeling partitions
+# ------------------------------------------------------------
+
+development = pd.read_parquet(
+    PARTITION_DIR / 'Development.parquet'
+)
+
+validation = pd.read_parquet(
+    PARTITION_DIR / 'Model_Validation.parquet'
+)
+
+assert len(development) == 5347
+assert len(validation) == 3327
+
+assert development['NHANES_Cycle'].eq(
+    '2015-2016'
+).all()
+
+assert validation['NHANES_Cycle'].eq(
+    '2017-2020'
+).all()
+
+assert development['Participant_ID'].is_unique
+assert validation['Participant_ID'].is_unique
+
+adjusted = validation.copy(deep=True)
+
+# ------------------------------------------------------------
+# 3. Official CDC backward adjustment equations
+# ------------------------------------------------------------
+
+SOURCE_URL = (
+    'https://wwwn.cdc.gov/Nchs/Data/Nhanes/'
+    'Public/2017/DataFiles/P_BIOPRO.htm'
+)
+
+corrections = {
+
+    'Serum_Albumin': {
+        'Original_Variable': 'LBXSAL',
+        'Unit': 'g/dL',
+        'Method': 'Linear',
+        'Slope': 1.044,
+        'Intercept': 0.01128
+    },
+
+    'ALP': {
+        'Original_Variable': 'LBXSAPSI',
+        'Unit': 'U/L',
+        'Method': 'Log10',
+        'Slope': 1.001,
+        'Intercept': -0.04294
+    },
+
+    'AST': {
+        'Original_Variable': 'LBXSASSI',
+        'Unit': 'U/L',
+        'Method': 'Linear',
+        'Slope': 1.018,
+        'Intercept': 3.762
+    },
+
+    'ALT': {
+        'Original_Variable': 'LBXSATSI',
+        'Unit': 'U/L',
+        'Method': 'Linear',
+        'Slope': 1.013,
+        'Intercept': 2.688
+    },
+
+    'Serum_Creatinine': {
+        'Original_Variable': 'LBXSCR',
+        'Unit': 'mg/dL',
+        'Method': 'Linear',
+        'Slope': 1.051,
+        'Intercept': -0.06945
+    },
+
+    'Uric_Acid': {
+        'Original_Variable': 'LBXSUA',
+        'Unit': 'mg/dL',
+        'Method': 'Linear',
+        'Slope': 0.9323,
+        'Intercept': 0.2326
+    }
+
+}
+
+no_adjustment = [
+
+    'Potassium',
+    'Sodium',
+    'Chloride',
+    'Calcium',
+    'Phosphorus',
+    'Total_Protein'
+
+]
+
+pending_adjustment = {
+
+    'BUN':
+        'CDC regression table unit discrepancy requires review.'
+
+}
+
+# ------------------------------------------------------------
+# 4. Create correction registry
+# ------------------------------------------------------------
+
+registry_records = []
+
+for variable, spec in corrections.items():
+
+    registry_records.append({
+
+        'Variable': variable,
+
+        **spec,
+
+        'Status': 'Applied',
+
+        'Source_Cycle': '2017-2020',
+
+        'Reference_Cycle': '2015-2016',
+
+        'Source_Instrument': 'Cobas 6000',
+
+        'Reference_Instrument': 'DxC 660i',
+
+        'Source_URL': SOURCE_URL
+
+    })
+
+for variable in no_adjustment:
+
+    registry_records.append({
+
+        'Variable': variable,
+
+        'Status': 'Adjustment_Not_Recommended',
+
+        'Source_Cycle': '2017-2020',
+
+        'Reference_Cycle': '2015-2016',
+
+        'Source_URL': SOURCE_URL
+
+    })
+
+for variable, reason in pending_adjustment.items():
+
+    registry_records.append({
+
+        'Variable': variable,
+
+        'Status': 'Pending_Review',
+
+        'Reason': reason,
+
+        'Source_URL': SOURCE_URL
+
+    })
+
+registry_df = pd.DataFrame(registry_records)
+
+# ------------------------------------------------------------
+# 5. Apply corrections without modifying original files
+# ------------------------------------------------------------
+
+audit_records = []
+
+for variable, spec in corrections.items():
+
+    assert variable in development.columns
+    assert variable in validation.columns
+
+    x = pd.to_numeric(
+        validation[variable],
+        errors='coerce'
+    ).astype(float)
+
+    assert np.isfinite(x.dropna()).all()
+
+    slope = spec['Slope']
+    intercept = spec['Intercept']
+
+    if spec['Method'] == 'Linear':
+
+        corrected = slope * x + intercept
+
+    elif spec['Method'] == 'Log10':
+
+        # Do not silently transform invalid values.
+        assert (x.dropna() > 0).all(), (
+            f"Nonpositive values detected in {variable}"
+        )
+
+        corrected = np.power(
+            10,
+            slope * np.log10(x) + intercept
+        )
+
+    else:
+
+        raise ValueError(
+            f"Unknown correction method: {spec['Method']}"
+        )
+
+    assert np.isfinite(corrected.dropna()).all()
+
+    negative_count = int((corrected < 0).sum())
+
+    # Do not clip or remove negative corrected values
+    # automatically. Flag them for review.
+
+    adjusted[f'Pre_Correction_{variable}'] = x
+
+    adjusted[variable] = corrected
+
+    difference = corrected - x
+
+    audit_records.append({
+
+        'Variable': variable,
+
+        'Valid_Before': int(x.notna().sum()),
+
+        'Valid_After': int(corrected.notna().sum()),
+
+        'Missing_Before': int(x.isna().sum()),
+
+        'Missing_After': int(corrected.isna().sum()),
+
+        'Mean_Before': x.mean(),
+
+        'Mean_After': corrected.mean(),
+
+        'Mean_Adjustment': difference.mean(),
+
+        'Mean_Absolute_Adjustment':
+            difference.abs().mean(),
+
+        'Maximum_Absolute_Adjustment':
+            difference.abs().max(),
+
+        'Minimum_Before': x.min(),
+
+        'Minimum_After': corrected.min(),
+
+        'Negative_Corrected_Values': negative_count
+
+    })
+
+    assert x.isna().equals(corrected.isna())
+
+correction_audit_df = pd.DataFrame(audit_records)
+
+# ------------------------------------------------------------
+# 6. Verify participant and outcome integrity
+# ------------------------------------------------------------
+
+assert len(adjusted) == len(validation)
+
+pd.testing.assert_series_equal(
+    adjusted['Participant_ID'],
+    validation['Participant_ID']
+)
+
+pd.testing.assert_series_equal(
+    adjusted['Albuminuria'],
+    validation['Albuminuria']
+)
+
+pd.testing.assert_series_equal(
+    adjusted['UACR'],
+    validation['UACR']
+)
+
+unchanged_columns = [
+
+    c for c in validation.columns
+    if c not in corrections
+
+]
+
+pd.testing.assert_frame_equal(
+
+    adjusted[unchanged_columns],
+
+    validation[unchanged_columns]
+
+)
+
+# ------------------------------------------------------------
+# 7. Population Stability Index
+# ------------------------------------------------------------
+
+def reference_bins(reference):
+
+    reference = np.asarray(
+        reference,
+        dtype=float
+    )
+
+    reference = reference[np.isfinite(reference)]
+
+    edges = np.unique(
+
+        np.quantile(
+            reference,
+            np.linspace(0, 1, 11)
+        )
+
+    )
+
+    if len(edges) < 2:
+
+        return np.array([-np.inf, np.inf])
+
+    edges[0] = -np.inf
+    edges[-1] = np.inf
+
+    return edges
+
+
+def calculate_psi(reference, comparison, edges):
+
+    reference = np.asarray(reference, dtype=float)
+
+    comparison = np.asarray(comparison, dtype=float)
+
+    reference = reference[np.isfinite(reference)]
+
+    comparison = comparison[np.isfinite(comparison)]
+
+    if len(reference) == 0 or len(comparison) == 0:
+
+        return np.nan
+
+    ref_counts, _ = np.histogram(
+        reference, bins=edges
+    )
+
+    cmp_counts, _ = np.histogram(
+        comparison, bins=edges
+    )
+
+    ref_pct = ref_counts / ref_counts.sum()
+
+    cmp_pct = cmp_counts / cmp_counts.sum()
+
+    epsilon = 1e-6
+
+    ref_pct = np.maximum(ref_pct, epsilon)
+
+    cmp_pct = np.maximum(cmp_pct, epsilon)
+
+    ref_pct = ref_pct / ref_pct.sum()
+
+    cmp_pct = cmp_pct / cmp_pct.sum()
+
+    return float(
+
+        np.sum(
+
+            (cmp_pct - ref_pct)
+
+            * np.log(cmp_pct / ref_pct)
+
+        )
+
+    )
+
+# ------------------------------------------------------------
+# 8. Standardized mean difference
+# ------------------------------------------------------------
+
+def calculate_smd(reference, comparison):
+
+    reference = pd.Series(reference).dropna()
+
+    comparison = pd.Series(comparison).dropna()
+
+    pooled_sd = np.sqrt(
+
+        (
+            reference.var(ddof=1)
+
+            + comparison.var(ddof=1)
+
+        ) / 2
+
+    )
+
+    if not np.isfinite(pooled_sd) or pooled_sd == 0:
+
+        return np.nan
+
+    return float(
+
+        (
+            comparison.mean()
+
+            - reference.mean()
+
+        ) / pooled_sd
+
+    )
+
+# ------------------------------------------------------------
+# 9. Compare distribution shift before and after correction
+# ------------------------------------------------------------
+
+shift_records = []
+
+all_biopro_features = (
+
+    list(corrections)
+
+    + no_adjustment
+
+    + list(pending_adjustment)
+
+)
+
+for variable in all_biopro_features:
+
+    reference = pd.to_numeric(
+
+        development[variable],
+
+        errors='coerce'
+
+    ).dropna()
+
+    before = pd.to_numeric(
+
+        validation[variable],
+
+        errors='coerce'
+
+    ).dropna()
+
+    after = pd.to_numeric(
+
+        adjusted[variable],
+
+        errors='coerce'
+
+    ).dropna()
+
+    edges = reference_bins(reference)
+
+    psi_before = calculate_psi(
+        reference, before, edges
+    )
+
+    psi_after = calculate_psi(
+        reference, after, edges
+    )
+
+    smd_before = calculate_smd(
+        reference, before
+    )
+
+    smd_after = calculate_smd(
+        reference, after
+    )
+
+    ks_before = ks_2samp(
+        reference, before
+    )
+
+    ks_after = ks_2samp(
+        reference, after
+    )
+
+    shift_records.append({
+
+        'Variable': variable,
+
+        'Correction_Applied':
+            variable in corrections,
+
+        'Development_N': len(reference),
+
+        'Validation_N': len(before),
+
+        'Development_Mean': reference.mean(),
+
+        'Validation_Mean_Before': before.mean(),
+
+        'Validation_Mean_After': after.mean(),
+
+        'PSI_Before': psi_before,
+
+        'PSI_After': psi_after,
+
+        'PSI_Reduction':
+            psi_before - psi_after,
+
+        'PSI_Reduction_Pct':
+
+            100 * (psi_before - psi_after)
+            / psi_before
+
+            if psi_before > 0 else np.nan,
+
+        'SMD_Before': smd_before,
+
+        'SMD_After': smd_after,
+
+        'Absolute_SMD_Reduction':
+
+            abs(smd_before) - abs(smd_after),
+
+        'KS_Before': ks_before.statistic,
+
+        'KS_After': ks_after.statistic
+
+    })
+
+shift_df = pd.DataFrame(shift_records)
+
+shift_df = shift_df.sort_values(
+
+    'PSI_Before',
+
+    ascending=False
+
+).reset_index(drop=True)
+
+# ------------------------------------------------------------
+# 10. Distribution shift classification
+# ------------------------------------------------------------
+
+def classify_psi(value):
+
+    if pd.isna(value):
+        return 'Unavailable'
+
+    if value >= 0.25:
+        return 'High'
+
+    if value >= 0.10:
+        return 'Moderate'
+
+    return 'Low'
+
+
+shift_df['Shift_Level_Before'] = (
+
+    shift_df['PSI_Before'].apply(classify_psi)
+
+)
+
+shift_df['Shift_Level_After'] = (
+
+    shift_df['PSI_After'].apply(classify_psi)
+
+)
+
+# ------------------------------------------------------------
+# 11. Correction summary
+# ------------------------------------------------------------
+
+corrected_shift = shift_df.loc[
+
+    shift_df['Correction_Applied']
+
+].copy()
+
+summary_df = pd.DataFrame([{
+
+    'Reference_Cycle': '2015-2016',
+
+    'Adjusted_Cycle': '2017-2020',
+
+    'Development_N': len(development),
+
+    'Validation_N': len(validation),
+
+    'BIOPRO_Features': len(all_biopro_features),
+
+    'Corrected_Features': len(corrections),
+
+    'No_Adjustment_Recommended':
+        len(no_adjustment),
+
+    'Pending_Adjustment':
+        len(pending_adjustment),
+
+    'Corrected_Features_With_PSI_Reduction':
+
+        int(
+            (corrected_shift['PSI_Reduction'] > 0).sum()
+        ),
+
+    'Corrected_Features_With_SMD_Reduction':
+
+        int(
+            (
+                corrected_shift[
+                    'Absolute_SMD_Reduction'
+                ] > 0
+            ).sum()
+        ),
+
+    'High_Shift_Before':
+
+        int(
+            shift_df['Shift_Level_Before'].eq('High').sum()
+        ),
+
+    'High_Shift_After':
+
+        int(
+            shift_df['Shift_Level_After'].eq('High').sum()
+        ),
+
+    'Negative_Corrected_Values':
+
+        int(
+            correction_audit_df[
+                'Negative_Corrected_Values'
+            ].sum()
+        )
+
+}])
+
+# ------------------------------------------------------------
+# 12. Figure: PSI before and after correction
+# ------------------------------------------------------------
+
+plot_df = shift_df.set_index('Variable')[
+
+    ['PSI_Before', 'PSI_After']
+
+]
+
+fig, ax = plt.subplots(figsize=(11, 8))
+
+plot_df.plot(
+
+    kind='barh',
+
+    ax=ax,
+
+    color=['#64748b', '#0d9488']
+
+)
+
+ax.axvline(
+
+    0.10,
+
+    linestyle='--',
+
+    color='orange',
+
+    label='Moderate shift'
+
+)
+
+ax.axvline(
+
+    0.25,
+
+    linestyle='--',
+
+    color='red',
+
+    label='High shift'
+
+)
+
+ax.set_xlabel('Population Stability Index')
+
+ax.set_title(
+
+    'Laboratory Distribution Shift Before and After CDC Adjustment'
+
+)
+
+ax.invert_yaxis()
+
+ax.legend()
+
+ax.grid(axis='x', alpha=0.2)
+
+plt.tight_layout()
+
+for extension in ['png', 'pdf']:
+
+    fig.savefig(
+
+        FIGURE_DIR /
+
+        f'01_PSI_Before_After_Correction.{extension}',
+
+        dpi=300,
+
+        bbox_inches='tight'
+
+    )
+
+plt.show()
+plt.close(fig)
+
+# ------------------------------------------------------------
+# 13. Individual laboratory distribution figures
+# ------------------------------------------------------------
+
+for variable in corrections:
+
+    ref = development[variable].dropna()
+
+    before = validation[variable].dropna()
+
+    after = adjusted[variable].dropna()
+
+    combined_values = pd.concat(
+
+        [ref, before, after],
+
+        ignore_index=True
+
+    )
+
+    lower = combined_values.quantile(0.01)
+
+    upper = combined_values.quantile(0.99)
+
+    if lower >= upper:
+
+        continue
+
+    bins = np.linspace(lower, upper, 40)
+
+    fig, ax = plt.subplots(figsize=(9, 6))
+
+    ax.hist(
+
+        ref,
+
+        bins=bins,
+
+        density=True,
+
+        histtype='step',
+
+        linewidth=2,
+
+        label='2015-2016 Reference'
+
+    )
+
+    ax.hist(
+
+        before,
+
+        bins=bins,
+
+        density=True,
+
+        histtype='step',
+
+        linewidth=2,
+
+        label='2017-2020 Original'
+
+    )
+
+    ax.hist(
+
+        after,
+
+        bins=bins,
+
+        density=True,
+
+        histtype='step',
+
+        linewidth=2,
+
+        label='2017-2020 Adjusted'
+
+    )
+
+    ax.set_xlabel(variable)
+
+    ax.set_ylabel('Density within plotted range')
+
+    ax.set_title(
+
+        f'{variable}: Original and Adjusted Distributions'
+
+    )
+
+    ax.legend()
+
+    ax.grid(alpha=0.2)
+
+    plt.tight_layout()
+
+    for extension in ['png', 'pdf']:
+
+        fig.savefig(
+
+            FIGURE_DIR /
+
+            f'Distribution_{variable}.{extension}',
+
+            dpi=300,
+
+            bbox_inches='tight'
+
+        )
+
+    plt.close(fig)
+
+# ------------------------------------------------------------
+# 14. Save provisional corrected datasets
+# ------------------------------------------------------------
+
+development.to_parquet(
+
+    OUTPUT_DIR / 'Development_Reference.parquet',
+
+    index=False
+
+)
+
+adjusted.to_parquet(
+
+    OUTPUT_DIR / 'Model_Validation_Adjusted.parquet',
+
+    index=False
+
+)
+
+# ------------------------------------------------------------
+# 15. Methodological notes
+# ------------------------------------------------------------
+
+notes_df = pd.DataFrame([
+
+    {
+        'Item': 'Reference instrument',
+        'Specification':
+            '2015-2016 Beckman Coulter DxC.'
+    },
+
+    {
+        'Item': 'Correction source',
+        'Specification':
+            'Official CDC P_BIOPRO bridging study.'
+    },
+
+    {
+        'Item': 'Correction direction',
+        'Specification':
+            'Backward: Cobas 6000 to DxC 660i.'
+    },
+
+    {
+        'Item': 'BUN',
+        'Specification':
+            'Correction deferred due to unit discrepancy.'
+    },
+
+    {
+        'Item': 'PSI comparison',
+        'Specification':
+            'Identical development-derived bins before '
+            'and after adjustment.'
+    },
+
+    {
+        'Item': 'Validation population',
+        'Specification':
+            'Model Validation subset only; PSI values '
+            'may differ from Cell 12.'
+    },
+
+    {
+        'Item': 'Distribution figures',
+        'Specification':
+            'Display restricted to pooled 1st-99th '
+            'percentiles; statistical analyses use '
+            'all finite values.'
+    },
+
+    {
+        'Item': 'Correction scope',
+        'Specification':
+            'Standard biochemistry profile only.'
+    },
+
+    {
+        'Item': 'Correction uncertainty',
+        'Specification':
+            'Published point estimates used; uncertainty '
+            'in bridging equations not propagated.'
+    },
+
+    {
+        'Item': 'Outcome',
+        'Specification':
+            'Official UACR and Albuminuria unchanged.'
+    },
+
+    {
+        'Item': 'Temporal test',
+        'Specification':
+            '2021-2023 data not loaded.'
+    }
+
+])
+
+# ------------------------------------------------------------
+# 16. Save correction specification
+# ------------------------------------------------------------
+
+correction_specification = {
+
+    'Reference_Cycle': '2015-2016',
+
+    'Source_Cycle': '2017-2020',
+
+    'Corrections': corrections,
+
+    'Adjustment_Not_Recommended': no_adjustment,
+
+    'Pending_Review': pending_adjustment,
+
+    'Source_URL': SOURCE_URL
+
+}
+
+with open(
+
+    REPORT_DIR / 'CDC_Correction_Specification.json',
+
+    'w'
+
+) as f:
+
+    json.dump(
+
+        correction_specification,
+
+        f,
+
+        indent=4
+
+    )
+
+# ------------------------------------------------------------
+# 17. Save all reports
+# ------------------------------------------------------------
+
+reports = {
+
+    'Correction_Summary': summary_df,
+
+    'Correction_Registry': registry_df,
+
+    'Correction_Audit': correction_audit_df,
+
+    'Distribution_Shift': shift_df,
+
+    'Corrected_Features_Only': corrected_shift,
+
+    'Methodological_Notes': notes_df
+
+}
+
+report_path = (
+
+    REPORT_DIR /
+
+    '16A_Laboratory_Measurement_Corrections.xlsx'
+
+)
+
+with pd.ExcelWriter(
+
+    report_path,
+
+    engine='openpyxl'
+
+) as writer:
+
+    for name, table in reports.items():
+
+        table.to_excel(
+
+            writer,
+
+            sheet_name=name,
+
+            index=False
+
+        )
+
+        table.to_csv(
+
+            REPORT_DIR / f'{name}.csv',
+
+            index=False
+
+        )
+
+# ------------------------------------------------------------
+# 18. Save checkpoint
+# ------------------------------------------------------------
+
+negative_count = int(
+
+    correction_audit_df[
+        'Negative_Corrected_Values'
+    ].sum()
+
+)
+
+checkpoint = {
+
+    'Stage': 'Cell_16A_Laboratory_Corrections',
+
+    'Status':
+
+        'Requires_Review'
+
+        if negative_count > 0
+
+        else 'Provisional_Corrections_Completed',
+
+    'Execution_Date': datetime.now().isoformat(),
+
+    'Development_N': len(development),
+
+    'Validation_N': len(validation),
+
+    'Corrected_Features': len(corrections),
+
+    'No_Adjustment_Recommended':
+        len(no_adjustment),
+
+    'Pending_Adjustment':
+        len(pending_adjustment),
+
+    'Negative_Corrected_Values': negative_count,
+
+    'Original_Files_Modified': False,
+
+    'Outcome_Modified': False,
+
+    'Model_Retraining_Performed': False,
+
+    'Probability_Calibration_Loaded': False,
+
+    'Conformal_Calibration_Loaded': False,
+
+    'Temporal_Test_Loaded': False,
+
+    'Final_Laboratory_Approval': False
+
+}
+
+with open(
+
+    CHECKPOINT_DIR / 'Cell_16A_Checkpoint.json',
+
+    'w'
+
+) as f:
+
+    json.dump(
+
+        checkpoint,
+
+        f,
+
+        indent=4
+
+    )
+
+# ------------------------------------------------------------
+# 19. Display results
+# ------------------------------------------------------------
+
+print("\n" + "=" * 65)
+
+print("LABORATORY MEASUREMENT CORRECTION SUMMARY")
+
+print("=" * 65)
+
+display(summary_df)
+
+print("\nCORRECTION REGISTRY")
+
+display(registry_df)
+
+print("\nCORRECTION AUDIT")
+
+display(correction_audit_df.round(4))
+
+print("\nDISTRIBUTION SHIFT BEFORE AND AFTER")
+
+display(
+
+    shift_df[
+
+        [
+            'Variable',
+            'Correction_Applied',
+            'Development_Mean',
+            'Validation_Mean_Before',
+            'Validation_Mean_After',
+            'PSI_Before',
+            'PSI_After',
+            'PSI_Reduction_Pct',
+            'SMD_Before',
+            'SMD_After'
+        ]
+
+    ].round(4)
+
+)
+
+print(f"\n[OK] Report saved to:\n{report_path}")
+
+print(f"\n[OK] Corrected data saved to:\n{OUTPUT_DIR}")
+
+if negative_count > 0:
+
+    print(
+        "\n[WARNING] Negative corrected values "
+        "require review before prediction."
+    )
+
+print("\nCell 16A completed.")

@@ -1,0 +1,4619 @@
+
+# ============================================================
+# CELL 26 — FINAL RESEARCH PROTOCOL LOCK
+# Frozen Models, Calibration, Conformal Prediction,
+# Statistical Inference and Temporal Test Authorization
+# Version 26.1
+# ============================================================
+
+import json
+import hashlib
+import platform
+import sys
+import time
+
+import numpy as np
+import pandas as pd
+import sklearn
+import joblib
+
+from pathlib import Path
+from datetime import datetime, timezone
+from IPython.display import display
+from importlib.metadata import version, PackageNotFoundError
+
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
+
+VERSION = '26.1'
+
+RANDOM_SEED = 42
+
+N_BOOTSTRAP = 2000
+
+CONFIDENCE_LEVEL = 0.95
+
+PRIMARY_MODELS = ['M2', 'M4']
+
+SECONDARY_MODELS = ['M1', 'M3', 'M6']
+
+PENDING_MODELS = ['M5']
+
+APPROVED_MODELS = (
+    PRIMARY_MODELS + SECONDARY_MODELS
+)
+
+PRIMARY_PROBABILITY_SCENARIO = (
+    'Unweighted_Calibration'
+)
+
+SENSITIVITY_PROBABILITY_SCENARIOS = [
+
+    'Original',
+
+    'Weighted_Calibration'
+]
+
+PRIMARY_CONFORMAL_METHOD = 'Marginal'
+
+SECONDARY_CONFORMAL_METHOD = 'Mondrian'
+
+PRIMARY_ALPHA = 0.10
+
+SENSITIVITY_ALPHAS = [0.05, 0.20]
+
+DCA_THRESHOLDS = np.round(
+    np.arange(0.05, 0.301, 0.01),
+    2
+).tolist()
+
+ILLUSTRATIVE_THRESHOLD = 0.10
+
+CONFIDENCE_THRESHOLDS = np.round(
+    np.arange(0.50, 1.001, 0.01),
+    2
+).tolist()
+
+# Change to True only after reviewing and accepting
+# the methodological specifications in this cell.
+#
+# False: generate a protocol for review.
+# True: formally lock the protocol and authorize Cell 27.
+
+APPROVE_FINAL_PROTOCOL = False
+
+START_TIME = time.time()
+
+# ============================================================
+# 2. DIRECTORIES
+# ============================================================
+
+BASE_DIR = Path(
+    '/content/drive/MyDrive/NHANES_Research'
+)
+
+assert BASE_DIR.exists(), (
+    'Google Drive is not mounted.'
+)
+
+CHECKPOINT_DIR = (
+    BASE_DIR / '09_Checkpoints'
+)
+
+REPORT_DIR = (
+    BASE_DIR
+    / '07_Results'
+    / 'Final_Research_Protocol'
+)
+
+PROTOCOL_DIR = (
+    BASE_DIR
+    / '06_Uncertainty'
+    / 'Final_Research_Protocol'
+)
+
+for directory in [
+    REPORT_DIR,
+    PROTOCOL_DIR
+]:
+
+    directory.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+# ============================================================
+# 3. UTILITY FUNCTIONS
+# ============================================================
+
+def file_hash(path):
+
+    path = Path(path)
+
+    assert path.is_file(), (
+        f'Missing file: {path}'
+    )
+
+    digest = hashlib.sha256()
+
+    with open(path, 'rb') as f:
+
+        for block in iter(
+            lambda: f.read(1024 * 1024),
+            b''
+        ):
+
+            digest.update(block)
+
+    return digest.hexdigest()
+
+
+def load_json(path):
+
+    with open(
+        path,
+        encoding='utf-8'
+    ) as f:
+
+        return json.load(f)
+
+
+def save_json(data, path):
+
+    path = Path(path)
+
+    temporary = path.with_suffix(
+        '.tmp'
+    )
+
+    with open(
+        temporary,
+        'w',
+        encoding='utf-8'
+    ) as f:
+
+        json.dump(
+            data,
+            f,
+            indent=4,
+            default=str,
+            allow_nan=False
+        )
+
+    temporary.replace(path)
+
+
+def object_hash(data):
+
+    encoded = json.dumps(
+
+        data,
+
+        sort_keys=True,
+
+        separators=(',', ':'),
+
+        default=str,
+
+        allow_nan=False
+
+    ).encode('utf-8')
+
+    return hashlib.sha256(
+        encoded
+    ).hexdigest()
+
+
+def relative_path(path):
+
+    return str(
+        Path(path).relative_to(BASE_DIR)
+    )
+
+
+def resolve_path(path):
+
+    path = Path(path)
+
+    if path.is_absolute():
+
+        resolved = path.resolve()
+
+    else:
+
+        resolved = (
+            BASE_DIR / path
+        ).resolve()
+
+    assert resolved.is_relative_to(
+        BASE_DIR.resolve()
+    ), f'Unexpected artifact path: {resolved}'
+
+    return resolved
+
+
+def package_version(package):
+
+    try:
+
+        return version(package)
+
+    except PackageNotFoundError:
+
+        return 'Not installed'
+
+
+def utc_now():
+
+    return datetime.now(
+        timezone.utc
+    ).isoformat()
+
+# ============================================================
+# 4. PROTECT AN EXISTING LOCKED PROTOCOL
+# ============================================================
+
+final_protocol_path = (
+
+    PROTOCOL_DIR
+
+    / 'Final_Research_Protocol.json'
+)
+
+final_manifest_path = (
+
+    PROTOCOL_DIR
+
+    / 'Frozen_Artifact_Manifest.json'
+)
+
+authorization_path = (
+
+    PROTOCOL_DIR
+
+    / 'Temporal_Test_Authorization.json'
+)
+
+final_checkpoint_path = (
+
+    CHECKPOINT_DIR
+
+    / 'Cell_26_Checkpoint.json'
+)
+
+assert not final_protocol_path.exists(), (
+
+    'A locked protocol already exists. '
+    'Do not overwrite the existing protocol. '
+    'Review its contents before continuing.'
+)
+
+assert not authorization_path.exists(), (
+
+    'Temporal test authorization already exists. '
+    'Do not issue another authorization automatically.'
+)
+
+assert not (
+    CHECKPOINT_DIR
+    / 'Cell_27_Checkpoint.json'
+).exists(), (
+
+    'Cell 27 checkpoint already exists. '
+    'Protocol locking must precede temporal testing.'
+)
+
+# ============================================================
+# 5. VERIFY PREVIOUS CHECKPOINTS
+# ============================================================
+
+checkpoint_records = []
+
+checkpoints = {}
+
+for cell in range(17, 26):
+
+    path = (
+
+        CHECKPOINT_DIR
+
+        / f'Cell_{cell}_Checkpoint.json'
+    )
+
+    assert path.exists(), (
+
+        f'Missing checkpoint for Cell {cell}'
+    )
+
+    checkpoint = load_json(path)
+
+    checkpoints[cell] = checkpoint
+
+    assert not checkpoint.get(
+
+        'Temporal_Test_Loaded',
+
+        False
+    ), f'Temporal test accessed in Cell {cell}'
+
+    assert not checkpoint.get(
+
+        'Temporal_Test_Access_Allowed',
+
+        False
+    )
+
+    assert not checkpoint.get(
+
+        'Final_Protocol_Locked',
+
+        False
+    )
+
+    for flag in [
+
+        'All_Unit_Tests_Passed',
+
+        'All_Integrity_Checks_Passed',
+
+        'All_Model_Integrity_Checks_Passed',
+
+        'All_Previous_Result_Audits_Passed',
+
+        'All_Additivity_Checks_Passed',
+
+        'All_Subgroup_Consistency_Checks_Passed',
+
+        'All_Nesting_Checks_Passed',
+
+        'All_Monotonicity_Checks_Passed'
+
+    ]:
+
+        if flag in checkpoint:
+
+            assert checkpoint[flag] is True, (
+
+                f'Failed check in Cell {cell}: {flag}'
+            )
+
+    checkpoint_records.append({
+
+        'Cell': cell,
+
+        'Status':
+            checkpoint.get('Status', 'Unknown'),
+
+        'Version':
+            checkpoint.get('Version', 'Unknown'),
+
+        'Path':
+            relative_path(path),
+
+        'SHA256':
+            file_hash(path),
+
+        'Temporal_Test_Loaded': False,
+
+        'Verified': True
+    })
+
+checkpoint_df = pd.DataFrame(
+    checkpoint_records
+)
+
+assert checkpoints[25][
+    'Confidence_Intervals_Calculated'
+]
+
+assert checkpoints[25][
+    'Bootstrap_Replicates'
+] == N_BOOTSTRAP
+
+assert checkpoints[25][
+    'All_Integrity_Checks_Passed'
+]
+
+assert checkpoints[25][
+    'All_Previous_Result_Audits_Passed'
+]
+
+print('[OK] Checkpoints 17–25 verified.')
+
+display(checkpoint_df)
+
+# ============================================================
+# 6. LOAD FROZEN RESEARCH REGISTRIES
+# ============================================================
+
+model_registry_path = (
+
+    BASE_DIR
+
+    / '07_Results'
+
+    / 'Model_Selection'
+
+    / 'Selected_Model_Registry.json'
+)
+
+draft_protocol_path = (
+
+    BASE_DIR
+
+    / '07_Results'
+
+    / 'Model_Selection'
+
+    / 'Research_Protocol_v17.json'
+)
+
+calibration_registry_path = (
+
+    BASE_DIR
+
+    / '05_Calibration'
+
+    / 'Fitted_Calibrators'
+
+    / 'Calibration_Registry.json'
+)
+
+# Support alternative saved registry location.
+
+if not calibration_registry_path.exists():
+
+    candidates = list(
+
+        (BASE_DIR / '05_Calibration').rglob(
+            'Calibration_Registry.json'
+        )
+
+    ) + list(
+
+        (
+            BASE_DIR
+            / '07_Results'
+            / 'Probability_Calibration'
+        ).rglob(
+            'Calibration_Registry.json'
+        )
+    )
+
+    candidates = [
+
+        p for p in candidates
+
+        if file_hash(p) == checkpoints[18][
+            'Calibration_Registry_SHA256'
+        ]
+    ]
+
+    assert len(candidates) == 1, (
+
+        'Unable to uniquely locate the frozen '
+        'calibration registry.'
+    )
+
+    calibration_registry_path = candidates[0]
+
+conformal_registry_path = (
+
+    BASE_DIR
+
+    / '06_Uncertainty'
+
+    / 'Conformal_Prediction'
+
+    / 'Conformal_Registry.json'
+)
+
+selective_protocol_path = (
+
+    BASE_DIR
+
+    / '06_Uncertainty'
+
+    / 'Selective_Prediction'
+
+    / 'Selective_Prediction_Protocol.json'
+)
+
+inference_protocol_path = (
+
+    BASE_DIR
+
+    / '06_Uncertainty'
+
+    / 'Statistical_Inference'
+
+    / 'Statistical_Inference_Protocol.json'
+)
+
+registry_specs = [
+
+    (
+        'Model_Registry',
+        model_registry_path,
+        17,
+        'Model_Registry_SHA256'
+    ),
+
+    (
+        'Draft_Research_Protocol',
+        draft_protocol_path,
+        17,
+        'Research_Protocol_SHA256'
+    ),
+
+    (
+        'Calibration_Registry',
+        calibration_registry_path,
+        18,
+        'Calibration_Registry_SHA256'
+    ),
+
+    (
+        'Conformal_Registry',
+        conformal_registry_path,
+        20,
+        'Conformal_Registry_SHA256'
+    ),
+
+    (
+        'Selective_Prediction_Protocol',
+        selective_protocol_path,
+        21,
+        'Selective_Protocol_SHA256'
+    ),
+
+    (
+        'Statistical_Inference_Protocol',
+        inference_protocol_path,
+        25,
+        'Inference_Protocol_SHA256'
+    )
+]
+
+registry_records = []
+
+for name, path, cell, hash_key in registry_specs:
+
+    actual_hash = file_hash(path)
+
+    expected_hash = checkpoints[cell][hash_key]
+
+    assert actual_hash == expected_hash, (
+
+        f'Hash mismatch: {name}'
+    )
+
+    registry_records.append({
+
+        'Artifact': name,
+
+        'Path': relative_path(path),
+
+        'Source_Cell': cell,
+
+        'SHA256': actual_hash,
+
+        'Verified': True
+    })
+
+registry_audit_df = pd.DataFrame(
+    registry_records
+)
+
+model_registry = load_json(
+    model_registry_path
+)
+
+draft_protocol = load_json(
+    draft_protocol_path
+)
+
+calibration_registry = load_json(
+    calibration_registry_path
+)
+
+conformal_registry = load_json(
+    conformal_registry_path
+)
+
+selective_protocol = load_json(
+    selective_protocol_path
+)
+
+inference_protocol = load_json(
+    inference_protocol_path
+)
+
+print('[OK] Frozen registries verified.')
+
+display(registry_audit_df)
+
+# ============================================================
+# 7. VERIFY PRIMARY RESEARCH CONFIGURATION
+# ============================================================
+
+assert set(
+
+    model_registry['Primary_Models']
+
+) == set(PRIMARY_MODELS)
+
+assert set(
+
+    conformal_registry['Primary_Models']
+
+) == set(PRIMARY_MODELS)
+
+assert conformal_registry[
+    'Primary_Probability_Scenario'
+] == PRIMARY_PROBABILITY_SCENARIO
+
+assert np.isclose(
+
+    conformal_registry['Primary_Alpha'],
+
+    PRIMARY_ALPHA
+)
+
+assert inference_protocol[
+    'N_Bootstrap'
+] == N_BOOTSTRAP
+
+assert np.isclose(
+
+    inference_protocol['Confidence_Level'],
+
+    CONFIDENCE_LEVEL
+)
+
+assert set(
+
+    inference_protocol['Primary_Comparisons']
+
+) == {
+
+    'M4_Minus_M2_AUROC',
+
+    'M4_Minus_M2_Brier_Score'
+}
+
+assert inference_protocol[
+    'Multiple_Comparison_Correction'
+] == 'Holm'
+
+print('[OK] Primary configuration reproduced.')
+
+# ============================================================
+# 8. FROZEN MODEL REGISTRY
+# ============================================================
+
+models = {
+
+    record['Model_ID']: record
+
+    for record in model_registry['Models']
+}
+
+assert set(models) == {
+
+    'M1', 'M2', 'M3',
+
+    'M4', 'M5', 'M6'
+}
+
+expected_feature_counts = {
+
+    'M1': 16,
+
+    'M2': 26,
+
+    'M3': 40,
+
+    'M4': 33,
+
+    'M5': 40,
+
+    'M6': 26
+}
+
+forbidden_features = {
+
+    'Participant_ID',
+
+    'SEQN',
+
+    'Albuminuria',
+
+    'Albuminuria_Category',
+
+    'UACR',
+
+    'UACR_Recalculated',
+
+    'Urinary_Albumin',
+
+    'Urinary_Creatinine',
+
+    'URDACT',
+
+    'URXUMA',
+
+    'URXUCR',
+
+    'Valid_UACR',
+
+    'Survey_Stratum',
+
+    'Survey_PSU',
+
+    'MEC_Weight',
+
+    'Phlebotomy_Weight',
+
+    'NHANES_Cycle',
+
+    'Study_Partition',
+
+    'Modeling_Partition'
+}
+
+model_records = []
+
+feature_records = []
+
+frozen_models = []
+
+for model_id, record in models.items():
+
+    features = list(
+        record['Features']
+    )
+
+    assert len(features) == (
+        expected_feature_counts[model_id]
+    )
+
+    assert len(features) == len(
+        set(features)
+    )
+
+    assert not set(features).intersection(
+        forbidden_features
+    )
+
+    model_path = resolve_path(
+        record['Model_Path']
+    )
+
+    actual_hash = file_hash(
+        model_path
+    )
+
+    assert actual_hash == (
+        record['Model_SHA256']
+    ), f'Model hash mismatch: {model_id}'
+
+    role = (
+
+        'Primary'
+
+        if model_id in PRIMARY_MODELS
+
+        else 'Secondary'
+
+        if model_id in SECONDARY_MODELS
+
+        else 'Pending_Laboratory_Harmonization'
+    )
+
+    approved = (
+        model_id in APPROVED_MODELS
+    )
+
+    if approved:
+
+        assert not record.get(
+
+            'Requires_Laboratory_Adjustment',
+
+            False
+        )
+
+    model_records.append({
+
+        'Model_ID': model_id,
+
+        'Feature_Set': record['Feature_Set'],
+
+        'Algorithm': record['Algorithm'],
+
+        'Predictors': len(features),
+
+        'Role': role,
+
+        'Training_Strategy':
+            record['Training_Strategy'],
+
+        'Measurement_Scenario':
+            record['Measurement_Scenario'],
+
+        'Approved_For_Temporal_Test':
+            approved,
+
+        'Model_Path':
+            relative_path(model_path),
+
+        'Model_SHA256':
+            actual_hash,
+
+        'Integrity_Verified': True
+    })
+
+    frozen_record = dict(record)
+
+    frozen_record.update({
+
+        'Role': role,
+
+        'Approved_For_Temporal_Test':
+            approved,
+
+        'Model_Path':
+            relative_path(model_path),
+
+        'Model_SHA256':
+            actual_hash
+    })
+
+    frozen_models.append(
+        frozen_record
+    )
+
+    for position, feature in enumerate(
+        features,
+        start=1
+    ):
+
+        feature_records.append({
+
+            'Model_ID': model_id,
+
+            'Feature_Set':
+                record['Feature_Set'],
+
+            'Feature_Position': position,
+
+            'Feature': feature,
+
+            'Approved_For_Temporal_Test':
+                approved
+        })
+
+model_df = pd.DataFrame(
+    model_records
+)
+
+feature_df = pd.DataFrame(
+    feature_records
+)
+
+print('[OK] Frozen model files verified.')
+
+display(
+
+    model_df[[
+
+        'Model_ID',
+
+        'Feature_Set',
+
+        'Algorithm',
+
+        'Predictors',
+
+        'Role',
+
+        'Approved_For_Temporal_Test'
+    ]]
+)
+
+# ============================================================
+# 9. VERIFY PROBABILITY CALIBRATORS
+# ============================================================
+
+calibrator_records = []
+
+frozen_calibrators = []
+
+calibrator_lookup = {}
+
+for record in calibration_registry[
+    'Calibrators'
+]:
+
+    model_id = record['Model_ID']
+
+    fitting_strategy = record[
+        'Fitting_Strategy'
+    ]
+
+    method = record['Method']
+
+    assert model_id in models
+
+    assert fitting_strategy in {
+
+        'Unweighted',
+
+        'Survey_Weighted'
+    }
+
+    assert method in {
+
+        'Uncalibrated',
+
+        'Platt_Scaling',
+
+        'Isotonic_Regression'
+    }
+
+    path = resolve_path(
+        record['Calibrator_Path']
+    )
+
+    actual_hash = file_hash(path)
+
+    assert actual_hash == (
+        record['Calibrator_SHA256']
+    )
+
+    assert record['Base_Model_SHA256'] == (
+
+        models[model_id]['Model_SHA256']
+    )
+
+    assert list(record['Features']) == (
+
+        list(models[model_id]['Features'])
+    )
+
+    key = (
+        model_id,
+        fitting_strategy
+    )
+
+    assert key not in calibrator_lookup
+
+    calibrator_lookup[key] = record
+
+    approved = (
+        model_id in APPROVED_MODELS
+    )
+
+    calibrator_records.append({
+
+        'Model_ID': model_id,
+
+        'Fitting_Strategy':
+            fitting_strategy,
+
+        'Selected_Method':
+            method,
+
+        'Calibration_N':
+            record['Calibration_N'],
+
+        'Primary_Calibration':
+            fitting_strategy == 'Unweighted',
+
+        'Approved_For_Temporal_Test':
+            approved,
+
+        'Calibrator_Path':
+            relative_path(path),
+
+        'SHA256':
+            actual_hash,
+
+        'Integrity_Verified': True
+    })
+
+    frozen_record = dict(record)
+
+    frozen_record.update({
+
+        'Calibrator_Path':
+            relative_path(path),
+
+        'Approved_For_Temporal_Test':
+            approved
+    })
+
+    frozen_calibrators.append(
+        frozen_record
+    )
+
+assert len(calibrator_lookup) == 12
+
+for model_id in models:
+
+    for strategy in [
+
+        'Unweighted',
+
+        'Survey_Weighted'
+    ]:
+
+        assert (
+
+            model_id,
+            strategy
+
+        ) in calibrator_lookup
+
+calibrator_df = pd.DataFrame(
+    calibrator_records
+)
+
+print('[OK] All 12 calibrators verified.')
+
+display(
+
+    calibrator_df[[
+
+        'Model_ID',
+
+        'Fitting_Strategy',
+
+        'Selected_Method',
+
+        'Calibration_N',
+
+        'Approved_For_Temporal_Test'
+    ]]
+)
+
+# ============================================================
+# 10. VERIFY CONFORMAL THRESHOLDS
+# ============================================================
+
+conformal_records = []
+
+frozen_conformal = []
+
+configuration_ids = set()
+
+for record in conformal_registry[
+    'Configurations'
+]:
+
+    model_id = record['Model_ID']
+
+    scenario = record[
+        'Probability_Scenario'
+    ]
+
+    method = record['Method']
+
+    alpha = float(record['Alpha'])
+
+    q0 = float(record['Q0'])
+
+    q1 = float(record['Q1'])
+
+    configuration_id = record[
+        'Configuration_ID'
+    ]
+
+    assert configuration_id not in (
+        configuration_ids
+    )
+
+    configuration_ids.add(
+        configuration_id
+    )
+
+    assert model_id in models
+
+    assert method in {
+
+        'Marginal',
+
+        'Mondrian'
+    }
+
+    assert scenario in {
+
+        'Original',
+
+        'Unweighted_Calibration',
+
+        'Weighted_Calibration'
+    }
+
+    assert 0 < alpha < 1
+
+    assert 0 <= q0 <= 1
+
+    assert 0 <= q1 <= 1
+
+    if method == 'Marginal':
+
+        assert np.isclose(q0, q1)
+
+    approved = bool(
+
+        model_id in APPROVED_MODELS
+
+        and any(
+
+            np.isclose(alpha, a)
+
+            for a in [
+
+                PRIMARY_ALPHA,
+
+                *SENSITIVITY_ALPHAS
+            ]
+        )
+    )
+
+    primary_configuration = bool(
+
+        model_id in PRIMARY_MODELS
+
+        and scenario
+            == PRIMARY_PROBABILITY_SCENARIO
+
+        and method
+            == PRIMARY_CONFORMAL_METHOD
+
+        and np.isclose(
+            alpha,
+            PRIMARY_ALPHA
+        )
+    )
+
+    conformal_records.append({
+
+        'Configuration_ID':
+            configuration_id,
+
+        'Model_ID':
+            model_id,
+
+        'Probability_Scenario':
+            scenario,
+
+        'Method':
+            method,
+
+        'Alpha':
+            alpha,
+
+        'Target_Coverage':
+            1-alpha,
+
+        'Q0':
+            q0,
+
+        'Q1':
+            q1,
+
+        'Primary_Configuration':
+            primary_configuration,
+
+        'Approved_For_Temporal_Test':
+            approved
+    })
+
+    frozen_record = dict(record)
+
+    frozen_record.update({
+
+        'Primary_Configuration':
+            primary_configuration,
+
+        'Approved_For_Temporal_Test':
+            approved
+    })
+
+    frozen_conformal.append(
+        frozen_record
+    )
+
+conformal_df = pd.DataFrame(
+    conformal_records
+)
+
+assert len(conformal_df) == 180
+
+assert conformal_df[
+    'Primary_Configuration'
+].sum() == 2
+
+assert conformal_df[
+    'Approved_For_Temporal_Test'
+].sum() == 90
+
+print('[OK] Conformal thresholds verified.')
+
+display(
+
+    conformal_df.loc[
+
+        conformal_df[
+            'Model_ID'
+        ].isin(PRIMARY_MODELS)
+
+        & conformal_df[
+            'Probability_Scenario'
+        ].eq(PRIMARY_PROBABILITY_SCENARIO)
+
+        & np.isclose(
+
+            conformal_df['Alpha'],
+
+            PRIMARY_ALPHA
+        )
+    ]
+)
+
+# ============================================================
+# 11. VERIFY CELL 25 STATISTICAL INFERENCE
+# ============================================================
+
+inference_report_path = (
+
+    BASE_DIR
+
+    / '07_Results'
+
+    / 'Statistical_Inference'
+
+    / '25_Survey_Adjusted_Confidence_Intervals.xlsx'
+)
+
+assert file_hash(
+    inference_report_path
+) == checkpoints[25]['Report_SHA256']
+
+primary_comparisons = pd.read_excel(
+
+    inference_report_path,
+
+    sheet_name='Primary_Comparisons'
+)
+
+assert len(primary_comparisons) == 2
+
+assert set(
+
+    primary_comparisons['Metric']
+
+) == {
+
+    'AUROC',
+
+    'Brier_Score'
+}
+
+assert primary_comparisons[
+    'Reliable_CI'
+].all()
+
+assert primary_comparisons[
+    'Holm_Adjusted_P'
+].notna().all()
+
+previous_result_audit = pd.read_excel(
+
+    inference_report_path,
+
+    sheet_name='Previous_Result_Audit'
+)
+
+assert previous_result_audit[
+    'Passed'
+].all()
+
+# Results are recorded for provenance only.
+# They must not trigger changes to the selected models.
+
+print('[OK] Statistical inference report verified.')
+
+display(primary_comparisons)
+
+# ============================================================
+# 12. TEMPORAL TEST COHORT SPECIFICATION
+# ============================================================
+
+# Do not load or inspect the temporal test data.
+# Only its expected location is recorded.
+
+temporal_test_path = (
+
+    BASE_DIR
+
+    / '02_Processed_Data'
+
+    / 'Analytical_Cohorts'
+
+    / 'Temporal_Test.parquet'
+)
+
+assert temporal_test_path.is_file(), (
+
+    'Reserved temporal test file is missing.'
+)
+
+temporal_cohort_specification = {
+
+    'Cycle':
+        '2021-2023',
+
+    'Data_Path':
+        relative_path(temporal_test_path),
+
+    'Expected_Participants':
+        5910,
+
+    'Minimum_Age':
+        20,
+
+    'Outcome':
+        'Albuminuria',
+
+    'Outcome_Definition':
+        'UACR >= 30 mg/g',
+
+    'Outcome_Source':
+        'Official published NHANES UACR',
+
+    'Missing_Outcome_Policy':
+        'Exclude participants without valid UACR',
+
+    'Missing_Predictor_Policy':
+        'Use frozen development-fitted preprocessing',
+
+    'Participant_Overlap_Allowed':
+        False,
+
+    'Model_Retraining_Allowed':
+        False,
+
+    'Probability_Recalibration_Allowed':
+        False,
+
+    'Conformal_Refitting_Allowed':
+        False,
+
+    'Threshold_Optimization_Allowed':
+        False,
+
+    'Feature_Selection_Allowed':
+        False,
+
+    'Outcome_Distribution_Inspected_In_Cell26':
+        False,
+
+    'Temporal_Test_Loaded_In_Cell26':
+        False,
+
+    'Prior_Structural_Inspection':
+        True,
+
+    'Prior_Model_Performance_Evaluation':
+        'None documented in previous checkpoints'
+}
+
+print('[OK] Reserved cohort specification recorded.')
+
+# ============================================================
+# 13. LABORATORY HARMONIZATION POLICY
+# ============================================================
+
+laboratory_policy = {
+
+    'Primary_Measurement_Scenario':
+
+        'Original_Published_Measurements',
+
+    'Reference_Development_Cycle':
+
+        '2015-2016',
+
+    'Temporal_Test_Cycle':
+
+        '2021-2023',
+
+    'Primary_Laboratory_Adjustments':
+
+        False,
+
+    'Shift_Reduced_Model':
+
+        'M4',
+
+    'Adjusted_Sensitivity_Model':
+
+        'M5',
+
+    'M5_Temporal_Test_Approved':
+
+        False,
+
+    'M5_Status':
+
+        'Pending official documentation review',
+
+    'Pending_Questions': [
+
+        'Applicability of published CDC regression equations',
+
+        'Correct direction of laboratory conversion',
+
+        'Units of measurement',
+
+        'Instrument changes within the 2021-2023 cycle',
+
+        'Whether published values were already adjusted',
+
+        'Risk of applying corrections twice',
+
+        'Compatibility of 2015-2016 and 2021-2023 hsCRP'
+    ],
+
+    'Post_Test_Adjustment_Policy':
+
+        'Any newly introduced adjustment after test '
+        'outcomes or performance are inspected must '
+        'be labeled post-hoc exploratory analysis.',
+
+    'Laboratory_Interpretation':
+
+        'Temporal performance changes may reflect '
+        'population differences, measurement changes, '
+        'or both. The analysis does not identify their '
+        'causal contributions.'
+}
+
+laboratory_df = pd.DataFrame([
+
+    {
+
+        'Item': key,
+
+        'Specification':
+
+            json.dumps(value)
+
+            if isinstance(value, (list, dict))
+
+            else str(value)
+    }
+
+    for key, value in laboratory_policy.items()
+])
+
+# ============================================================
+# 14. SURVEY WEIGHTING POLICY
+# ============================================================
+
+# These rules are conditional on the official
+# 2021-2023 component documentation.
+#
+# Cell 27 must verify weight applicability and
+# must not silently substitute another weight.
+
+survey_weight_policy = {
+
+    'Development_Weight':
+
+        'MEC_Weight',
+
+    'Validation_Weight':
+
+        'Partition_Adjusted_Weight',
+
+    'Temporal_Model_Specific_Weights': {
+
+        'M1': 'MEC_Weight',
+
+        'M2': 'Phlebotomy_Weight',
+
+        'M3': 'Phlebotomy_Weight',
+
+        'M4': 'Phlebotomy_Weight',
+
+        'M6': 'Phlebotomy_Weight'
+    },
+
+    'Temporal_Primary_Comparison_Weight':
+
+        'Phlebotomy_Weight',
+
+    'Temporal_Primary_Comparison_Models':
+
+        ['M2', 'M4'],
+
+    'Temporal_Primary_Comparison_Cohort':
+
+        'Same participants with valid UACR and '
+        'positive applicable common survey weight',
+
+    'Temporal_All_Model_Common_Weight_Sensitivity':
+
+        'Phlebotomy_Weight',
+
+    'Temporal_All_Model_Common_Cohort_Sensitivity':
+
+        True,
+
+    'Temporal_Unweighted_Evaluation':
+
+        True,
+
+    'Temporal_Partition_Adjustment':
+
+        False,
+
+    'Temporal_Weight_Eligibility':
+
+        'Finite strictly positive applicable weight',
+
+    'Temporal_Stratum':
+
+        'Survey_Stratum',
+
+    'Temporal_PSU':
+
+        'Survey_PSU',
+
+    'Full_Cycle_Design_Required':
+
+        True,
+
+    'Retain_Empty_Domain_PSUs':
+
+        True,
+
+    'Weight_Documentation_Verification_Required':
+
+        True,
+
+    'Weight_Verification_Failure_Action':
+
+        'Stop before performance evaluation; '
+        'do not silently substitute weights.',
+
+    'Outcome_Nonresponse_Adjustment':
+
+        'Not included in the primary analysis',
+
+    'Population_Inference_Limitation':
+
+        'Survey-weighted estimates remain conditional '
+        'on observed UACR and applicable weight '
+        'eligibility. Representativeness of all US '
+        'adults is not established by weighting alone.',
+
+    'Primary_Training_Strategy':
+
+        'Unweighted',
+
+    'Weighted_Training_Sensitivity':
+
+        'Previously evaluated during development; '
+        'not part of the locked temporal model registry'
+}
+
+survey_weight_df = pd.DataFrame([
+
+    {
+
+        'Item': key,
+
+        'Specification':
+
+            json.dumps(value)
+
+            if isinstance(value, (list, dict))
+
+            else str(value)
+    }
+
+    for key, value in survey_weight_policy.items()
+])
+
+# ============================================================
+# 15. CLINICAL DECISION UTILITY PROTOCOL
+# ============================================================
+
+clinical_policy = {
+
+    'Clinical_Task':
+
+        'Screening for existing albuminuria',
+
+    'Target_Condition':
+
+        'UACR >= 30 mg/g',
+
+    'Clinical_Action':
+
+        'Refer for confirmatory or additional UACR testing',
+
+    'Not_A_Diagnostic_Replacement':
+
+        True,
+
+    'Not_A_Future_CKD_Risk_Model':
+
+        True,
+
+    'Not_Confirmed_Chronic_Kidney_Disease':
+
+        True,
+
+    'Threshold_Range':
+
+        DCA_THRESHOLDS,
+
+    'Threshold_Range_Status':
+
+        'Exploratory and fixed before temporal testing',
+
+    'Illustrative_Threshold':
+
+        ILLUSTRATIVE_THRESHOLD,
+
+    'Threshold_Clinically_Validated':
+
+        False,
+
+    'Threshold_Interpretation':
+
+        'Threshold probability represents the '
+        'relative importance of missed albuminuria '
+        'versus unnecessary referral.',
+
+    'Net_Benefit_Formula':
+
+        'TP/N - FP/N * threshold/(1-threshold)',
+
+    'Weighted_Net_Benefit_Formula':
+
+        'Weighted_TP/Total_Weight - '
+        'Weighted_FP/Total_Weight * '
+        'threshold/(1-threshold)',
+
+    'Denominator':
+
+        'All eligible evaluation participants',
+
+    'Primary_Conformal_Referral_Policy':
+
+        'Refer_Positive_And_Deferred',
+
+    'Secondary_Conformal_Referral_Policy':
+
+        'Refer_Positive_Only',
+
+    'Reference_Strategies': [
+
+        'Refer_All',
+
+        'Refer_None'
+    ],
+
+    'Probability_Threshold_Strategy':
+
+        'Refer when predicted probability >= threshold',
+
+    'Conformal_Decision_Encoding': {
+
+        '0': 'Empty set; defer',
+
+        '1': 'Negative singleton; no referral',
+
+        '2': 'Positive singleton; refer',
+
+        '3': 'Both classes; defer'
+    },
+
+    'Clinical_Cost_Analysis':
+
+        False,
+
+    'Clinical_Effectiveness_Claim':
+
+        False,
+
+    'Guideline_Replacement_Claim':
+
+        False,
+
+    'Threshold_Selection_On_Temporal_Test':
+
+        False,
+
+    'Interpretation_Limitation':
+
+        'Decision curves estimate potential clinical '
+        'utility under specified preferences. They '
+        'do not demonstrate actual patient benefit.'
+}
+
+clinical_df = pd.DataFrame([
+
+    {
+
+        'Item': key,
+
+        'Specification':
+
+            json.dumps(value)
+
+            if isinstance(value, (list, dict))
+
+            else str(value)
+    }
+
+    for key, value in clinical_policy.items()
+])
+
+# ============================================================
+# 16. DECISION THRESHOLD INTERPRETATION
+# ============================================================
+
+threshold_records = []
+
+for threshold in DCA_THRESHOLDS:
+
+    odds = threshold / (1-threshold)
+
+    threshold_records.append({
+
+        'Threshold_Probability':
+
+            threshold,
+
+        'False_Positive_Relative_Penalty':
+
+            odds,
+
+        'False_Positive_Referrals_Per_True_Positive':
+
+            1/odds,
+
+        'Illustrative_Threshold':
+
+            np.isclose(
+
+                threshold,
+
+                ILLUSTRATIVE_THRESHOLD
+            ),
+
+        'Clinically_Validated':
+
+            False,
+
+        'Purpose':
+
+            'Exploratory decision curve analysis'
+    })
+
+threshold_df = pd.DataFrame(
+    threshold_records
+)
+
+print('[OK] Clinical decision policy specified.')
+
+display(
+
+    threshold_df.loc[
+
+        threshold_df[
+            'Threshold_Probability'
+        ].isin([0.05, 0.10, 0.20, 0.30])
+    ]
+)
+
+# ============================================================
+# 17. PROBABILITY PERFORMANCE PROTOCOL
+# ============================================================
+
+probability_policy = {
+
+    'Primary_Scenario':
+
+        PRIMARY_PROBABILITY_SCENARIO,
+
+    'Sensitivity_Scenarios':
+
+        SENSITIVITY_PROBABILITY_SCENARIOS,
+
+    'Primary_Metrics': [
+
+        'AUROC',
+
+        'Brier_Score'
+    ],
+
+    'Secondary_Metrics': [
+
+        'AUPRC',
+
+        'AUPRC_Lift',
+
+        'Log_Loss',
+
+        'ECE',
+
+        'Calibration_Intercept',
+
+        'Calibration_Slope',
+
+        'Mean_Predicted_Probability',
+
+        'Observed_Prevalence',
+
+        'Observed_Expected_Ratio',
+
+        'Brier_Skill_Score'
+    ],
+
+    'AUPRC_Definition':
+
+        'Average precision',
+
+    'ECE_Bins':
+
+        10,
+
+    'ECE_Binning':
+
+        'Equal-width probability bins',
+
+    'ECE_Sensitivity_Bins':
+
+        [5, 15, 20],
+
+    'Probability_Clipping_Epsilon':
+
+        1e-6,
+
+    'Calibration_Intercept':
+
+        'Weighted logistic intercept with '
+        'logit probability as offset',
+
+    'Calibration_Slope':
+
+        'Unpenalized logistic recalibration slope',
+
+    'Calibration_Assessment_Only':
+
+        True,
+
+    'Recalibration_On_Test':
+
+        False,
+
+    'Reference_Brier_Prevalence_Source':
+
+        'Probability calibration partition',
+
+    'Discrimination_Plots': [
+
+        'ROC_Curve',
+
+        'Precision_Recall_Curve'
+    ],
+
+    'Calibration_Plots': [
+
+        'Reliability_Diagram',
+
+        'Predicted_Probability_Distribution'
+    ]
+}
+
+# ============================================================
+# 18. CONFORMAL PREDICTION PROTOCOL
+# ============================================================
+
+conformal_policy = {
+
+    'Primary_Method':
+
+        PRIMARY_CONFORMAL_METHOD,
+
+    'Secondary_Method':
+
+        SECONDARY_CONFORMAL_METHOD,
+
+    'Primary_Alpha':
+
+        PRIMARY_ALPHA,
+
+    'Sensitivity_Alphas':
+
+        SENSITIVITY_ALPHAS,
+
+    'Primary_Target_Coverage':
+
+        1-PRIMARY_ALPHA,
+
+    'Nonconformity_Score':
+
+        '1 - probability of the true class',
+
+    'Threshold_Source':
+
+        'Frozen Cell 20 conformal registry',
+
+    'Threshold_Fitting':
+
+        'Unweighted',
+
+    'Weighted_Conformal_Threshold_Fitting':
+
+        False,
+
+    'Survey_Weighted_Evaluation':
+
+        True,
+
+    'Unweighted_Evaluation':
+
+        True,
+
+    'Prediction_Set_Rule':
+
+        'Include class 0 if p <= Q0; '
+        'include class 1 if 1-p <= Q1',
+
+    'Primary_Coverage_Metrics': [
+
+        'Empirical_Coverage',
+
+        'Positive_Class_Coverage',
+
+        'Negative_Class_Coverage'
+    ],
+
+    'Secondary_Metrics': [
+
+        'Coverage_Gap',
+
+        'Worst_Class_Coverage',
+
+        'Class_Coverage_Gap',
+
+        'Average_Set_Size',
+
+        'Singleton_Rate',
+
+        'Ambiguous_Set_Rate',
+
+        'Empty_Set_Rate',
+
+        'Deferral_Rate',
+
+        'Selective_Risk',
+
+        'Positive_Class_Deferral_Rate',
+
+        'Negative_Class_Deferral_Rate'
+    ],
+
+    'Exchangeability_Assumed_For_Guarantee':
+
+        True,
+
+    'Exchangeability_Established_Across_Cycles':
+
+        False,
+
+    'Formal_Temporal_Coverage_Guarantee':
+
+        False,
+
+    'Demographic_Subgroup_Coverage_Guarantee':
+
+        False,
+
+    'Interpretation':
+
+        'Empirical temporal coverage will be '
+        'evaluated without assuming that nominal '
+        'coverage is guaranteed under distribution shift.'
+}
+
+# ============================================================
+# 19. SELECTIVE PREDICTION PROTOCOL
+# ============================================================
+
+selective_policy = {
+
+    'Primary_Selective_Strategy':
+
+        'Conformal_Singleton_Acceptance',
+
+    'Accept_Negative_Singleton':
+
+        True,
+
+    'Accept_Positive_Singleton':
+
+        True,
+
+    'Defer_Empty_Set':
+
+        True,
+
+    'Defer_Ambiguous_Set':
+
+        True,
+
+    'Secondary_Selective_Strategy':
+
+        'Maximum_Predicted_Probability',
+
+    'Confidence_Definition':
+
+        'max(p, 1-p)',
+
+    'Conventional_Classification_Threshold':
+
+        0.50,
+
+    'Confidence_Thresholds':
+
+        CONFIDENCE_THRESHOLDS,
+
+    'Confidence_Threshold_Optimization':
+
+        False,
+
+    'Primary_Metrics': [
+
+        'Decision_Coverage',
+
+        'Selective_Risk',
+
+        'Deferral_Rate',
+
+        'AURC'
+    ],
+
+    'Secondary_Metrics': [
+
+        'Selective_Accuracy',
+
+        'Oracle_AURC',
+
+        'Excess_AURC',
+
+        'False_Negative_Rate',
+
+        'Sensitivity',
+
+        'Specificity',
+
+        'Referral_Rate',
+
+        'PPV',
+
+        'NPV'
+    ],
+
+    'Risk_Coverage_Integration':
+
+        'Exact tie-aware integration with '
+        'proportional inclusion of tied blocks',
+
+    'Matched_Coverage_Analysis':
+
+        'Descriptive comparison using the '
+        'fixed confidence threshold grid',
+
+    'Matched_Coverage_Threshold_Deployment':
+
+        False,
+
+    'Matched_Coverage_Maximum_Difference':
+
+        0.01
+}
+
+# ============================================================
+# 20. FAIRNESS AND SUBGROUP PROTOCOL
+# ============================================================
+
+fairness_policy = {
+
+    'Primary_Models':
+
+        PRIMARY_MODELS,
+
+    'Primary_Groups': [
+
+        'Age_Group',
+
+        'Sex_Group',
+
+        'Race_Group'
+    ],
+
+    'Age_Groups': {
+
+        '20-39': [20, 39],
+
+        '40-59': [40, 59],
+
+        '60+': [60, None]
+    },
+
+    'Sex_Source':
+
+        'Harmonized Sex variable',
+
+    'Race_Ethnicity_Source':
+
+        'Harmonized Race_Ethnicity variable',
+
+    'Race_Ethnicity_Codes': {
+
+        '1': 'Mexican American',
+
+        '2': 'Other Hispanic',
+
+        '3': 'Non-Hispanic White',
+
+        '4': 'Non-Hispanic Black',
+
+        '6': 'Non-Hispanic Asian',
+
+        '7': 'Other or Multiracial'
+    },
+
+    'Minimum_Subgroup_N':
+
+        100,
+
+    'Minimum_Positive_N':
+
+        20,
+
+    'Minimum_Negative_N':
+
+        20,
+
+    'Minimum_Weighted_ESS':
+
+        50,
+
+    'Insufficient_Sample_Policy':
+
+        'Report counts and suppress inferential '
+        'performance comparisons',
+
+    'Subgroup_Metrics': [
+
+        'AUROC',
+
+        'AUPRC',
+
+        'Brier_Score',
+
+        'ECE',
+
+        'Empirical_Coverage',
+
+        'Positive_Class_Coverage',
+
+        'Negative_Class_Coverage',
+
+        'Deferral_Rate',
+
+        'Sensitivity',
+
+        'Specificity',
+
+        'Referral_Rate',
+
+        'False_Negative_Rate',
+
+        'Net_Benefit'
+    ],
+
+    'Disparity_Measure':
+
+        'Maximum minus minimum eligible subgroup metric',
+
+    'Sex_Contrast':
+
+        'Male minus Female',
+
+    'Intersectional_Analysis':
+
+        'Exploratory when sample size permits',
+
+    'Subgroup_Threshold_Optimization':
+
+        False,
+
+    'Subgroup_Recalibration':
+
+        False,
+
+    'Subgroup_Conformal_Refitting':
+
+        False,
+
+    'Inference_Status':
+
+        'Exploratory pointwise confidence intervals',
+
+    'Causal_Discrimination_Claim':
+
+        False
+}
+
+# ============================================================
+# 21. TEMPORAL DISTRIBUTION SHIFT PROTOCOL
+# ============================================================
+
+shift_policy = {
+
+    'Reference_Cycle':
+
+        '2015-2016',
+
+    'Target_Cycle':
+
+        '2021-2023',
+
+    'Continuous_Metrics': [
+
+        'Population_Stability_Index',
+
+        'Standardized_Mean_Difference',
+
+        'Kolmogorov_Smirnov_Statistic',
+
+        'Normalized_Wasserstein_Distance',
+
+        'Jensen_Shannon_Divergence'
+    ],
+
+    'Categorical_Metrics': [
+
+        'Population_Stability_Index',
+
+        'Jensen_Shannon_Divergence',
+
+        'Chi_Square_Test'
+    ],
+
+    'PSI_Reference_Bins':
+
+        'Development quantile bins',
+
+    'PSI_Bin_Count':
+
+        10,
+
+    'PSI_Descriptive_Thresholds': {
+
+        'Low': 'PSI < 0.10',
+
+        'Moderate': '0.10 <= PSI < 0.25',
+
+        'High': 'PSI >= 0.25'
+    },
+
+    'Missingness_Shift':
+
+        True,
+
+    'Outcome_Prevalence_Shift':
+
+        True,
+
+    'Performance_Drift':
+
+        True,
+
+    'Calibration_Drift':
+
+        True,
+
+    'Conformal_Coverage_Drift':
+
+        True,
+
+    'Feature_Selection_From_Test_Shift':
+
+        False,
+
+    'Model_Adaptation_From_Test_Shift':
+
+        False,
+
+    'Interpretation':
+
+        'Distribution shift statistics are descriptive. '
+        'They do not establish the cause of performance '
+        'changes or measurement incompatibility.'
+}
+
+# ============================================================
+# 22. SHAP EXPLAINABILITY PROTOCOL
+# ============================================================
+
+shap_policy = {
+
+    'Primary_Models':
+
+        PRIMARY_MODELS,
+
+    'Explain_Frozen_Base_Model':
+
+        True,
+
+    'Explain_Calibrator_Directly':
+
+        False,
+
+    'Explain_Conformal_Sets_Directly':
+
+        False,
+
+    'Tree_Explainer':
+
+        'Tree SHAP with tree_path_dependent reference',
+
+    'Linear_Explainer':
+
+        'Linear SHAP using frozen development background',
+
+    'Input_Dtype':
+
+        'Native_Preprocessor_Dtype',
+
+    'Group_One_Hot_Contributions':
+
+        'Signed sum by original predictor',
+
+    'Probability_Additivity_Tolerance':
+
+        1e-4,
+
+    'Log_Odds_Additivity_Tolerance':
+
+        1e-3,
+
+    'Temporal_SHAP_Sampling':
+
+        'All eligible test participants if feasible; '
+        'otherwise a deterministic random sample '
+        'of 1500 participants using seed 42',
+
+    'Global_Importance':
+
+        'Mean absolute grouped SHAP value',
+
+    'Weighted_Global_Importance':
+
+        True,
+
+    'Temporal_Rank_Stability':
+
+        True,
+
+    'Uncertainty_Group_Comparisons':
+
+        True,
+
+    'Minimum_Explanation_Group_N':
+
+        30,
+
+    'Feature_Selection_From_Temporal_SHAP':
+
+        False,
+
+    'Causal_Interpretation':
+
+        False,
+
+    'Output_Scale_Restriction':
+
+        'Compare SHAP magnitudes only when output '
+        'scales and explanation methods are compatible.'
+}
+
+# ============================================================
+# 23. STATISTICAL INFERENCE PROTOCOL
+# ============================================================
+
+statistical_policy = {
+
+    'Primary_Evaluation':
+
+        'Survey_Weighted',
+
+    'Sensitivity_Evaluation':
+
+        'Unweighted',
+
+    'Bootstrap_Method':
+
+        'Rao_Wu_Rescaled_Bootstrap',
+
+    'Bootstrap_Replicates':
+
+        N_BOOTSTRAP,
+
+    'Random_Seed':
+
+        RANDOM_SEED,
+
+    'Confidence_Level':
+
+        CONFIDENCE_LEVEL,
+
+    'Confidence_Interval_Method':
+
+        'Percentile',
+
+    'Primary_Comparisons': [
+
+        {
+
+            'Metric': 'AUROC',
+
+            'Contrast': 'M4_Minus_M2',
+
+            'Alternative': 'Two_Sided'
+        },
+
+        {
+
+            'Metric': 'Brier_Score',
+
+            'Contrast': 'M4_Minus_M2',
+
+            'Alternative': 'Two_Sided'
+        }
+    ],
+
+    'Statistical_Significance_Level':
+
+        0.05,
+
+    'Primary_Multiple_Testing_Correction':
+
+        'Holm',
+
+    'Primary_Test_Family_Size':
+
+        2,
+
+    'Paired_Replicate_Weights':
+
+        True,
+
+    'P_Value_Method':
+
+        'Approximate two-sided centered bootstrap',
+
+    'Minimum_Valid_Replicate_Rate':
+
+        0.95,
+
+    'Subgroup_Inference':
+
+        'Exploratory pointwise confidence intervals',
+
+    'DCA_Confidence_Bands':
+
+        'Pointwise, not simultaneous',
+
+    'Frozen_Models':
+
+        True,
+
+    'Frozen_Calibrators':
+
+        True,
+
+    'Frozen_Conformal_Thresholds':
+
+        True,
+
+    'Training_Uncertainty_Propagated':
+
+        False,
+
+    'Calibration_Fitting_Uncertainty_Propagated':
+
+        False,
+
+    'Conformal_Threshold_Uncertainty_Propagated':
+
+        False,
+
+    'Survey_Variance_Approximation':
+
+        'Masked strata and PSU with-replacement '
+        'resampling approximation',
+
+    'Single_PSU_Stratum_Policy':
+
+        'Stop and review survey design before '
+        'computing inferential results',
+
+    'Interpretation':
+
+        'Intervals quantify evaluation-sample '
+        'uncertainty conditional on frozen fitted '
+        'models and decision rules.'
+}
+
+# ============================================================
+# 24. RESEARCH QUESTIONS AND HYPOTHESES
+# ============================================================
+
+research_questions = [
+
+    {
+
+        'ID': 'RQ1',
+
+        'Domain': 'Temporal Generalizability',
+
+        'Question':
+
+            'How well do frozen machine learning '
+            'models generalize to the 2021-2023 '
+            'NHANES cycle?',
+
+        'Primary_Metrics':
+
+            'AUROC, Brier Score',
+
+        'Analysis_Status':
+
+            'Primary'
+    },
+
+    {
+
+        'ID': 'RQ2',
+
+        'Domain': 'Probability Calibration',
+
+        'Question':
+
+            'Does probability calibration fitted '
+            'on an earlier cycle remain effective '
+            'under temporal distribution shift?',
+
+        'Primary_Metrics':
+
+            'Brier Score, ECE, Calibration Slope',
+
+        'Analysis_Status':
+
+            'Secondary'
+    },
+
+    {
+
+        'ID': 'RQ3',
+
+        'Domain': 'Uncertainty Quantification',
+
+        'Question':
+
+            'Does nominal conformal coverage '
+            'translate into adequate empirical '
+            'overall and positive-class coverage?',
+
+        'Primary_Metrics':
+
+            'Overall and class-specific coverage',
+
+        'Analysis_Status':
+
+            'Core secondary'
+    },
+
+    {
+
+        'ID': 'RQ4',
+
+        'Domain': 'Selective Prediction',
+
+        'Question':
+
+            'What trade-off exists between '
+            'prediction reliability and deferral?',
+
+        'Primary_Metrics':
+
+            'Selective Risk, Deferral Rate, AURC',
+
+        'Analysis_Status':
+
+            'Secondary'
+    },
+
+    {
+
+        'ID': 'RQ5',
+
+        'Domain': 'Clinical Decision Utility',
+
+        'Question':
+
+            'Do model-based referral strategies '
+            'provide potential net benefit compared '
+            'with refer-all and refer-none strategies?',
+
+        'Primary_Metrics':
+
+            'Net Benefit, Sensitivity, Referral Rate',
+
+        'Analysis_Status':
+
+            'Exploratory'
+    },
+
+    {
+
+        'ID': 'RQ6',
+
+        'Domain': 'Clinical Equity',
+
+        'Question':
+
+            'Do predictive performance, uncertainty '
+            'coverage and referral burden differ '
+            'across demographic subgroups?',
+
+        'Primary_Metrics':
+
+            'Subgroup metrics and disparity gaps',
+
+        'Analysis_Status':
+
+            'Exploratory'
+    },
+
+    {
+
+        'ID': 'RQ7',
+
+        'Domain': 'Explainability',
+
+        'Question':
+
+            'Are model feature contributions stable '
+            'across temporal populations and '
+            'uncertainty groups?',
+
+        'Primary_Metrics':
+
+            'SHAP importance and rank stability',
+
+        'Analysis_Status':
+
+            'Exploratory'
+    }
+]
+
+research_questions_df = pd.DataFrame(
+    research_questions
+)
+
+hypotheses_df = pd.DataFrame([
+
+    {
+
+        'Hypothesis_ID': 'H1',
+
+        'Metric': 'AUROC',
+
+        'Null_Hypothesis':
+
+            'AUROC_M4 - AUROC_M2 = 0',
+
+        'Alternative_Hypothesis':
+
+            'AUROC_M4 - AUROC_M2 != 0',
+
+        'Test':
+
+            'Paired survey-adjusted bootstrap',
+
+        'Multiplicity':
+
+            'Holm, two primary comparisons'
+    },
+
+    {
+
+        'Hypothesis_ID': 'H2',
+
+        'Metric': 'Brier Score',
+
+        'Null_Hypothesis':
+
+            'Brier_M4 - Brier_M2 = 0',
+
+        'Alternative_Hypothesis':
+
+            'Brier_M4 - Brier_M2 != 0',
+
+        'Test':
+
+            'Paired survey-adjusted bootstrap',
+
+        'Multiplicity':
+
+            'Holm, two primary comparisons'
+    }
+])
+
+# ============================================================
+# 25. TEMPORAL EVALUATION ANALYSIS PLAN
+# ============================================================
+
+analysis_plan = [
+
+    (
+        1,
+        'Authorization and artifact verification',
+        'Verify locked protocol and artifact hashes',
+        'Mandatory'
+    ),
+
+    (
+        2,
+        'Survey documentation verification',
+        'Confirm component weights and laboratory '
+        'measurement applicability',
+        'Mandatory before performance evaluation'
+    ),
+
+    (
+        3,
+        'Temporal cohort loading',
+        'Load reserved 2021-2023 analytical cohort',
+        'Mandatory'
+    ),
+
+    (
+        4,
+        'Cohort and survey design audit',
+        'Verify eligibility, weights, strata, PSUs '
+        'and participant consistency',
+        'Mandatory'
+    ),
+
+    (
+        5,
+        'Frozen model prediction',
+        'Generate probabilities without retraining',
+        'Mandatory'
+    ),
+
+    (
+        6,
+        'Probability calibration',
+        'Apply frozen probability calibrators',
+        'Mandatory'
+    ),
+
+    (
+        7,
+        'Predictive performance',
+        'Evaluate discrimination and calibration',
+        'Primary'
+    ),
+
+    (
+        8,
+        'Conformal prediction',
+        'Apply frozen conformal thresholds',
+        'Core secondary'
+    ),
+
+    (
+        9,
+        'Selective prediction',
+        'Evaluate risk-coverage and deferral',
+        'Secondary'
+    ),
+
+    (
+        10,
+        'Clinical decision utility',
+        'Evaluate fixed referral policies and DCA',
+        'Exploratory'
+    ),
+
+    (
+        11,
+        'Subgroup fairness',
+        'Evaluate demographic performance gaps',
+        'Exploratory'
+    ),
+
+    (
+        12,
+        'Temporal distribution shift',
+        'Characterize predictor and outcome shifts',
+        'Secondary'
+    ),
+
+    (
+        13,
+        'SHAP explainability',
+        'Evaluate temporal feature contribution stability',
+        'Exploratory'
+    ),
+
+    (
+        14,
+        'Statistical inference',
+        'Compute survey-adjusted confidence intervals '
+        'and paired primary comparisons',
+        'Primary'
+    ),
+
+    (
+        15,
+        'Final result export',
+        'Save predictions, tables, figures and checkpoints',
+        'Mandatory'
+    )
+]
+
+analysis_plan_df = pd.DataFrame(
+
+    analysis_plan,
+
+    columns=[
+
+        'Order',
+
+        'Analysis',
+
+        'Specification',
+
+        'Priority'
+    ]
+)
+
+# ============================================================
+# 26. PUBLICATION AND REPORTING POLICY
+# ============================================================
+
+reporting_policy = {
+
+    'Study_Design':
+
+        'Repeated cross-sectional temporal validation',
+
+    'Study_Type':
+
+        'Prediction model development and '
+        'independent temporal evaluation',
+
+    'Reporting_Framework':
+
+        'TRIPOD+AI',
+
+    'Risk_Of_Bias_Framework':
+
+        'PROBAST+AI, where applicable',
+
+    'Primary_Results':
+
+        'Independent temporal test results',
+
+    'Development_Results':
+
+        'Reported separately',
+
+    'Calibration_Sample_Results':
+
+        'Descriptive and conditional diagnostics',
+
+    'Temporal_Test_Description':
+
+        'Reserved from model training, selection, '
+        'calibration fitting and performance evaluation; '
+        'previously inspected for structural compatibility',
+
+    'Negative_Results_Reported':
+
+        True,
+
+    'All_Primary_Comparisons_Reported':
+
+        True,
+
+    'Model_Equivalence_Claim_From_Nonsignificance':
+
+        False,
+
+    'Clinical_Deployment_Claim':
+
+        False,
+
+    'Causal_Claim':
+
+        False,
+
+    'Post_Hoc_Analyses_Identified':
+
+        True,
+
+    'Model_Limitations_Reported':
+
+        True,
+
+    'Protocol_Lock_Description':
+
+        'Analysis plan finalized before independent '
+        'temporal performance evaluation; not '
+        'prospectively registered before development.'
+}
+
+# ============================================================
+# 27. FROZEN ARTIFACT MANIFEST
+# ============================================================
+
+artifact_records = {}
+
+def register_artifact(
+    path,
+    category,
+    expected_hash=None
+):
+
+    path = resolve_path(path)
+
+    key = relative_path(path)
+
+    actual_hash = file_hash(path)
+
+    if expected_hash is not None:
+
+        assert actual_hash == expected_hash
+
+    if key in artifact_records:
+
+        assert artifact_records[key][
+            'SHA256'
+        ] == actual_hash
+
+        if category not in artifact_records[key][
+            'Categories'
+        ]:
+
+            artifact_records[key][
+                'Categories'
+            ].append(category)
+
+        return
+
+    artifact_records[key] = {
+
+        'Path': key,
+
+        'Categories': [category],
+
+        'SHA256': actual_hash,
+
+        'Size_Bytes':
+            path.stat().st_size
+    }
+
+
+for record in checkpoint_records:
+
+    register_artifact(
+
+        record['Path'],
+
+        'Previous_Checkpoint',
+
+        record['SHA256']
+    )
+
+for record in registry_records:
+
+    register_artifact(
+
+        record['Path'],
+
+        record['Artifact'],
+
+        record['SHA256']
+    )
+
+for record in frozen_models:
+
+    register_artifact(
+
+        record['Model_Path'],
+
+        'Frozen_Base_Model',
+
+        record['Model_SHA256']
+    )
+
+for record in frozen_calibrators:
+
+    register_artifact(
+
+        record['Calibrator_Path'],
+
+        'Frozen_Probability_Calibrator',
+
+        record['Calibrator_SHA256']
+    )
+
+register_artifact(
+
+    inference_report_path,
+
+    'Statistical_Inference_Report',
+
+    checkpoints[25]['Report_SHA256']
+)
+
+bootstrap_matrix_path = (
+
+    BASE_DIR
+
+    / '06_Uncertainty'
+
+    / 'Statistical_Inference'
+
+    / 'Cell25_Bootstrap_Matrix.npz'
+)
+
+register_artifact(
+
+    bootstrap_matrix_path,
+
+    'Bootstrap_Matrix',
+
+    checkpoints[25][
+        'Bootstrap_Matrix_SHA256'
+    ]
+)
+
+metric_registry_path = (
+
+    BASE_DIR
+
+    / '06_Uncertainty'
+
+    / 'Statistical_Inference'
+
+    / 'Cell25_Metric_Registry.parquet'
+)
+
+register_artifact(
+
+    metric_registry_path,
+
+    'Bootstrap_Metric_Registry',
+
+    checkpoints[25][
+        'Metric_Registry_SHA256'
+    ]
+)
+
+# Freeze previous modeling partitions.
+# The reserved test file is deliberately not hashed
+# or read during this stage.
+
+for partition in [
+
+    'Development',
+
+    'Model_Validation',
+
+    'Probability_Calibration',
+
+    'Conformal_Calibration'
+]:
+
+    path = (
+
+        BASE_DIR
+
+        / '02_Processed_Data'
+
+        / 'Modeling_Partitions'
+
+        / f'{partition}.parquet'
+    )
+
+    register_artifact(
+
+        path,
+
+        'Frozen_Modeling_Partition'
+    )
+
+manifest = {
+
+    'Version': VERSION,
+
+    'Artifacts': sorted(
+
+        artifact_records.values(),
+
+        key=lambda x: x['Path']
+    )
+}
+
+manifest_hash = object_hash(
+    manifest
+)
+
+manifest_df = pd.DataFrame(
+    manifest['Artifacts']
+)
+
+manifest_df['Categories'] = (
+
+    manifest_df['Categories']
+
+    .apply(lambda x: '; '.join(x))
+)
+
+print(
+
+    '[OK] Frozen artifacts registered:',
+
+    len(manifest_df)
+)
+
+# ============================================================
+# 28. SOFTWARE ENVIRONMENT
+# ============================================================
+
+environment = {
+
+    'Python':
+
+        sys.version,
+
+    'Platform':
+
+        platform.platform(),
+
+    'NumPy':
+
+        np.__version__,
+
+    'Pandas':
+
+        pd.__version__,
+
+    'Scikit_Learn':
+
+        sklearn.__version__,
+
+    'Joblib':
+
+        joblib.__version__,
+
+    'XGBoost':
+
+        package_version('xgboost'),
+
+    'LightGBM':
+
+        package_version('lightgbm'),
+
+    'SHAP':
+
+        package_version('shap'),
+
+    'SciPy':
+
+        package_version('scipy'),
+
+    'PyArrow':
+
+        package_version('pyarrow'),
+
+    'OpenPyXL':
+
+        package_version('openpyxl')
+}
+
+environment_df = pd.DataFrame([
+
+    {
+
+        'Package': key,
+
+        'Version': value
+    }
+
+    for key, value in environment.items()
+])
+
+# ============================================================
+# 29. PROTOCOL APPROVAL CHECKLIST
+# ============================================================
+
+approval_records = [
+
+    (
+        'Previous checkpoints verified',
+        True,
+        True,
+        'Cells 17-25'
+    ),
+
+    (
+        'Model registry verified',
+        True,
+        True,
+        'Frozen model hashes reproduced'
+    ),
+
+    (
+        'Probability calibrators verified',
+        True,
+        True,
+        'All 12 calibrators'
+    ),
+
+    (
+        'Conformal thresholds verified',
+        True,
+        True,
+        '180 configurations'
+    ),
+
+    (
+        'Primary models retained',
+        True,
+        True,
+        'M2 and M4'
+    ),
+
+    (
+        'Statistical inference completed',
+        True,
+        True,
+        '2000 bootstrap replicates'
+    ),
+
+    (
+        'Primary statistical comparisons fixed',
+        True,
+        True,
+        'AUROC and Brier Score'
+    ),
+
+    (
+        'Clinical threshold grid fixed',
+        True,
+        True,
+        'Exploratory 0.05-0.30'
+    ),
+
+    (
+        'Clinical threshold range externally validated',
+        False,
+        False,
+        'Exploratory analysis only'
+    ),
+
+    (
+        'Primary laboratory policy fixed',
+        True,
+        True,
+        'Original published measurements'
+    ),
+
+    (
+        'M5 laboratory corrections resolved',
+        False,
+        False,
+        'M5 excluded from authorized temporal models'
+    ),
+
+    (
+        'Survey weight policy specified',
+        True,
+        True,
+        'Model-specific and common-weight comparisons'
+    ),
+
+    (
+        '2021-2023 weight applicability verified',
+        False,
+        False,
+        'Mandatory Cell 27 pre-evaluation gate'
+    ),
+
+    (
+        'Outcome nonresponse correction performed',
+        False,
+        False,
+        'Conditional population inference limitation'
+    ),
+
+    (
+        'Temporal test file available',
+        True,
+        True,
+        'File existence checked only'
+    ),
+
+    (
+        'Temporal test loaded in Cell 26',
+        False,
+        False,
+        'Intentionally not loaded'
+    ),
+
+    (
+        'Final investigator approval',
+        APPROVE_FINAL_PROTOCOL,
+        True,
+        'Explicit approval required'
+    )
+]
+
+approval_df = pd.DataFrame(
+
+    approval_records,
+
+    columns=[
+
+        'Item',
+
+        'Completed',
+
+        'Required_For_Protocol_Lock',
+
+        'Notes'
+    ]
+)
+
+required_checks = approval_df.loc[
+
+    approval_df[
+        'Required_For_Protocol_Lock'
+    ]
+]
+
+all_required_checks_passed = bool(
+
+    required_checks['Completed'].all()
+)
+
+assert all_required_checks_passed == (
+    APPROVE_FINAL_PROTOCOL
+)
+
+# ============================================================
+# 30. FINAL PROTOCOL OBJECT
+# ============================================================
+
+protocol = {
+
+    'Protocol_Version':
+
+        VERSION,
+
+    'Study_Title':
+
+        'Uncertainty-Aware Machine Learning for '
+        'Renal Dysfunction Screening: Temporal '
+        'Generalizability, Probability Calibration, '
+        'and Clinical Decision Utility',
+
+    'Study_Design':
+
+        'Repeated cross-sectional temporal validation',
+
+    'Development_Cycle':
+
+        '2015-2016',
+
+    'Validation_Calibration_Cycle':
+
+        '2017-March 2020',
+
+    'Temporal_Test_Cycle':
+
+        '2021-2023',
+
+    'Primary_Outcome':
+
+        'Albuminuria',
+
+    'Outcome_Threshold_mg_g':
+
+        30,
+
+    'Outcome_Represents_Confirmed_CKD':
+
+        False,
+
+    'Random_Seed':
+
+        RANDOM_SEED,
+
+    'Primary_Models':
+
+        PRIMARY_MODELS,
+
+    'Secondary_Models':
+
+        SECONDARY_MODELS,
+
+    'Pending_Models':
+
+        PENDING_MODELS,
+
+    'Approved_Models':
+
+        APPROVED_MODELS,
+
+    'Frozen_Models':
+
+        frozen_models,
+
+    'Frozen_Calibrators':
+
+        frozen_calibrators,
+
+    'Frozen_Conformal_Configurations':
+
+        frozen_conformal,
+
+    'Temporal_Cohort':
+
+        temporal_cohort_specification,
+
+    'Laboratory_Harmonization':
+
+        laboratory_policy,
+
+    'Survey_Weighting':
+
+        survey_weight_policy,
+
+    'Probability_Performance':
+
+        probability_policy,
+
+    'Conformal_Prediction':
+
+        conformal_policy,
+
+    'Selective_Prediction':
+
+        selective_policy,
+
+    'Clinical_Decision_Utility':
+
+        clinical_policy,
+
+    'Fairness':
+
+        fairness_policy,
+
+    'Temporal_Distribution_Shift':
+
+        shift_policy,
+
+    'SHAP_Explainability':
+
+        shap_policy,
+
+    'Statistical_Inference':
+
+        statistical_policy,
+
+    'Research_Questions':
+
+        research_questions,
+
+    'Primary_Hypotheses':
+
+        hypotheses_df.to_dict(
+            orient='records'
+        ),
+
+    'Temporal_Analysis_Plan':
+
+        analysis_plan_df.to_dict(
+            orient='records'
+        ),
+
+    'Reporting_Policy':
+
+        reporting_policy,
+
+    'Artifact_Manifest_Content_SHA256':
+
+        manifest_hash,
+
+    'Software_Environment':
+
+        environment,
+
+    'Temporal_Test_Loaded':
+
+        False,
+
+    'Temporal_Test_Performance_Inspected':
+
+        False,
+
+    'Final_Protocol_Locked':
+
+        APPROVE_FINAL_PROTOCOL,
+
+    'Temporal_Test_Access_Allowed':
+
+        APPROVE_FINAL_PROTOCOL,
+
+    'Temporal_Performance_Evaluation_Conditional_On':
+
+        [
+
+            'Locked protocol verification',
+
+            'Frozen artifact verification',
+
+            'Official survey weight applicability verification',
+
+            'Temporal cohort eligibility verification',
+
+            'Survey design verification'
+        ]
+}
+
+protocol_content_hash = object_hash(
+    protocol
+)
+
+# ============================================================
+# 31. METHODOLOGICAL LIMITATIONS
+# ============================================================
+
+limitations = [
+
+    (
+
+        'Outcome definition',
+
+        'Albuminuria is defined from a single UACR '
+        'measurement and does not establish chronic '
+        'kidney disease.'
+    ),
+
+    (
+
+        'Study design',
+
+        'Cross-sectional screening of existing '
+        'albuminuria rather than prospective '
+        'prediction of future renal disease.'
+    ),
+
+    (
+
+        'Temporal independence',
+
+        'The test cycle was previously inspected '
+        'for structural compatibility and data '
+        'availability, but reserved from model '
+        'performance evaluation.'
+    ),
+
+    (
+
+        'Calibration sample reuse',
+
+        'Earlier calibration and conformal '
+        'diagnostics are not independent estimates '
+        'of final temporal performance.'
+    ),
+
+    (
+
+        'Conformal validity',
+
+        'Exchangeability across NHANES cycles '
+        'is not established.'
+    ),
+
+    (
+
+        'Laboratory measurement shift',
+
+        'Differences in laboratory methods may '
+        'contribute to temporal distribution shift.'
+    ),
+
+    (
+
+        'M5 adjusted sensitivity analysis',
+
+        'Excluded from the authorized temporal '
+        'model set pending documentation review.'
+    ),
+
+    (
+
+        'Survey weighting',
+
+        'Applicable 2021-2023 component weights '
+        'must be verified before performance evaluation.'
+    ),
+
+    (
+
+        'Outcome nonresponse',
+
+        'Exclusion of participants with missing UACR '
+        'may introduce selection bias.'
+    ),
+
+    (
+
+        'Clinical thresholds',
+
+        'The DCA range is exploratory and does '
+        'not represent validated clinical cutoffs.'
+    ),
+
+    (
+
+        'Clinical availability',
+
+        'Predictors must be available before the '
+        'proposed UACR referral decision in any '
+        'future implementation.'
+    ),
+
+    (
+
+        'Statistical uncertainty',
+
+        'Bootstrap intervals condition on frozen '
+        'models, calibrators and conformal thresholds.'
+    ),
+
+    (
+
+        'Model comparison',
+
+        'M2 and M4 differ in both feature set and '
+        'algorithm. Their comparison cannot isolate '
+        'the effect of additional laboratory variables.'
+    ),
+
+    (
+
+        'Fairness',
+
+        'Subgroup comparisons are exploratory '
+        'and do not establish causal discrimination.'
+    ),
+
+    (
+
+        'SHAP interpretation',
+
+        'SHAP contributions describe fitted model '
+        'behavior, not causal relationships.'
+    ),
+
+    (
+
+        'Clinical effectiveness',
+
+        'Potential decision utility does not '
+        'demonstrate improved patient outcomes.'
+    )
+]
+
+limitations_df = pd.DataFrame(
+
+    limitations,
+
+    columns=[
+
+        'Limitation',
+
+        'Description'
+    ]
+)
+
+# ============================================================
+# 32. PROTOCOL SUMMARY TABLE
+# ============================================================
+
+summary_df = pd.DataFrame([
+
+    ('Study_Title', protocol['Study_Title']),
+
+    ('Protocol_Version', VERSION),
+
+    ('Development_Cycle', '2015-2016'),
+
+    ('Validation_Calibration_Cycle', '2017-2020'),
+
+    ('Temporal_Test_Cycle', '2021-2023'),
+
+    ('Expected_Test_N', '5910'),
+
+    ('Primary_Outcome', 'Albuminuria'),
+
+    ('Outcome_Threshold', 'UACR >= 30 mg/g'),
+
+    ('Primary_Models', ', '.join(PRIMARY_MODELS)),
+
+    ('Secondary_Models', ', '.join(SECONDARY_MODELS)),
+
+    ('Pending_Models', ', '.join(PENDING_MODELS)),
+
+    ('Primary_Calibration', PRIMARY_PROBABILITY_SCENARIO),
+
+    ('Primary_Conformal_Method', PRIMARY_CONFORMAL_METHOD),
+
+    ('Secondary_Conformal_Method', SECONDARY_CONFORMAL_METHOD),
+
+    ('Primary_Alpha', str(PRIMARY_ALPHA)),
+
+    ('Primary_Coverage_Target', '90%'),
+
+    ('Bootstrap_Replicates', str(N_BOOTSTRAP)),
+
+    ('Confidence_Level', '95%'),
+
+    ('Primary_Comparisons', 'AUROC and Brier Score'),
+
+    ('Multiplicity_Correction', 'Holm'),
+
+    ('DCA_Threshold_Range', '0.05-0.30, exploratory'),
+
+    ('Primary_Referral_Policy', 'Refer_Positive_And_Deferred'),
+
+    ('Frozen_Artifact_Count', str(len(manifest_df))),
+
+    ('Protocol_Content_SHA256', protocol_content_hash),
+
+    ('Manifest_Content_SHA256', manifest_hash),
+
+    ('Final_Protocol_Locked', str(APPROVE_FINAL_PROTOCOL)),
+
+    ('Temporal_Test_Loaded', 'False'),
+
+    ('Temporal_Test_Access_Allowed', str(APPROVE_FINAL_PROTOCOL))
+
+], columns=[
+
+    'Item',
+
+    'Specification'
+])
+
+# ============================================================
+# 33. FINAL INTEGRITY CHECKS
+# ============================================================
+
+assert len(frozen_models) == 6
+
+assert len(frozen_calibrators) == 12
+
+assert len(frozen_conformal) == 180
+
+assert len(APPROVED_MODELS) == 5
+
+assert 'M5' not in APPROVED_MODELS
+
+assert model_df[
+    'Integrity_Verified'
+].all()
+
+assert calibrator_df[
+    'Integrity_Verified'
+].all()
+
+assert registry_audit_df[
+    'Verified'
+].all()
+
+assert checkpoint_df[
+    'Verified'
+].all()
+
+assert not protocol[
+    'Temporal_Test_Loaded'
+]
+
+assert not protocol[
+    'Temporal_Test_Performance_Inspected'
+]
+
+assert not protocol['Temporal_Cohort'][
+    'Model_Retraining_Allowed'
+]
+
+assert not protocol['Temporal_Cohort'][
+    'Probability_Recalibration_Allowed'
+]
+
+assert not protocol['Temporal_Cohort'][
+    'Conformal_Refitting_Allowed'
+]
+
+assert not protocol['Temporal_Cohort'][
+    'Threshold_Optimization_Allowed'
+]
+
+assert not protocol['Temporal_Cohort'][
+    'Feature_Selection_Allowed'
+]
+
+assert protocol['Final_Protocol_Locked'] == (
+    APPROVE_FINAL_PROTOCOL
+)
+
+assert protocol['Temporal_Test_Access_Allowed'] == (
+    APPROVE_FINAL_PROTOCOL
+)
+
+# Reverify every frozen artifact before saving.
+
+for record in manifest['Artifacts']:
+
+    assert file_hash(
+
+        resolve_path(record['Path'])
+
+    ) == record['SHA256']
+
+print('[OK] All protocol integrity checks passed.')
+
+# ============================================================
+# 34. SAVE PROTOCOL REPORT
+# ============================================================
+
+def policy_dataframe(policy):
+
+    return pd.DataFrame([
+
+        {
+
+            'Item': key,
+
+            'Specification':
+
+                json.dumps(value)
+
+                if isinstance(value, (dict, list))
+
+                else str(value)
+        }
+
+        for key, value in policy.items()
+    ])
+
+
+reports = {
+
+    'Protocol_Summary':
+        summary_df,
+
+    'Research_Questions':
+        research_questions_df,
+
+    'Primary_Hypotheses':
+        hypotheses_df,
+
+    'Frozen_Models':
+        model_df,
+
+    'Frozen_Features':
+        feature_df,
+
+    'Frozen_Calibrators':
+        calibrator_df,
+
+    'Conformal_Thresholds':
+        conformal_df,
+
+    'Laboratory_Policy':
+        laboratory_df,
+
+    'Survey_Weight_Policy':
+        survey_weight_df,
+
+    'Clinical_Decision_Policy':
+        clinical_df,
+
+    'Threshold_Interpretation':
+        threshold_df,
+
+    'Probability_Protocol':
+        policy_dataframe(probability_policy),
+
+    'Conformal_Protocol':
+        policy_dataframe(conformal_policy),
+
+    'Selective_Protocol':
+        policy_dataframe(selective_policy),
+
+    'Fairness_Protocol':
+        policy_dataframe(fairness_policy),
+
+    'Distribution_Shift_Protocol':
+        policy_dataframe(shift_policy),
+
+    'SHAP_Protocol':
+        policy_dataframe(shap_policy),
+
+    'Statistical_Inference':
+        policy_dataframe(statistical_policy),
+
+    'Temporal_Cohort':
+        policy_dataframe(temporal_cohort_specification),
+
+    'Temporal_Analysis_Plan':
+        analysis_plan_df,
+
+    'Reporting_Policy':
+        policy_dataframe(reporting_policy),
+
+    'Methodological_Limitations':
+        limitations_df,
+
+    'Approval_Checklist':
+        approval_df,
+
+    'Previous_Primary_Comparisons':
+        primary_comparisons,
+
+    'Previous_Result_Audit':
+        previous_result_audit,
+
+    'Checkpoint_Audit':
+        checkpoint_df,
+
+    'Registry_Audit':
+        registry_audit_df,
+
+    'Frozen_Artifact_Manifest':
+        manifest_df,
+
+    'Software_Environment':
+        environment_df
+}
+
+report_name = (
+
+    '26_Final_Research_Protocol.xlsx'
+
+    if APPROVE_FINAL_PROTOCOL
+
+    else '26_Draft_Research_Protocol.xlsx'
+)
+
+report_path = (
+    REPORT_DIR / report_name
+)
+
+temporary_report = (
+
+    REPORT_DIR
+
+    / report_name.replace(
+        '.xlsx',
+        '.tmp.xlsx'
+    )
+)
+
+with pd.ExcelWriter(
+
+    temporary_report,
+
+    engine='openpyxl'
+
+) as writer:
+
+    for sheet_name, frame in reports.items():
+
+        assert len(sheet_name) <= 31
+
+        frame.to_excel(
+
+            writer,
+
+            sheet_name=sheet_name,
+
+            index=False
+        )
+
+        worksheet = writer.sheets[
+            sheet_name
+        ]
+
+        worksheet.freeze_panes = 'A2'
+
+        worksheet.auto_filter.ref = (
+            worksheet.dimensions
+        )
+
+        prefix = (
+
+            'Cell26_Final'
+
+            if APPROVE_FINAL_PROTOCOL
+
+            else 'Cell26_Draft'
+        )
+
+        frame.to_csv(
+
+            REPORT_DIR
+
+            / f'{prefix}_{sheet_name}.csv',
+
+            index=False
+        )
+
+        print(
+
+            f'[SAVED] {sheet_name}: '
+
+            f'{len(frame):,} records'
+        )
+
+temporary_report.replace(
+    report_path
+)
+
+# ============================================================
+# 35. SAVE DRAFT OR LOCKED PROTOCOL
+# ============================================================
+
+if APPROVE_FINAL_PROTOCOL:
+
+    protocol_path = final_protocol_path
+
+    manifest_path = final_manifest_path
+
+else:
+
+    protocol_path = (
+
+        PROTOCOL_DIR
+
+        / 'Draft_Final_Research_Protocol.json'
+    )
+
+    manifest_path = (
+
+        PROTOCOL_DIR
+
+        / 'Draft_Frozen_Artifact_Manifest.json'
+    )
+
+save_json(
+
+    protocol,
+
+    protocol_path
+)
+
+save_json(
+
+    manifest,
+
+    manifest_path
+)
+
+assert object_hash(
+
+    load_json(protocol_path)
+
+) == protocol_content_hash
+
+assert object_hash(
+
+    load_json(manifest_path)
+
+) == manifest_hash
+
+# ============================================================
+# 36. TEMPORAL TEST AUTHORIZATION
+# ============================================================
+
+if APPROVE_FINAL_PROTOCOL:
+
+    assert all_required_checks_passed
+
+    authorization = {
+
+        'Authorization_Version':
+
+            VERSION,
+
+        'Authorized_At_UTC':
+
+            utc_now(),
+
+        'Authorized_Stage':
+
+            'Cell_27_Independent_Temporal_Test',
+
+        'Authorized_Cycle':
+
+            '2021-2023',
+
+        'Authorized_Models':
+
+            APPROVED_MODELS,
+
+        'Primary_Models':
+
+            PRIMARY_MODELS,
+
+        'Excluded_Models':
+
+            PENDING_MODELS,
+
+        'Protocol_Path':
+
+            relative_path(protocol_path),
+
+        'Protocol_SHA256':
+
+            file_hash(protocol_path),
+
+        'Protocol_Content_SHA256':
+
+            protocol_content_hash,
+
+        'Manifest_Path':
+
+            relative_path(manifest_path),
+
+        'Manifest_SHA256':
+
+            file_hash(manifest_path),
+
+        'Final_Protocol_Locked':
+
+            True,
+
+        'Temporal_Test_Access_Allowed':
+
+            True,
+
+        'Performance_Evaluation_Requires_Weight_Verification':
+
+            True,
+
+        'Performance_Evaluation_Requires_Cohort_Verification':
+
+            True,
+
+        'Model_Retraining_Allowed':
+
+            False,
+
+        'Calibration_Refitting_Allowed':
+
+            False,
+
+        'Conformal_Refitting_Allowed':
+
+            False,
+
+        'Feature_Selection_Allowed':
+
+            False,
+
+        'Threshold_Optimization_Allowed':
+
+            False
+    }
+
+    save_json(
+
+        authorization,
+
+        authorization_path
+    )
+
+    authorization_hash = file_hash(
+        authorization_path
+    )
+
+else:
+
+    authorization_hash = None
+
+    print(
+
+        '\n[REVIEW MODE] Temporal test '
+
+        'authorization has not been issued.'
+    )
+
+# ============================================================
+# 37. SAVE CELL 26 CHECKPOINT
+# ============================================================
+
+checkpoint = {
+
+    'Stage':
+
+        'Cell_26_Final_Research_Protocol',
+
+    'Version':
+
+        VERSION,
+
+    'Status':
+
+        'Completed_Protocol_Locked'
+
+        if APPROVE_FINAL_PROTOCOL
+
+        else 'Draft_Completed_Pending_Approval',
+
+    'Execution_Date_UTC':
+
+        utc_now(),
+
+    'Previous_Checkpoints_Verified':
+
+        len(checkpoint_records),
+
+    'Frozen_Models':
+
+        len(frozen_models),
+
+    'Approved_Temporal_Models':
+
+        len(APPROVED_MODELS),
+
+    'Primary_Models':
+
+        PRIMARY_MODELS,
+
+    'Secondary_Models':
+
+        SECONDARY_MODELS,
+
+    'Pending_Models':
+
+        PENDING_MODELS,
+
+    'Frozen_Calibrators':
+
+        len(frozen_calibrators),
+
+    'Frozen_Conformal_Configurations':
+
+        len(frozen_conformal),
+
+    'Approved_Conformal_Configurations':
+
+        int(
+
+            conformal_df[
+                'Approved_For_Temporal_Test'
+            ].sum()
+        ),
+
+    'Frozen_Artifacts':
+
+        len(manifest_df),
+
+    'Bootstrap_Replicates':
+
+        N_BOOTSTRAP,
+
+    'Excel_Worksheets':
+
+        len(reports),
+
+    'All_Integrity_Checks_Passed':
+
+        True,
+
+    'All_Required_Approval_Checks_Passed':
+
+        all_required_checks_passed,
+
+    'Base_Models_Retrained':
+
+        False,
+
+    'Calibrators_Refitted':
+
+        False,
+
+    'Conformal_Thresholds_Refitted':
+
+        False,
+
+    'Model_Selection_Changed':
+
+        False,
+
+    'Calibration_Selection_Changed':
+
+        False,
+
+    'Clinical_Thresholds_Justified':
+
+        False,
+
+    'Clinical_Threshold_Grid_Frozen':
+
+        True,
+
+    'Laboratory_Primary_Policy_Frozen':
+
+        True,
+
+    'M5_Temporal_Test_Approved':
+
+        False,
+
+    'Survey_Weight_Policy_Frozen':
+
+        True,
+
+    'Survey_Weight_Documentation_Verification_Pending':
+
+        True,
+
+    'Independent_Performance_Evaluated':
+
+        False,
+
+    'Temporal_Test_Loaded':
+
+        False,
+
+    'Temporal_Test_Performance_Inspected':
+
+        False,
+
+    'Final_Protocol_Locked':
+
+        APPROVE_FINAL_PROTOCOL,
+
+    'Temporal_Test_Access_Allowed':
+
+        APPROVE_FINAL_PROTOCOL,
+
+    'Protocol_Path':
+
+        relative_path(protocol_path),
+
+    'Protocol_SHA256':
+
+        file_hash(protocol_path),
+
+    'Protocol_Content_SHA256':
+
+        protocol_content_hash,
+
+    'Manifest_Path':
+
+        relative_path(manifest_path),
+
+    'Manifest_SHA256':
+
+        file_hash(manifest_path),
+
+    'Authorization_SHA256':
+
+        authorization_hash,
+
+    'Report_Path':
+
+        relative_path(report_path),
+
+    'Report_SHA256':
+
+        file_hash(report_path),
+
+    'Execution_Minutes':
+
+        float(
+
+            (time.time()-START_TIME)/60
+        )
+}
+
+checkpoint_path = (
+
+    final_checkpoint_path
+
+    if APPROVE_FINAL_PROTOCOL
+
+    else CHECKPOINT_DIR
+        / 'Cell_26_Draft_Checkpoint.json'
+)
+
+save_json(
+
+    checkpoint,
+
+    checkpoint_path
+)
+
+# ============================================================
+# 38. DISPLAY FINAL RESULTS
+# ============================================================
+
+print('\n' + '='*75)
+
+print(
+
+    'CELL 26 — FINAL RESEARCH '
+
+    'PROTOCOL AND TEMPORAL TEST AUTHORIZATION'
+)
+
+print('='*75)
+
+for key, value in checkpoint.items():
+
+    print(f'{key}: {value}')
+
+print('\nPRIMARY AND SECONDARY MODELS')
+
+display(
+
+    model_df[[
+
+        'Model_ID',
+
+        'Algorithm',
+
+        'Feature_Set',
+
+        'Predictors',
+
+        'Role',
+
+        'Approved_For_Temporal_Test'
+    ]]
+)
+
+print('\nFROZEN CALIBRATORS')
+
+display(
+
+    calibrator_df[[
+
+        'Model_ID',
+
+        'Fitting_Strategy',
+
+        'Selected_Method',
+
+        'Approved_For_Temporal_Test'
+    ]]
+)
+
+print('\nPRIMARY CONFORMAL CONFIGURATIONS')
+
+display(
+
+    conformal_df.loc[
+
+        conformal_df[
+            'Primary_Configuration'
+        ]
+    ]
+)
+
+print('\nPRIMARY STATISTICAL HYPOTHESES')
+
+display(hypotheses_df)
+
+print('\nTEMPORAL ANALYSIS PLAN')
+
+display(analysis_plan_df)
+
+print('\nPROTOCOL APPROVAL CHECKLIST')
+
+display(approval_df)
+
+print('\nMETHODOLOGICAL LIMITATIONS')
+
+display(limitations_df)
+
+print(f'\nReport:\n{report_path}')
+
+print(f'\nProtocol:\n{protocol_path}')
+
+print(f'\nManifest:\n{manifest_path}')
+
+print(f'\nCheckpoint:\n{checkpoint_path}')
+
+if APPROVE_FINAL_PROTOCOL:
+
+    print(
+
+        f'\nAuthorization:\n{authorization_path}'
+    )
+
+    print('\n' + '='*75)
+
+    print('FINAL RESEARCH PROTOCOL LOCKED')
+
+    print('TEMPORAL TEST ACCESS AUTHORIZED')
+
+    print(
+
+        'Performance evaluation remains conditional '
+
+        'on mandatory Cell 27 verification gates.'
+    )
+
+    print('Temporal test data have not been loaded.')
+
+    print('='*75)
+
+else:
+
+    print('\n' + '='*75)
+
+    print('DRAFT PROTOCOL COMPLETED')
+
+    print('TEMPORAL TEST REMAINS RESERVED')
+
+    print(
+
+        'Review the protocol report before setting '
+
+        'APPROVE_FINAL_PROTOCOL = True.'
+    )
+
+    print('='*75)

@@ -1,0 +1,739 @@
+# ============================================================
+# Cell 7A.1: Repair Missing Codebook Variable Documentation
+# ============================================================
+
+import pandas as pd
+import numpy as np
+import json
+import re
+
+from pathlib import Path
+from datetime import datetime
+from bs4 import BeautifulSoup
+from bs4.element import Tag
+
+# ------------------------------------------------------------
+# 1. Define project directories
+# ------------------------------------------------------------
+
+BASE_DIR = Path('/content/drive/MyDrive/NHANES_Research')
+
+PARQUET_DIR = (
+    BASE_DIR / '02_Processed_Data' / 'Individual_Datasets'
+)
+
+CODEBOOK_DIR = (
+    BASE_DIR / '01_Raw_Data' / 'Official_Codebooks'
+)
+
+HARMONIZATION_DIR = (
+    BASE_DIR / '07_Results' / 'Data_Harmonization'
+)
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+# ------------------------------------------------------------
+# 2. Load previous documentation
+# ------------------------------------------------------------
+
+old_dictionary = pd.read_csv(
+    HARMONIZATION_DIR / 'Official_Variable_Dictionary.csv'
+)
+
+old_coverage = pd.read_csv(
+    HARMONIZATION_DIR / 'Documentation_Coverage.csv'
+)
+
+problem_datasets = old_coverage.loc[
+    old_coverage['Undocumented_Variables'] > 0
+].copy()
+
+print("=" * 70)
+print("DATASETS REQUIRING REPAIR")
+print("=" * 70)
+
+display(
+    problem_datasets[
+        [
+            'Cycle',
+            'Dataset',
+            'Actual_Variables',
+            'Documented_Variables',
+            'Undocumented_Variables'
+        ]
+    ]
+)
+
+# ------------------------------------------------------------
+# 3. Improved variable extraction function
+# ------------------------------------------------------------
+
+def extract_variable_documentation(
+    soup,
+    actual_variables,
+    cycle,
+    dataset,
+    source_url
+):
+
+    records = []
+
+    # Search all H3 headings instead of only
+    # the first heading in each pagebreak section.
+
+    headings = soup.find_all('h3')
+
+    for heading in headings:
+
+        heading_text = heading.get_text(
+            ' ',
+            strip=True
+        )
+
+        heading_id = heading.get('id', '')
+
+        # Identify the variable name
+
+        match = re.match(
+            r'^([A-Za-z][A-Za-z0-9_]+)',
+            heading_text
+        )
+
+        variable = (
+            match.group(1).upper()
+            if match else ''
+        )
+
+        if heading_id.upper() in actual_variables:
+
+            variable = heading_id.upper()
+
+        # Collect content until the next heading
+
+        section_parts = []
+
+        for element in heading.next_elements:
+
+            if not isinstance(element, Tag):
+                continue
+
+            if element.name in ['h2', 'h3']:
+                break
+
+            if element.name in [
+                'dl', 'table', 'p'
+            ]:
+
+                section_parts.append(element)
+
+        fields = {}
+        coding_tables = []
+        documentation_parts = [heading_text]
+
+        for part in section_parts:
+
+            documentation_parts.append(
+                part.get_text(' ', strip=True)
+            )
+
+            if part.name == 'dl':
+
+                for dt in part.find_all('dt'):
+
+                    dd = dt.find_next_sibling('dd')
+
+                    if dd is not None:
+
+                        key = (
+                            dt.get_text(' ', strip=True)
+                            .rstrip(':')
+                            .strip()
+                        )
+
+                        fields[key] = dd.get_text(
+                            ' ',
+                            strip=True
+                        )
+
+            elif part.name == 'table':
+
+                coding_tables.append(
+                    part.get_text(' | ', strip=True)
+                )
+
+        # Prefer the explicitly documented variable name
+
+        explicit_name = (
+            fields.get('Variable Name', '')
+            .strip()
+            .upper()
+        )
+
+        if explicit_name in actual_variables:
+
+            variable = explicit_name
+
+        # Keep only variables present in actual data
+
+        if variable not in actual_variables:
+            continue
+
+        # Require meaningful variable-level documentation
+
+        sas_label = fields.get('SAS Label', '')
+        english_text = fields.get('English Text', '')
+
+        if not sas_label and not english_text:
+            continue
+
+        records.append({
+
+            'Cycle': cycle,
+            'Dataset': dataset,
+            'Variable': variable,
+
+            'SAS_Label': sas_label,
+            'English_Text': english_text,
+            'Target': fields.get('Target', ''),
+
+            'Coding_Table':
+                '\n'.join(coding_tables),
+
+            'Full_Documentation':
+                '\n'.join(documentation_parts),
+
+            'Source_URL': source_url
+
+        })
+
+    return records
+
+# ------------------------------------------------------------
+# 4. Repair the four affected codebooks
+# ------------------------------------------------------------
+
+cycle_years = {
+    '2015-2016': 2015,
+    '2017-2020': 2017,
+    '2021-2023': 2021
+}
+
+recovered_records = []
+repair_log = []
+
+for _, row in problem_datasets.iterrows():
+
+    cycle = row['Cycle']
+    dataset = row['Dataset']
+
+    print("\n" + "-" * 70)
+    print(f"Repairing: {cycle} | {dataset}")
+
+    html_path = (
+        CODEBOOK_DIR / cycle / f'{dataset}.html'
+    )
+
+    parquet_path = (
+        PARQUET_DIR / cycle / f'{dataset}.parquet'
+    )
+
+    if not html_path.exists():
+        raise FileNotFoundError(html_path)
+
+    actual_variables = set(
+        pd.read_parquet(parquet_path).columns
+    )
+
+    existing_variables = set(
+
+        old_dictionary.loc[
+            (old_dictionary['Cycle'] == cycle)
+            & (old_dictionary['Dataset'] == dataset),
+            'Variable'
+        ]
+
+    )
+
+    previously_missing = (
+        actual_variables - existing_variables
+    )
+
+    html = html_path.read_text(
+        encoding='utf-8'
+    )
+
+    soup = BeautifulSoup(
+        html,
+        'html.parser'
+    )
+
+    source_url = (
+        "https://wwwn.cdc.gov/Nchs/Data/"
+        f"Nhanes/Public/{cycle_years[cycle]}/"
+        f"DataFiles/{dataset}.htm"
+    )
+
+    extracted = extract_variable_documentation(
+        soup=soup,
+        actual_variables=actual_variables,
+        cycle=cycle,
+        dataset=dataset,
+        source_url=source_url
+    )
+
+    # Add only previously undocumented variables
+
+    new_records = [
+
+        record for record in extracted
+
+        if record['Variable'] in previously_missing
+
+    ]
+
+    recovered_records.extend(new_records)
+
+    recovered_variables = {
+        record['Variable']
+        for record in new_records
+    }
+
+    remaining = (
+        previously_missing - recovered_variables
+    )
+
+    repair_log.append({
+
+        'Cycle': cycle,
+        'Dataset': dataset,
+
+        'Previously_Missing':
+            len(previously_missing),
+
+        'Recovered':
+            len(recovered_variables),
+
+        'Still_Missing':
+            len(remaining),
+
+        'Remaining_Variables':
+            ', '.join(sorted(remaining))
+
+    })
+
+    print(
+        f"Previously missing: "
+        f"{len(previously_missing)}"
+    )
+
+    print(
+        f"Recovered: "
+        f"{len(recovered_variables)}"
+    )
+
+    print(
+        f"Still missing: "
+        f"{len(remaining)}"
+    )
+
+# ------------------------------------------------------------
+# 5. Combine old and recovered documentation
+# ------------------------------------------------------------
+
+recovered_df = pd.DataFrame(
+    recovered_records,
+    columns=old_dictionary.columns
+)
+
+repair_log_df = pd.DataFrame(repair_log)
+
+corrected_dictionary = pd.concat(
+    [
+        old_dictionary,
+        recovered_df
+    ],
+    ignore_index=True
+)
+
+# Check duplicate documentation keys
+
+key_columns = [
+    'Cycle',
+    'Dataset',
+    'Variable'
+]
+
+duplicate_documentation_df = (
+    corrected_dictionary.loc[
+        corrected_dictionary.duplicated(
+            subset=key_columns,
+            keep=False
+        )
+    ].copy()
+)
+
+# Preserve duplicate records in a separate audit report.
+# Do not silently resolve potentially conflicting definitions.
+
+corrected_dictionary = (
+    corrected_dictionary
+    .drop_duplicates()
+    .sort_values(key_columns)
+    .reset_index(drop=True)
+)
+
+# ------------------------------------------------------------
+# 6. Recalculate documentation coverage
+# ------------------------------------------------------------
+
+coverage_records = []
+unresolved_records = []
+
+for cycle in cycle_years:
+
+    dataset_files = sorted(
+        (PARQUET_DIR / cycle).glob('*.parquet')
+    )
+
+    for file in dataset_files:
+
+        dataset = file.stem
+
+        actual_variables = set(
+            pd.read_parquet(file).columns
+        )
+
+        documented_variables = set(
+
+            corrected_dictionary.loc[
+                (
+                    corrected_dictionary['Cycle']
+                    == cycle
+                )
+                & (
+                    corrected_dictionary['Dataset']
+                    == dataset
+                ),
+                'Variable'
+            ]
+
+        )
+
+        matched_variables = (
+            actual_variables & documented_variables
+        )
+
+        missing_variables = (
+            actual_variables - documented_variables
+        )
+
+        extra_variables = (
+            documented_variables - actual_variables
+        )
+
+        coverage_records.append({
+
+            'Cycle': cycle,
+            'Dataset': dataset,
+
+            'Actual_Variables':
+                len(actual_variables),
+
+            'Documented_Variables':
+                len(matched_variables),
+
+            'Undocumented_Variables':
+                len(missing_variables),
+
+            'Extra_Documentation_Entries':
+                len(extra_variables),
+
+            'Undocumented_Names':
+                ', '.join(sorted(missing_variables)),
+
+            'Coverage_Pct':
+                100 * len(matched_variables)
+                / len(actual_variables)
+
+        })
+
+        for variable in sorted(missing_variables):
+
+            unresolved_records.append({
+
+                'Cycle': cycle,
+                'Dataset': dataset,
+                'Variable': variable
+
+            })
+
+corrected_coverage_df = pd.DataFrame(
+    coverage_records
+)
+
+unresolved_df = pd.DataFrame(
+    unresolved_records,
+    columns=[
+        'Cycle',
+        'Dataset',
+        'Variable'
+    ]
+)
+
+# ------------------------------------------------------------
+# 7. Summarize coverage by cycle
+# ------------------------------------------------------------
+
+cycle_summary_df = (
+
+    corrected_coverage_df.groupby('Cycle')
+
+    .agg(
+
+        Datasets=('Dataset', 'count'),
+
+        Actual_Variables=(
+            'Actual_Variables', 'sum'
+        ),
+
+        Documented_Variables=(
+            'Documented_Variables', 'sum'
+        ),
+
+        Undocumented_Variables=(
+            'Undocumented_Variables', 'sum'
+        )
+
+    )
+
+    .reset_index()
+
+)
+
+cycle_summary_df['Coverage_Pct'] = (
+
+    100
+    * cycle_summary_df['Documented_Variables']
+    / cycle_summary_df['Actual_Variables']
+
+)
+
+# ------------------------------------------------------------
+# 8. Save corrected reports
+# ------------------------------------------------------------
+
+reports = {
+
+    'Repair_Log': repair_log_df,
+
+    'Recovered_Variables': recovered_df,
+
+    'Corrected_Dictionary': corrected_dictionary,
+
+    'Corrected_Coverage': corrected_coverage_df,
+
+    'Cycle_Summary': cycle_summary_df,
+
+    'Unresolved_Variables': unresolved_df,
+
+    'Duplicate_Documentation':
+        duplicate_documentation_df
+
+}
+
+report_path = (
+
+    HARMONIZATION_DIR /
+    '06A_Codebook_Extraction_Repair.xlsx'
+
+)
+
+with pd.ExcelWriter(
+    report_path,
+    engine='openpyxl'
+) as writer:
+
+    for name, df in reports.items():
+
+        df.to_csv(
+
+            HARMONIZATION_DIR /
+            f'{name}.csv',
+
+            index=False
+
+        )
+
+        excel_df = df.copy()
+
+        for col in excel_df.select_dtypes(
+            include='object'
+        ).columns:
+
+            excel_df[col] = excel_df[col].map(
+
+                lambda x: x[:32000]
+                if isinstance(x, str)
+                else x
+
+            )
+
+        excel_df.to_excel(
+            writer,
+            sheet_name=name,
+            index=False
+        )
+
+# ------------------------------------------------------------
+# 9. Calculate final coverage
+# ------------------------------------------------------------
+
+total_actual = int(
+
+    corrected_coverage_df[
+        'Actual_Variables'
+    ].sum()
+
+)
+
+total_documented = int(
+
+    corrected_coverage_df[
+        'Documented_Variables'
+    ].sum()
+
+)
+
+total_missing = int(
+
+    corrected_coverage_df[
+        'Undocumented_Variables'
+    ].sum()
+
+)
+
+previous_missing = int(
+
+    old_coverage[
+        'Undocumented_Variables'
+    ].sum()
+
+)
+
+total_recovered = (
+    previous_missing - total_missing
+)
+
+coverage_pct = (
+    100 * total_documented / total_actual
+)
+
+# ------------------------------------------------------------
+# 10. Save checkpoint
+# ------------------------------------------------------------
+
+checkpoint = {
+
+    'Stage':
+        'Cell_7A_1_Codebook_Extraction_Repair',
+
+    'Status': (
+        'Coverage_Completed'
+        if total_missing == 0
+        else 'Requires_Further_Review'
+    ),
+
+    'Execution_Date':
+        datetime.now().isoformat(),
+
+    'Datasets_Repaired':
+        len(problem_datasets),
+
+    'Total_Actual_Variables':
+        total_actual,
+
+    'Previously_Undocumented':
+        previous_missing,
+
+    'Recovered_Variables':
+        total_recovered,
+
+    'Total_Documented':
+        total_documented,
+
+    'Remaining_Undocumented':
+        total_missing,
+
+    'Documentation_Coverage_Pct':
+        round(coverage_pct, 4),
+
+    'Duplicate_Documentation_Rows':
+        len(duplicate_documentation_df),
+
+    'Semantic_Harmonization_Approved':
+        False
+
+}
+
+checkpoint_path = (
+
+    CHECKPOINT_DIR /
+    'Cell_7A_1_Checkpoint.json'
+
+)
+
+with open(checkpoint_path, 'w') as f:
+
+    json.dump(
+        checkpoint,
+        f,
+        indent=4
+    )
+
+# ------------------------------------------------------------
+# 11. Display final results
+# ------------------------------------------------------------
+
+print("\n" + "=" * 70)
+print("CODEBOOK EXTRACTION REPAIR SUMMARY")
+print("=" * 70)
+
+for key, value in checkpoint.items():
+
+    print(f"{key}: {value}")
+
+print("\nREPAIR LOG")
+
+display(repair_log_df)
+
+print("\nCORRECTED DOCUMENTATION COVERAGE")
+
+display(cycle_summary_df.round(3))
+
+if total_missing > 0:
+
+    print("\nREMAINING UNDOCUMENTED VARIABLES")
+
+    display(unresolved_df)
+
+print("\nRECOVERED VARIABLE DOCUMENTATION")
+
+display(
+
+    recovered_df[
+        [
+            'Cycle',
+            'Dataset',
+            'Variable',
+            'SAS_Label',
+            'English_Text'
+        ]
+    ].head(20)
+
+)
+
+print(f"\n[OK] Report saved to:\n{report_path}")
+
+print(f"\n[OK] Checkpoint saved to:\n{checkpoint_path}")
+
+print("\nCell 7A.1 completed.")

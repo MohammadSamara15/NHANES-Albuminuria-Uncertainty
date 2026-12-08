@@ -1,0 +1,25 @@
+# PROVISIONAL RESEARCH DEPENDENCIES
+# Historical versions are used where unambiguous.
+# Unpinned dependencies require verification.
+# This is not a validated environment lockfile.
+# Google Colab is the original execution platform.
+
+beautifulsoup4
+ipython
+joblib==1.6.0
+lightgbm==4.6.0
+matplotlib
+nbformat
+numpy==2.4.6
+openpyxl==3.1.5
+pandas==2.2.3
+pyarrow==23.0.1
+pyreadstat
+requests
+scikit-learn==1.6.1
+scipy==1.16.3
+shap==0.54.1
+statsmodels
+tqdm
+urllib3
+xgboost==3.4.1

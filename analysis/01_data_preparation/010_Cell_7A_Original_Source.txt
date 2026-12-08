@@ -1,0 +1,547 @@
+# ============================================================
+# Cell 7A: Official NHANES Codebook Collection
+# ============================================================
+
+import pandas as pd
+import requests
+import json
+import time
+
+from pathlib import Path
+from datetime import datetime
+from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+# ------------------------------------------------------------
+# 1. Project directories
+# ------------------------------------------------------------
+
+BASE_DIR = Path('/content/drive/MyDrive/NHANES_Research')
+
+PARQUET_DIR = (
+    BASE_DIR / '02_Processed_Data' / 'Individual_Datasets'
+)
+
+HARMONIZATION_DIR = (
+    BASE_DIR / '07_Results' / 'Data_Harmonization'
+)
+
+CODEBOOK_DIR = BASE_DIR / '01_Raw_Data' / 'Official_Codebooks'
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+for directory in [
+    HARMONIZATION_DIR,
+    CODEBOOK_DIR,
+    CHECKPOINT_DIR
+]:
+    directory.mkdir(parents=True, exist_ok=True)
+
+CYCLE_YEARS = {
+    '2015-2016': 2015,
+    '2017-2020': 2017,
+    '2021-2023': 2021
+}
+
+# ------------------------------------------------------------
+# 2. Configure HTTP session
+# ------------------------------------------------------------
+
+session = requests.Session()
+
+retry = Retry(
+    total=3,
+    backoff_factor=1,
+    status_forcelist=[429, 500, 502, 503, 504],
+    allowed_methods=['GET']
+)
+
+session.mount(
+    'https://',
+    HTTPAdapter(max_retries=retry)
+)
+
+session.headers.update({
+    'User-Agent': 'Mozilla/5.0 NHANES Academic Research'
+})
+
+# ------------------------------------------------------------
+# 3. Download official codebooks
+# ------------------------------------------------------------
+
+download_records = []
+variable_records = []
+analytic_records = []
+
+for cycle, year in CYCLE_YEARS.items():
+
+    cycle_dir = CODEBOOK_DIR / cycle
+    cycle_dir.mkdir(parents=True, exist_ok=True)
+
+    dataset_files = sorted(
+        (PARQUET_DIR / cycle).glob('*.parquet')
+    )
+
+    if not dataset_files:
+        raise FileNotFoundError(
+            f"No parquet files found for {cycle}"
+        )
+
+    print("\n" + "=" * 70)
+    print(f"CYCLE: {cycle}")
+    print("=" * 70)
+
+    for file in dataset_files:
+
+        dataset = file.stem
+
+        url = (
+            "https://wwwn.cdc.gov/Nchs/Data/"
+            f"Nhanes/Public/{year}/DataFiles/"
+            f"{dataset}.htm"
+        )
+
+        html_path = cycle_dir / f'{dataset}.html'
+        text_path = cycle_dir / f'{dataset}.txt'
+
+        try:
+
+            if html_path.exists():
+
+                html = html_path.read_text(
+                    encoding='utf-8'
+                )
+
+                source = 'Cached'
+
+            else:
+
+                response = session.get(
+                    url,
+                    timeout=45
+                )
+
+                response.raise_for_status()
+
+                html = response.text
+                source = 'Downloaded'
+
+                time.sleep(0.4)
+
+            soup = BeautifulSoup(
+                html,
+                'html.parser'
+            )
+
+            # Validate page content
+
+            page_text = soup.get_text(
+                separator='\n',
+                strip=True
+            )
+
+            if (
+                'Codebook' not in page_text
+                or 'SEQN' not in page_text
+            ):
+                raise ValueError(
+                    'Invalid or unexpected codebook page'
+                )
+
+            html_path.write_text(
+                html,
+                encoding='utf-8'
+            )
+
+            text_path.write_text(
+                page_text,
+                encoding='utf-8'
+            )
+
+            download_records.append({
+                'Cycle': cycle,
+                'Dataset': dataset,
+                'URL': url,
+                'Status': 'Success',
+                'Source': source,
+                'HTML_Path': str(html_path),
+                'Error': ''
+            })
+
+            print(f"[OK] {dataset}")
+
+            # ------------------------------------------------
+            # 4. Extract variable-level documentation
+            # ------------------------------------------------
+
+            codebook_sections = soup.select(
+                'div.pagebreak'
+            )
+
+            for section in codebook_sections:
+
+                heading = section.find('h3')
+
+                if heading is None:
+                    continue
+
+                variable = heading.get('id')
+
+                if not variable:
+
+                    variable = (
+                        heading.get_text(strip=True)
+                        .split(' - ')[0]
+                        .strip()
+                    )
+
+                fields = {}
+
+                for dt in section.find_all('dt'):
+
+                    dd = dt.find_next_sibling('dd')
+
+                    if dd is not None:
+
+                        key = (
+                            dt.get_text(strip=True)
+                            .rstrip(':')
+                        )
+
+                        fields[key] = dd.get_text(
+                            ' ',
+                            strip=True
+                        )
+
+                if 'Variable Name' in fields:
+                    variable = fields['Variable Name']
+
+                if not variable:
+                    continue
+
+                table = section.find('table')
+
+                coding_table = (
+                    table.get_text(' | ', strip=True)
+                    if table is not None
+                    else ''
+                )
+
+                variable_records.append({
+
+                    'Cycle': cycle,
+                    'Dataset': dataset,
+                    'Variable': variable,
+
+                    'SAS_Label':
+                        fields.get('SAS Label', ''),
+
+                    'English_Text':
+                        fields.get('English Text', ''),
+
+                    'Target':
+                        fields.get('Target', ''),
+
+                    'Coding_Table': coding_table,
+
+                    'Full_Documentation':
+                        section.get_text(
+                            ' ',
+                            strip=True
+                        ),
+
+                    'Source_URL': url
+                })
+
+            # ------------------------------------------------
+            # 5. Extract analytic notes and protocols
+            # ------------------------------------------------
+
+            for heading in soup.find_all('h2'):
+
+                heading_text = heading.get_text(
+                    ' ',
+                    strip=True
+                )
+
+                relevant = any(
+                    term in heading_text.lower()
+                    for term in [
+                        'analytic notes',
+                        'laboratory method',
+                        'quality assurance',
+                        'data processing',
+                        'eligible sample',
+                        'examination protocol',
+                        'component description'
+                    ]
+                )
+
+                if not relevant:
+                    continue
+
+                paragraphs = []
+
+                for sibling in heading.next_siblings:
+
+                    if getattr(sibling, 'name', None) == 'h2':
+                        break
+
+                    if hasattr(sibling, 'get_text'):
+
+                        paragraphs.append(
+                            sibling.get_text(
+                                ' ',
+                                strip=True
+                            )
+                        )
+
+                analytic_records.append({
+
+                    'Cycle': cycle,
+                    'Dataset': dataset,
+                    'Section': heading_text,
+                    'Documentation': '\n'.join(paragraphs),
+                    'Source_URL': url
+                })
+
+        except Exception as e:
+
+            download_records.append({
+
+                'Cycle': cycle,
+                'Dataset': dataset,
+                'URL': url,
+                'Status': 'Failed',
+                'Source': '',
+                'HTML_Path': '',
+                'Error': str(e)
+
+            })
+
+            print(f"[FAILED] {dataset}: {e}")
+
+# ------------------------------------------------------------
+# 6. Build documentation tables
+# ------------------------------------------------------------
+
+download_df = pd.DataFrame(download_records)
+
+variable_df = pd.DataFrame(
+    variable_records,
+    columns=[
+        'Cycle', 'Dataset', 'Variable',
+        'SAS_Label', 'English_Text', 'Target',
+        'Coding_Table', 'Full_Documentation',
+        'Source_URL'
+    ]
+)
+
+analytic_df = pd.DataFrame(analytic_records)
+
+# ------------------------------------------------------------
+# 7. Check extraction coverage against actual datasets
+# ------------------------------------------------------------
+
+coverage_records = []
+
+for cycle in CYCLE_YEARS:
+
+    for file in sorted(
+        (PARQUET_DIR / cycle).glob('*.parquet')
+    ):
+
+        actual_variables = set(
+            pd.read_parquet(file).columns
+        )
+
+        documented_variables = set(
+
+            variable_df.loc[
+                (variable_df['Cycle'] == cycle)
+                & (variable_df['Dataset'] == file.stem),
+                'Variable'
+            ]
+        )
+
+        missing_documentation = (
+            actual_variables - documented_variables
+        )
+
+        coverage_records.append({
+
+            'Cycle': cycle,
+            'Dataset': file.stem,
+
+            'Actual_Variables':
+                len(actual_variables),
+
+            'Documented_Variables':
+                len(actual_variables & documented_variables),
+
+            'Undocumented_Variables':
+                len(missing_documentation),
+
+            'Undocumented_Names':
+                ', '.join(sorted(missing_documentation)),
+
+            'Coverage_Pct':
+                100 * len(
+                    actual_variables & documented_variables
+                ) / len(actual_variables)
+
+        })
+
+coverage_df = pd.DataFrame(coverage_records)
+
+# ------------------------------------------------------------
+# 8. Save complete documentation
+# ------------------------------------------------------------
+
+reports = {
+
+    'Download_Log': download_df,
+    'Official_Variable_Dictionary': variable_df,
+    'Official_Analytic_Notes': analytic_df,
+    'Documentation_Coverage': coverage_df
+
+}
+
+report_path = (
+    HARMONIZATION_DIR /
+    '06_Official_Codebook_Review.xlsx'
+)
+
+with pd.ExcelWriter(
+    report_path,
+    engine='openpyxl'
+) as writer:
+
+    for name, df in reports.items():
+
+        # Preserve complete text in CSV
+
+        df.to_csv(
+            HARMONIZATION_DIR / f'{name}.csv',
+            index=False
+        )
+
+        # Excel has a 32,767-character cell limit
+
+        excel_df = df.copy()
+
+        for col in excel_df.select_dtypes(
+            include='object'
+        ).columns:
+
+            excel_df[col] = excel_df[col].map(
+                lambda x: x[:32000]
+                if isinstance(x, str)
+                else x
+            )
+
+        excel_df.to_excel(
+            writer,
+            sheet_name=name,
+            index=False
+        )
+
+# ------------------------------------------------------------
+# 9. Save checkpoint
+# ------------------------------------------------------------
+
+successful = int(
+    (download_df['Status'] == 'Success').sum()
+)
+
+failed = int(
+    (download_df['Status'] == 'Failed').sum()
+)
+
+undocumented = int(
+    coverage_df['Undocumented_Variables'].sum()
+)
+
+checkpoint = {
+
+    'Stage': 'Cell_7A_Official_Codebook_Collection',
+
+    'Status': (
+        'Collection_Completed'
+        if failed == 0 and undocumented == 0
+        else 'Requires_Review'
+    ),
+
+    'Execution_Date': datetime.now().isoformat(),
+
+    'Expected_Codebooks': 62,
+
+    'Successful_Codebooks': successful,
+
+    'Failed_Codebooks': failed,
+
+    'Extracted_Variable_Entries': len(variable_df),
+
+    'Extracted_Analytic_Sections': len(analytic_df),
+
+    'Undocumented_Variable_Entries': undocumented,
+
+    'Semantic_Harmonization_Approved': False
+
+}
+
+with open(
+    CHECKPOINT_DIR / 'Cell_7A_Checkpoint.json',
+    'w'
+) as f:
+
+    json.dump(checkpoint, f, indent=4)
+
+# ------------------------------------------------------------
+# 10. Display final results
+# ------------------------------------------------------------
+
+print("\n" + "=" * 70)
+print("OFFICIAL CODEBOOK COLLECTION SUMMARY")
+print("=" * 70)
+
+for key, value in checkpoint.items():
+    print(f"{key}: {value}")
+
+print("\nDOCUMENTATION COVERAGE")
+
+display(
+    coverage_df.groupby('Cycle')
+    .agg(
+        Datasets=('Dataset', 'count'),
+        Actual_Variables=('Actual_Variables', 'sum'),
+        Documented_Variables=('Documented_Variables', 'sum'),
+        Undocumented_Variables=('Undocumented_Variables', 'sum')
+    )
+    .reset_index()
+)
+
+if failed > 0:
+
+    print("\nFAILED DOWNLOADS")
+
+    display(
+        download_df.loc[
+            download_df['Status'] == 'Failed'
+        ]
+    )
+
+if undocumented > 0:
+
+    print("\nVARIABLES REQUIRING DOCUMENTATION REVIEW")
+
+    display(
+        coverage_df.loc[
+            coverage_df['Undocumented_Variables'] > 0
+        ]
+    )
+
+print(f"\n[OK] Report saved to:\n{report_path}")
+
+print("\nCell 7A completed.")

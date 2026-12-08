@@ -1,0 +1,694 @@
+# ============================================================
+# Cell 8: Harmonized Dataset Construction
+# ============================================================
+
+import pandas as pd
+import numpy as np
+import json
+
+from pathlib import Path
+from datetime import datetime
+from IPython.display import display
+
+# ------------------------------------------------------------
+# 1. Project directories
+# ------------------------------------------------------------
+
+BASE_DIR = Path('/content/drive/MyDrive/NHANES_Research')
+
+MERGED_DIR = (
+    BASE_DIR / '02_Processed_Data' / 'Merged_Cycles'
+)
+
+HARMONIZATION_DIR = (
+    BASE_DIR / '07_Results' / 'Data_Harmonization'
+)
+
+OUTPUT_DIR = (
+    BASE_DIR / '02_Processed_Data' / 'Harmonized_Data'
+)
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+CYCLES = ['2015-2016', '2017-2020', '2021-2023']
+
+EXPECTED_ADULTS = {
+    '2015-2016': 5719,
+    '2017-2020': 9232,
+    '2021-2023': 7809
+}
+
+# ------------------------------------------------------------
+# 2. Load master dictionary and feature sets
+# ------------------------------------------------------------
+
+master = pd.read_csv(
+    HARMONIZATION_DIR / 'Master_Dictionary.csv'
+)
+
+with open(
+    HARMONIZATION_DIR / 'Feature_Sets.json'
+) as f:
+    feature_sets = json.load(f)
+
+assert master['Merged_Variable_Found'].all()
+assert master['Documentation_Found'].all()
+
+# ------------------------------------------------------------
+# 3. Cleaning rules
+# ------------------------------------------------------------
+
+categorical_rules = {
+
+    'Sex': [1, 2],
+    'Race_Ethnicity': [1, 2, 3, 4, 6, 7],
+    'Education': [1, 2, 3, 4, 5],
+    'Diabetes_Status': [1, 2, 3],
+    'Hypertension_History': [1, 2],
+    'Heart_Failure': [1, 2],
+    'Coronary_Heart_Disease': [1, 2],
+    'Angina': [1, 2],
+    'Heart_Attack': [1, 2],
+    'Stroke': [1, 2],
+    'Health_Insurance': [1, 2],
+    'Routine_Healthcare': [1, 2, 3]
+
+}
+
+positive_variables = {
+
+    'BMI',
+    'Waist_Circumference',
+    'Weight',
+    'Height'
+
+}
+
+administrative_variables = {
+
+    'Participant_ID',
+    'Survey_Stratum',
+    'Survey_PSU',
+    'Interview_Exam_Status'
+
+}
+
+# ------------------------------------------------------------
+# 4. Helper functions
+# ------------------------------------------------------------
+
+def numeric(series):
+
+    return pd.to_numeric(
+        series,
+        errors='coerce'
+    ).replace(
+        [np.inf, -np.inf],
+        np.nan
+    )
+
+
+def clean_single_variable(series, name):
+
+    s = numeric(series)
+
+    if name in categorical_rules:
+
+        return s.where(
+            s.isin(categorical_rules[name])
+        )
+
+    if name in administrative_variables:
+        return s
+
+    if name == 'Age':
+        return s.where(s >= 20)
+
+    if name == 'Poverty_Income_Ratio':
+        return s.where(s.between(0, 5))
+
+    if name == 'Sedentary_Minutes':
+        return s.where(s.between(0, 1440))
+
+    if name in positive_variables:
+        return s.where(s > 0)
+
+    return s.where(s >= 0)
+
+
+def create_smoking_status(ever, current):
+
+    ever = numeric(ever)
+    current = numeric(current)
+
+    result = pd.Series(
+        np.nan,
+        index=ever.index,
+        dtype='float64'
+    )
+
+    # 0 = Never smoker
+    result.loc[ever == 2] = 0
+
+    # 1 = Former smoker
+    result.loc[
+        (ever == 1) & (current == 3)
+    ] = 1
+
+    # 2 = Current smoker
+    result.loc[
+        (ever == 1) & current.isin([1, 2])
+    ] = 2
+
+    return result
+
+# ------------------------------------------------------------
+# 5. Construct harmonized cycle datasets
+# ------------------------------------------------------------
+
+harmonized_datasets = []
+cleaning_records = []
+cycle_records = []
+missingness_records = []
+
+for cycle in CYCLES:
+
+    print("\n" + "=" * 70)
+    print(f"PROCESSING CYCLE: {cycle}")
+    print("=" * 70)
+
+    path = (
+        MERGED_DIR /
+        f"NHANES_{cycle.replace('-', '_')}_Merged.parquet"
+    )
+
+    raw = pd.read_parquet(path)
+
+    raw = raw.loc[
+        raw['RIDAGEYR'] >= 20
+    ].copy().reset_index(drop=True)
+
+    assert len(raw) == EXPECTED_ADULTS[cycle]
+    assert raw['SEQN'].is_unique
+
+    cycle_map = master.loc[
+        master['Cycle'] == cycle
+    ].copy()
+
+    harmonized = pd.DataFrame(index=raw.index)
+
+    harmonized['NHANES_Cycle'] = cycle
+
+    for name, mapping in cycle_map.groupby(
+        'Harmonized_Name',
+        sort=False
+    ):
+
+        source_map = dict(zip(
+            mapping['Original_Variable'],
+            mapping['Merged_Variable']
+        ))
+
+        source_columns = list(source_map.values())
+
+        for col in source_columns:
+
+            if col not in raw.columns:
+                raise KeyError(
+                    f"{cycle}: Missing source {col}"
+                )
+
+        # ----------------------------------------------------
+        # Smoking status
+        # ----------------------------------------------------
+
+        if name == 'Smoking_Status':
+
+            harmonized[name] = create_smoking_status(
+
+                raw[source_map['SMQ020']],
+                raw[source_map['SMQ040']]
+
+            )
+
+        # ----------------------------------------------------
+        # Preserve unresolved BP medication questions
+        # ----------------------------------------------------
+
+        elif name == 'BP_Medication':
+
+            for original, merged in source_map.items():
+
+                harmonized[f'Raw_{original}'] = (
+                    raw[merged]
+                )
+
+            # No automatic skip-pattern harmonization.
+            harmonized[name] = np.nan
+
+        # ----------------------------------------------------
+        # Preserve blood pressure readings
+        # ----------------------------------------------------
+
+        elif name in ['Systolic_BP', 'Diastolic_BP']:
+
+            prefix = (
+                'SBP'
+                if name == 'Systolic_BP'
+                else 'DBP'
+            )
+
+            for i, col in enumerate(
+                source_columns, start=1
+            ):
+
+                harmonized[f'{prefix}_Reading_{i}'] = (
+                    numeric(raw[col])
+                )
+
+            # Final averaging rule remains pending.
+            harmonized[name] = np.nan
+
+        # ----------------------------------------------------
+        # Standard single-variable harmonization
+        # ----------------------------------------------------
+
+        elif len(source_columns) == 1:
+
+            original = raw[source_columns[0]]
+
+            cleaned = clean_single_variable(
+                original,
+                name
+            )
+
+            harmonized[name] = cleaned
+
+            newly_missing = int(
+                (
+                    original.notna()
+                    & cleaned.isna()
+                ).sum()
+            )
+
+            cleaning_records.append({
+
+                'Cycle': cycle,
+                'Variable': name,
+                'Source': source_columns[0],
+
+                'Original_Missing':
+                    int(original.isna().sum()),
+
+                'Cleaned_Missing':
+                    int(cleaned.isna().sum()),
+
+                'Newly_Set_To_Missing':
+                    newly_missing
+
+            })
+
+        else:
+
+            raise ValueError(
+                f"Unhandled mapping: {cycle}, {name}"
+            )
+
+    # --------------------------------------------------------
+    # Preserve original laboratory measurements
+    # --------------------------------------------------------
+
+    laboratory_names = (
+        cycle_map.loc[
+            cycle_map['Feature_Group'].isin(['B', 'C']),
+            'Harmonized_Name'
+        ].unique()
+    )
+
+    for name in laboratory_names:
+
+        mapping = cycle_map.loc[
+            cycle_map['Harmonized_Name'] == name
+        ]
+
+        source = mapping.iloc[0]['Merged_Variable']
+
+        harmonized[f'Original_{name}'] = raw[source]
+
+    # --------------------------------------------------------
+    # Preliminary outcome availability
+    # --------------------------------------------------------
+
+    harmonized['Valid_UACR'] = (
+        harmonized['UACR'].notna()
+    )
+
+    # Outcome is NOT imputed.
+    # Final binary outcome is created in Cell 9.
+
+    assert harmonized['Participant_ID'].is_unique
+    assert harmonized['Participant_ID'].notna().all()
+    assert len(harmonized) == len(raw)
+
+    # --------------------------------------------------------
+    # Check feature availability
+    # --------------------------------------------------------
+
+    for set_name, features in feature_sets.items():
+
+        missing_features = (
+            set(features) - set(harmonized.columns)
+        )
+
+        assert not missing_features, (
+            f"{cycle}: {set_name}: {missing_features}"
+        )
+
+    # --------------------------------------------------------
+    # Save individual cycle dataset
+    # --------------------------------------------------------
+
+    cycle_path = (
+
+        OUTPUT_DIR /
+        f"NHANES_{cycle.replace('-', '_')}_Harmonized.parquet"
+
+    )
+
+    harmonized.to_parquet(
+        cycle_path,
+        index=False
+    )
+
+    harmonized_datasets.append(harmonized)
+
+    # --------------------------------------------------------
+    # Record missingness
+    # --------------------------------------------------------
+
+    valid_outcome = harmonized['Valid_UACR']
+
+    for name in feature_sets['Set_C']:
+
+        missingness_records.append({
+
+            'Cycle': cycle,
+            'Variable': name,
+
+            'All_Adults_N':
+                len(harmonized),
+
+            'Missing_All_Adults_N':
+                int(harmonized[name].isna().sum()),
+
+            'Missing_All_Adults_Pct':
+                100 * harmonized[name].isna().mean(),
+
+            'Valid_Outcome_N':
+                int(valid_outcome.sum()),
+
+            'Missing_Analytical_N':
+                int(
+                    harmonized.loc[
+                        valid_outcome, name
+                    ].isna().sum()
+                ),
+
+            'Missing_Analytical_Pct':
+                100 * harmonized.loc[
+                    valid_outcome, name
+                ].isna().mean()
+
+        })
+
+    cycle_records.append({
+
+        'Cycle': cycle,
+        'Adults': len(harmonized),
+        'Columns': harmonized.shape[1],
+
+        'Valid_UACR':
+            int(valid_outcome.sum()),
+
+        'Missing_UACR':
+            int((~valid_outcome).sum()),
+
+        'Duplicate_IDs':
+            int(
+                harmonized['Participant_ID']
+                .duplicated().sum()
+            )
+
+    })
+
+    print(f"[OK] Adults: {len(harmonized):,}")
+    print(f"[OK] Valid UACR: {valid_outcome.sum():,}")
+    print(f"[OK] Saved: {cycle_path.name}")
+
+# ------------------------------------------------------------
+# 6. Combine all survey cycles
+# ------------------------------------------------------------
+
+combined = pd.concat(
+    harmonized_datasets,
+    ignore_index=True,
+    sort=False
+)
+
+assert len(combined) == 22760
+
+assert not combined.duplicated(
+    subset=['NHANES_Cycle', 'Participant_ID']
+).any()
+
+combined_path = (
+    OUTPUT_DIR /
+    'NHANES_2015_2023_Harmonized_Adults.parquet'
+)
+
+combined.to_parquet(
+    combined_path,
+    index=False
+)
+
+combined.to_csv(
+
+    OUTPUT_DIR /
+    'NHANES_2015_2023_Harmonized_Adults.csv',
+
+    index=False
+
+)
+
+# ------------------------------------------------------------
+# 7. Check data leakage
+# ------------------------------------------------------------
+
+forbidden = {
+
+    'UACR',
+    'Valid_UACR',
+    'Urinary_Albumin',
+    'Urinary_Creatinine',
+    'Participant_ID',
+    'NHANES_Cycle',
+    'Survey_Stratum',
+    'Survey_PSU',
+    'MEC_Weight',
+    'Phlebotomy_Weight',
+    'Interview_Exam_Status'
+
+}
+
+for set_name, features in feature_sets.items():
+
+    assert not (
+        set(features) & forbidden
+    ), f"Forbidden feature in {set_name}"
+
+# ------------------------------------------------------------
+# 8. Construct audit reports
+# ------------------------------------------------------------
+
+cycle_summary = pd.DataFrame(cycle_records)
+
+cleaning_log = pd.DataFrame(cleaning_records)
+
+missingness_df = pd.DataFrame(
+    missingness_records
+)
+
+cleaning_changes = cleaning_log.loc[
+
+    cleaning_log['Newly_Set_To_Missing'] > 0
+
+].copy()
+
+feature_summary = pd.DataFrame([
+
+    {
+        'Feature_Set': name,
+        'Predictors': len(features)
+    }
+
+    for name, features in feature_sets.items()
+
+])
+
+# ------------------------------------------------------------
+# 9. Save reports
+# ------------------------------------------------------------
+
+reports = {
+
+    'Cycle_Summary': cycle_summary,
+
+    'Cleaning_Log': cleaning_log,
+
+    'Cleaning_Changes': cleaning_changes,
+
+    'Predictor_Missingness': missingness_df,
+
+    'Feature_Summary': feature_summary
+
+}
+
+report_path = (
+
+    HARMONIZATION_DIR /
+    '08_Harmonized_Dataset_Report.xlsx'
+
+)
+
+with pd.ExcelWriter(
+    report_path,
+    engine='openpyxl'
+) as writer:
+
+    for name, df in reports.items():
+
+        df.to_excel(
+            writer,
+            sheet_name=name,
+            index=False
+        )
+
+        df.to_csv(
+
+            HARMONIZATION_DIR /
+            f'Cell8_{name}.csv',
+
+            index=False
+
+        )
+
+# ------------------------------------------------------------
+# 10. Save checkpoint
+# ------------------------------------------------------------
+
+checkpoint = {
+
+    'Stage':
+        'Cell_8_Harmonized_Dataset_Construction',
+
+    'Status':
+        'Provisional_Harmonized_Dataset_Created',
+
+    'Execution_Date':
+        datetime.now().isoformat(),
+
+    'Total_Adults':
+        len(combined),
+
+    'Total_Columns':
+        combined.shape[1],
+
+    'Valid_UACR':
+        int(combined['Valid_UACR'].sum()),
+
+    'Missing_UACR':
+        int((~combined['Valid_UACR']).sum()),
+
+    'Feature_Set_A':
+        len(feature_sets['Set_A']),
+
+    'Feature_Set_B':
+        len(feature_sets['Set_B']),
+
+    'Feature_Set_C':
+        len(feature_sets['Set_C']),
+
+    'Laboratory_Corrections_Applied':
+        False,
+
+    'Blood_Pressure_Harmonization_Completed':
+        False,
+
+    'BP_Medication_Harmonization_Completed':
+        False,
+
+    'Final_Semantic_Approval':
+        False,
+
+    'Imputation_Performed':
+        False,
+
+    'Scaling_Performed':
+        False,
+
+    'Data_Leakage_Name_Check':
+        'Passed'
+
+}
+
+with open(
+
+    CHECKPOINT_DIR / 'Cell_8_Checkpoint.json',
+
+    'w'
+
+) as f:
+
+    json.dump(checkpoint, f, indent=4)
+
+# ------------------------------------------------------------
+# 11. Display results
+# ------------------------------------------------------------
+
+print("\n" + "=" * 70)
+print("HARMONIZED DATASET SUMMARY")
+print("=" * 70)
+
+for key, value in checkpoint.items():
+
+    print(f"{key}: {value}")
+
+print("\nCYCLE SUMMARY")
+display(cycle_summary)
+
+print("\nFEATURE SET SUMMARY")
+display(feature_summary)
+
+print("\nVALUES RECODED AS MISSING")
+display(cleaning_changes)
+
+print("\nPREDICTOR MISSINGNESS IN ANALYTICAL COHORT")
+
+missingness_pivot = missingness_df.pivot(
+
+    index='Variable',
+
+    columns='Cycle',
+
+    values='Missing_Analytical_Pct'
+
+)
+
+display(missingness_pivot.round(2))
+
+print(f"\n[OK] Dataset saved to:\n{combined_path}")
+print(f"\n[OK] Report saved to:\n{report_path}")
+
+print("\nCell 8 completed.")

@@ -1,0 +1,1337 @@
+
+# ============================================================
+# Cell 16B: Measurement-Adjusted Model Evaluation
+# ============================================================
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import joblib
+import json
+
+from pathlib import Path
+from datetime import datetime
+from scipy.stats import ks_2samp
+from IPython.display import display
+
+from sklearn.metrics import (
+    roc_auc_score,
+    average_precision_score,
+    brier_score_loss,
+    log_loss
+)
+
+# ------------------------------------------------------------
+# 1. Project directories
+# ------------------------------------------------------------
+
+BASE_DIR = Path('/content/drive/MyDrive/NHANES_Research')
+
+PARTITION_DIR = (
+    BASE_DIR / '02_Processed_Data' / 'Modeling_Partitions'
+)
+
+ADJUSTED_DIR = (
+    BASE_DIR / '02_Processed_Data' / 'Laboratory_Adjusted'
+)
+
+PROTOCOL_DIR = (
+    BASE_DIR / '07_Results' / 'Modeling_Protocol'
+)
+
+MODEL_RESULTS_DIR = (
+    BASE_DIR / '07_Results' / 'Model_Development'
+)
+
+ORIGINAL_MODEL_DIR = (
+    BASE_DIR / '04_Models' / 'Optimized_Models'
+)
+
+WEIGHTED_MODEL_DIR = (
+    BASE_DIR / '04_Models' / 'Survey_Weighted_Models'
+)
+
+REPORT_DIR = (
+    BASE_DIR / '07_Results' / 'Laboratory_Corrections'
+)
+
+PREDICTION_DIR = (
+    REPORT_DIR / 'Adjusted_Model_Predictions'
+)
+
+FIGURE_DIR = (
+    BASE_DIR / '08_Figures' / 'Laboratory_Corrections'
+)
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+for directory in [
+    REPORT_DIR,
+    PREDICTION_DIR,
+    FIGURE_DIR,
+    CHECKPOINT_DIR
+]:
+    directory.mkdir(parents=True, exist_ok=True)
+
+# ------------------------------------------------------------
+# 2. Load development and validation partitions
+# ------------------------------------------------------------
+
+development = pd.read_parquet(
+    PARTITION_DIR / 'Development.parquet'
+)
+
+validation = pd.read_parquet(
+    PARTITION_DIR / 'Model_Validation.parquet'
+)
+
+adjusted = pd.read_parquet(
+    ADJUSTED_DIR / 'Model_Validation_Adjusted.parquet'
+)
+
+assert len(development) == 5347
+assert len(validation) == 3327
+assert len(adjusted) == 3327
+
+assert development['NHANES_Cycle'].eq(
+    '2015-2016'
+).all()
+
+assert validation['NHANES_Cycle'].eq(
+    '2017-2020'
+).all()
+
+assert adjusted['NHANES_Cycle'].eq(
+    '2017-2020'
+).all()
+
+assert validation['Participant_ID'].is_unique
+assert adjusted['Participant_ID'].is_unique
+
+# Align adjusted records with original validation records.
+
+assert set(validation['Participant_ID']) == set(
+    adjusted['Participant_ID']
+)
+
+adjusted = (
+    adjusted.set_index('Participant_ID')
+    .loc[validation['Participant_ID']]
+    .reset_index()
+)
+
+validation = validation.reset_index(drop=True)
+
+for column in [
+    'Participant_ID',
+    'Albuminuria',
+    'UACR',
+    'MEC_Weight',
+    'Survey_Stratum',
+    'Survey_PSU'
+]:
+
+    pd.testing.assert_series_equal(
+        validation[column],
+        adjusted[column]
+    )
+
+# ------------------------------------------------------------
+# 3. Verify correction specification
+# ------------------------------------------------------------
+
+with open(
+    REPORT_DIR / 'CDC_Correction_Specification.json'
+) as f:
+
+    correction_spec = json.load(f)
+
+correction_variables = list(
+    correction_spec['Corrections']
+)
+
+assert len(correction_variables) == 6
+
+unchanged_columns = [
+    c for c in validation.columns
+    if c not in correction_variables
+]
+
+pd.testing.assert_frame_equal(
+    validation[unchanged_columns],
+    adjusted[unchanged_columns]
+)
+
+for variable in correction_variables:
+
+    x = validation[variable].astype(float)
+    z = adjusted[variable].astype(float)
+
+    assert x.isna().equals(z.isna())
+    assert np.isfinite(z.dropna()).all()
+    assert (z.dropna() >= 0).all()
+
+    spec = correction_spec['Corrections'][variable]
+
+    if spec['Method'] == 'Linear':
+
+        expected = (
+            spec['Slope'] * x
+            + spec['Intercept']
+        )
+
+    elif spec['Method'] == 'Log10':
+
+        assert (x.dropna() > 0).all()
+
+        expected = np.power(
+            10,
+            spec['Slope'] * np.log10(x)
+            + spec['Intercept']
+        )
+
+    else:
+
+        raise ValueError(
+            f"Unknown correction method: {variable}"
+        )
+
+    np.testing.assert_allclose(
+        z.to_numpy(),
+        expected.to_numpy(),
+        equal_nan=True,
+        rtol=1e-10,
+        atol=1e-10
+    )
+
+# ------------------------------------------------------------
+# 4. Load feature sets and model registry
+# ------------------------------------------------------------
+
+with open(
+    PROTOCOL_DIR / 'Candidate_Modeling_Feature_Sets.json'
+) as f:
+
+    feature_sets = json.load(f)
+
+model_registry = pd.read_csv(
+    MODEL_RESULTS_DIR / 'All_Model_Results.csv'
+)
+
+assert len(model_registry) == 20
+
+full_features = feature_sets['Set_C']
+
+reduced_features = feature_sets[
+    'Set_C_Shift_Reduced'
+]
+
+assert len(full_features) == 40
+assert len(reduced_features) == 33
+
+assert set(reduced_features).issubset(
+    full_features
+)
+
+assert set(correction_variables).issubset(
+    full_features
+)
+
+forbidden = {
+    'Albuminuria',
+    'Albuminuria_Category',
+    'UACR',
+    'UACR_Recalculated',
+    'UACR_Absolute_Difference',
+    'Urinary_Albumin',
+    'Urinary_Creatinine',
+    'Valid_UACR',
+    'Participant_ID',
+    'NHANES_Cycle',
+    'MEC_Weight',
+    'Phlebotomy_Weight',
+    'Survey_Stratum',
+    'Survey_PSU',
+    'Interview_Exam_Status',
+    'Study_Partition',
+    'Modeling_Partition'
+}
+
+assert not (set(full_features) & forbidden)
+assert not (set(reduced_features) & forbidden)
+
+registry = model_registry.loc[
+    model_registry['Feature_Set'].isin([
+        'Set_C',
+        'Set_C_Shift_Reduced'
+    ])
+].copy()
+
+assert len(registry) == 10
+
+# ------------------------------------------------------------
+# 5. Prepare outcome and adjusted survey weights
+# ------------------------------------------------------------
+
+y = validation['Albuminuria'].astype(int).to_numpy()
+
+assert set(np.unique(y)) == {0, 1}
+
+w_raw = validation['MEC_Weight'].to_numpy(
+    dtype=float
+)
+
+assert np.isfinite(w_raw).all()
+assert (w_raw > 0).all()
+
+full_cycle_counts = {
+    0: 7151,
+    1: 1168
+}
+
+partition_adjustments = {
+    outcome: full_cycle_counts[outcome]
+    / int((y == outcome).sum())
+
+    for outcome in [0, 1]
+}
+
+w_adjusted = w_raw * np.array([
+    partition_adjustments[int(outcome)]
+    for outcome in y
+])
+
+assert np.isfinite(w_adjusted).all()
+assert (w_adjusted > 0).all()
+
+# ------------------------------------------------------------
+# 6. Define probability evaluation
+# ------------------------------------------------------------
+
+def evaluate(y, p, weights=None):
+
+    p = np.asarray(p, dtype=float)
+
+    assert np.isfinite(p).all()
+    assert ((p >= 0) & (p <= 1)).all()
+
+    return {
+
+        'AUROC': float(
+            roc_auc_score(
+                y, p,
+                sample_weight=weights
+            )
+        ),
+
+        'AUPRC': float(
+            average_precision_score(
+                y, p,
+                sample_weight=weights
+            )
+        ),
+
+        'Brier_Score': float(
+            brier_score_loss(
+                y, p,
+                sample_weight=weights
+            )
+        ),
+
+        'Log_Loss': float(
+            log_loss(
+                y, p,
+                labels=[0, 1],
+                sample_weight=weights
+            )
+        )
+
+    }
+
+# ------------------------------------------------------------
+# 7. Load previously saved models and evaluate scenarios
+# ------------------------------------------------------------
+
+records = []
+
+prediction_df = validation[[
+    'Participant_ID',
+    'Albuminuria',
+    'MEC_Weight',
+    'Survey_Stratum',
+    'Survey_PSU'
+]].copy()
+
+prediction_df['Partition_Adjusted_Weight'] = (
+    w_adjusted
+)
+
+for _, row in registry.iterrows():
+
+    run_id = row['Run_ID']
+    model_name = row['Model']
+    set_name = row['Feature_Set']
+
+    features = feature_sets[set_name]
+
+    model_paths = {
+
+        'Unweighted_Training':
+
+            ORIGINAL_MODEL_DIR
+            / f'{run_id}.joblib',
+
+        'Weighted_Training':
+
+            WEIGHTED_MODEL_DIR
+            / f'{run_id}__Weighted.joblib'
+
+    }
+
+    for training_type, model_path in model_paths.items():
+
+        assert model_path.exists(), (
+            f"Missing model: {model_path}"
+        )
+
+        print(
+            f"Evaluating {run_id} | {training_type}"
+        )
+
+        model = joblib.load(model_path)
+
+        original_p = model.predict_proba(
+            validation[features]
+        )[:, 1]
+
+        if training_type == 'Unweighted_Training':
+
+            original_metrics = evaluate(
+                y, original_p
+            )
+
+            assert np.isclose(
+
+                original_metrics['AUROC'],
+
+                row['Validation_AUROC'],
+
+                atol=1e-8
+
+            )
+
+        if set_name == 'Set_C':
+
+            adjusted_p = model.predict_proba(
+                adjusted[features]
+            )[:, 1]
+
+            scenarios = [
+
+                ('Full_Original', original_p),
+
+                ('Full_Measurement_Adjusted', adjusted_p)
+
+            ]
+
+        else:
+
+            scenarios = [
+
+                ('Shift_Reduced', original_p)
+
+            ]
+
+        for scenario, probabilities in scenarios:
+
+            prediction_name = (
+                f'{run_id}__{training_type}__{scenario}'
+            )
+
+            prediction_df[prediction_name] = probabilities
+
+            for evaluation_type, weights in [
+
+                ('Unweighted_Evaluation', None),
+
+                ('Weighted_Evaluation', w_adjusted)
+
+            ]:
+
+                metrics = evaluate(
+                    y, probabilities, weights
+                )
+
+                records.append({
+
+                    'Run_ID': run_id,
+
+                    'Model': model_name,
+
+                    'Feature_Set': set_name,
+
+                    'Predictors': len(features),
+
+                    'Training': training_type,
+
+                    'Evaluation': evaluation_type,
+
+                    'Scenario': scenario,
+
+                    'Validation_N': len(y),
+
+                    **metrics
+
+                })
+
+results_df = pd.DataFrame(records)
+
+assert len(results_df) == 60
+
+assert not results_df.duplicated(
+    subset=[
+        'Model',
+        'Training',
+        'Evaluation',
+        'Scenario'
+    ]
+).any()
+
+prediction_df.to_parquet(
+    PREDICTION_DIR / 'Cell16B_All_Predictions.parquet',
+    index=False
+)
+
+# ------------------------------------------------------------
+# 8. Rank scenarios
+# ------------------------------------------------------------
+
+results_df['Rank'] = (
+
+    results_df.groupby([
+        'Training',
+        'Evaluation'
+    ])['AUROC']
+
+    .rank(
+        ascending=False,
+        method='min'
+    )
+
+    .astype(int)
+
+)
+
+results_df = results_df.sort_values([
+    'Training',
+    'Evaluation',
+    'Rank'
+])
+
+# ------------------------------------------------------------
+# 9. Paired model comparisons
+# ------------------------------------------------------------
+
+comparison_records = []
+
+metrics = [
+    'AUROC',
+    'AUPRC',
+    'Brier_Score',
+    'Log_Loss'
+]
+
+for keys, group in results_df.groupby([
+    'Model',
+    'Training',
+    'Evaluation'
+]):
+
+    model_name, training_type, evaluation_type = keys
+
+    indexed = group.set_index('Scenario')
+
+    assert set(indexed.index) == {
+        'Full_Original',
+        'Shift_Reduced',
+        'Full_Measurement_Adjusted'
+    }
+
+    for metric in metrics:
+
+        original = indexed.loc[
+            'Full_Original', metric
+        ]
+
+        reduced = indexed.loc[
+            'Shift_Reduced', metric
+        ]
+
+        corrected = indexed.loc[
+            'Full_Measurement_Adjusted', metric
+        ]
+
+        comparison_records.append({
+
+            'Model': model_name,
+
+            'Training': training_type,
+
+            'Evaluation': evaluation_type,
+
+            'Metric': metric,
+
+            'Full_Original': original,
+
+            'Shift_Reduced': reduced,
+
+            'Measurement_Adjusted': corrected,
+
+            'Reduced_Minus_Original':
+                reduced - original,
+
+            'Adjusted_Minus_Original':
+                corrected - original,
+
+            'Adjusted_Minus_Reduced':
+                corrected - reduced
+
+        })
+
+comparison_df = pd.DataFrame(
+    comparison_records
+)
+
+assert len(comparison_df) == 80
+
+# ------------------------------------------------------------
+# 10. Summarize improvements
+# ------------------------------------------------------------
+
+summary_records = []
+
+for keys, group in comparison_df.groupby([
+    'Training',
+    'Evaluation',
+    'Metric'
+]):
+
+    training_type, evaluation_type, metric = keys
+
+    direction = (
+        1 if metric in ['AUROC', 'AUPRC']
+        else -1
+    )
+
+    summary_records.append({
+
+        'Training': training_type,
+
+        'Evaluation': evaluation_type,
+
+        'Metric': metric,
+
+        'Models_Compared': len(group),
+
+        'Adjusted_Better_Than_Original':
+
+            int((
+                direction
+                * group['Adjusted_Minus_Original']
+                > 1e-10
+            ).sum()),
+
+        'Reduced_Better_Than_Original':
+
+            int((
+                direction
+                * group['Reduced_Minus_Original']
+                > 1e-10
+            ).sum()),
+
+        'Adjusted_Better_Than_Reduced':
+
+            int((
+                direction
+                * group['Adjusted_Minus_Reduced']
+                > 1e-10
+            ).sum()),
+
+        'Mean_Adjusted_Minus_Original':
+
+            group['Adjusted_Minus_Original'].mean(),
+
+        'Mean_Reduced_Minus_Original':
+
+            group['Reduced_Minus_Original'].mean()
+
+    })
+
+summary_df = pd.DataFrame(
+    summary_records
+)
+
+# ------------------------------------------------------------
+# 11. Best model per scenario
+# ------------------------------------------------------------
+
+best_models_df = (
+
+    results_df.sort_values(
+
+        ['AUROC', 'Brier_Score'],
+
+        ascending=[False, True]
+
+    )
+
+    .groupby([
+        'Training',
+        'Evaluation',
+        'Scenario'
+    ])
+
+    .head(1)
+
+    .reset_index(drop=True)
+
+)
+
+# ------------------------------------------------------------
+# 12. Albumin PSI sensitivity analysis
+# ------------------------------------------------------------
+
+def calculate_psi(reference, comparison, edges):
+
+    a, _ = np.histogram(reference, bins=edges)
+    b, _ = np.histogram(comparison, bins=edges)
+
+    a = a / a.sum()
+    b = b / b.sum()
+
+    epsilon = 1e-6
+
+    a = np.maximum(a, epsilon)
+    b = np.maximum(b, epsilon)
+
+    a = a / a.sum()
+    b = b / b.sum()
+
+    return float(
+        np.sum((b - a) * np.log(b / a))
+    )
+
+
+reference = (
+    development['Serum_Albumin']
+    .dropna()
+    .to_numpy(dtype=float)
+)
+
+before = (
+    validation['Serum_Albumin']
+    .dropna()
+    .to_numpy(dtype=float)
+)
+
+after = (
+    adjusted['Serum_Albumin']
+    .dropna()
+    .to_numpy(dtype=float)
+)
+
+assert len(before) == len(after)
+
+psi_records = []
+bin_records = []
+
+for precision in [
+    'Original_Precision',
+    'Rounded_1_Decimal_Diagnostic'
+]:
+
+    if precision == 'Original_Precision':
+
+        ref = reference.copy()
+        b = before.copy()
+        a = after.copy()
+
+    else:
+
+        ref = np.round(reference, 1)
+        b = np.round(before, 1)
+        a = np.round(after, 1)
+
+    for n_bins in [5, 10, 15, 20]:
+
+        edges = np.unique(
+
+            np.quantile(
+                ref,
+                np.linspace(0, 1, n_bins + 1)
+            )
+
+        )
+
+        if len(edges) < 2:
+            continue
+
+        edges[0] = -np.inf
+        edges[-1] = np.inf
+
+        psi_before = calculate_psi(
+            ref, b, edges
+        )
+
+        psi_after = calculate_psi(
+            ref, a, edges
+        )
+
+        psi_records.append({
+
+            'Precision': precision,
+
+            'Requested_Bins': n_bins,
+
+            'Actual_Bins': len(edges) - 1,
+
+            'PSI_Before': psi_before,
+
+            'PSI_After': psi_after,
+
+            'PSI_Reduction':
+                psi_before - psi_after,
+
+            'KS_Before':
+                ks_2samp(ref, b).statistic,
+
+            'KS_After':
+                ks_2samp(ref, a).statistic
+
+        })
+
+        ref_counts, _ = np.histogram(
+            ref, bins=edges
+        )
+
+        before_counts, _ = np.histogram(
+            b, bins=edges
+        )
+
+        after_counts, _ = np.histogram(
+            a, bins=edges
+        )
+
+        for i in range(len(edges) - 1):
+
+            bin_records.append({
+
+                'Precision': precision,
+
+                'Requested_Bins': n_bins,
+
+                'Bin': i + 1,
+
+                'Lower_Bound': edges[i],
+
+                'Upper_Bound': edges[i + 1],
+
+                'Reference_Proportion':
+                    ref_counts[i] / len(ref),
+
+                'Before_Proportion':
+                    before_counts[i] / len(b),
+
+                'After_Proportion':
+                    after_counts[i] / len(a)
+
+            })
+
+albumin_psi_df = pd.DataFrame(
+    psi_records
+)
+
+albumin_bins_df = pd.DataFrame(
+    bin_records
+)
+
+# Important:
+# Rounded values are used ONLY for PSI diagnostics.
+# No model predictions use rounded laboratory values.
+
+# ------------------------------------------------------------
+# 13. Plot model performance across three scenarios
+# ------------------------------------------------------------
+
+for keys, group in results_df.groupby([
+    'Training',
+    'Evaluation'
+]):
+
+    training_type, evaluation_type = keys
+
+    plot_df = group.pivot(
+
+        index='Model',
+
+        columns='Scenario',
+
+        values='AUROC'
+
+    )
+
+    plot_df = plot_df[[
+        'Full_Original',
+        'Shift_Reduced',
+        'Full_Measurement_Adjusted'
+    ]]
+
+    fig, ax = plt.subplots(figsize=(11, 7))
+
+    plot_df.plot(
+        kind='bar',
+        ax=ax,
+        rot=0
+    )
+
+    ax.set_ylabel('AUROC')
+
+    ax.set_title(
+        f'{training_type.replace("_", " ")}\n'
+        f'{evaluation_type.replace("_", " ")}'
+    )
+
+    ax.set_ylim(
+        max(0, plot_df.min().min() - 0.025),
+        min(1, plot_df.max().max() + 0.025)
+    )
+
+    ax.legend([
+        'Full original',
+        'Shift reduced',
+        'Measurement adjusted'
+    ])
+
+    ax.grid(axis='y', alpha=0.2)
+
+    plt.tight_layout()
+
+    for extension in ['png', 'pdf']:
+
+        fig.savefig(
+
+            FIGURE_DIR /
+
+            f'16B_{training_type}_{evaluation_type}.{extension}',
+
+            dpi=300,
+
+            bbox_inches='tight'
+
+        )
+
+    plt.show()
+    plt.close(fig)
+
+# ------------------------------------------------------------
+# 14. Plot paired AUROC changes
+# ------------------------------------------------------------
+
+for keys, group in comparison_df.loc[
+
+    comparison_df['Metric'].eq('AUROC')
+
+].groupby(['Training', 'Evaluation']):
+
+    training_type, evaluation_type = keys
+
+    plot_df = group.set_index('Model')[[
+
+        'Reduced_Minus_Original',
+
+        'Adjusted_Minus_Original'
+
+    ]]
+
+    fig, ax = plt.subplots(figsize=(10, 6))
+
+    plot_df.plot(
+        kind='barh',
+        ax=ax
+    )
+
+    ax.axvline(
+        0,
+        linestyle='--',
+        color='black'
+    )
+
+    ax.set_xlabel('Change in AUROC')
+
+    ax.set_title(
+        f'{training_type.replace("_", " ")}\n'
+        f'{evaluation_type.replace("_", " ")}'
+    )
+
+    ax.legend([
+        'Shift reduced vs original',
+        'Measurement adjusted vs original'
+    ])
+
+    ax.grid(axis='x', alpha=0.2)
+
+    plt.tight_layout()
+
+    for extension in ['png', 'pdf']:
+
+        fig.savefig(
+
+            FIGURE_DIR /
+
+            f'16B_Delta_{training_type}_{evaluation_type}.{extension}',
+
+            dpi=300,
+
+            bbox_inches='tight'
+
+        )
+
+    plt.close(fig)
+
+# ------------------------------------------------------------
+# 15. Plot Albumin PSI sensitivity
+# ------------------------------------------------------------
+
+fig, ax = plt.subplots(figsize=(10, 6))
+
+for precision, group in albumin_psi_df.groupby(
+    'Precision'
+):
+
+    group = group.sort_values(
+        'Requested_Bins'
+    )
+
+    ax.plot(
+
+        group['Requested_Bins'],
+
+        group['PSI_Before'],
+
+        marker='o',
+
+        linestyle='--',
+
+        label=f'{precision}: Before'
+
+    )
+
+    ax.plot(
+
+        group['Requested_Bins'],
+
+        group['PSI_After'],
+
+        marker='s',
+
+        label=f'{precision}: After'
+
+    )
+
+ax.axhline(
+    0.25,
+    color='red',
+    linestyle=':'
+)
+
+ax.set_xlabel('Requested number of quantile bins')
+ax.set_ylabel('Population Stability Index')
+
+ax.set_title(
+    'Serum Albumin: PSI Sensitivity to Binning and Precision'
+)
+
+ax.legend()
+ax.grid(alpha=0.2)
+
+plt.tight_layout()
+
+for extension in ['png', 'pdf']:
+
+    fig.savefig(
+
+        FIGURE_DIR /
+
+        f'16B_Albumin_PSI_Sensitivity.{extension}',
+
+        dpi=300,
+
+        bbox_inches='tight'
+
+    )
+
+plt.show()
+plt.close(fig)
+
+# ------------------------------------------------------------
+# 16. Methodological notes
+# ------------------------------------------------------------
+
+notes_df = pd.DataFrame([
+
+    {
+        'Item': 'Reference cycle',
+        'Specification': '2015-2016.'
+    },
+
+    {
+        'Item': 'Validation cycle',
+        'Specification': '2017-March 2020.'
+    },
+
+    {
+        'Item': 'Comparison scenarios',
+        'Specification':
+            'Full original, shift reduced, measurement adjusted.'
+    },
+
+    {
+        'Item': 'Correction scope',
+        'Specification':
+            'Six provisional laboratory corrections from Cell 16A.'
+    },
+
+    {
+        'Item': 'Model training',
+        'Specification':
+            'Previously fitted models reused without retraining.'
+    },
+
+    {
+        'Item': 'Survey weights',
+        'Specification':
+            'MEC weights adjusted for validation partition selection.'
+    },
+
+    {
+        'Item': 'Albumin rounding',
+        'Specification':
+            'Diagnostic PSI sensitivity only; not used in predictions.'
+    },
+
+    {
+        'Item': 'Correction uncertainty',
+        'Specification':
+            'Bridging equation uncertainty not propagated.'
+    },
+
+    {
+        'Item': 'Statistical inference',
+        'Specification':
+            'Point estimates only; paired design-aware CIs pending.'
+    },
+
+    {
+        'Item': 'Model selection',
+        'Specification':
+            'Exploratory validation comparisons, not independent testing.'
+    },
+
+    {
+        'Item': 'Temporal test',
+        'Specification':
+            '2021-2023 not loaded or evaluated.'
+    }
+
+])
+
+# ------------------------------------------------------------
+# 17. Save reports
+# ------------------------------------------------------------
+
+reports = {
+
+    'All_Model_Results':
+        results_df,
+
+    'Paired_Comparisons':
+        comparison_df,
+
+    'Improvement_Summary':
+        summary_df,
+
+    'Best_Models':
+        best_models_df,
+
+    'Albumin_PSI_Sensitivity':
+        albumin_psi_df,
+
+    'Albumin_Bin_Distributions':
+        albumin_bins_df,
+
+    'Methodological_Notes':
+        notes_df
+
+}
+
+report_path = (
+    REPORT_DIR / '16B_Adjusted_Model_Evaluation.xlsx'
+)
+
+with pd.ExcelWriter(
+    report_path,
+    engine='openpyxl'
+) as writer:
+
+    for name, table in reports.items():
+
+        table.to_excel(
+            writer,
+            sheet_name=name,
+            index=False
+        )
+
+        table.to_csv(
+            REPORT_DIR / f'Cell16B_{name}.csv',
+            index=False
+        )
+
+# ------------------------------------------------------------
+# 18. Save checkpoint
+# ------------------------------------------------------------
+
+checkpoint = {
+
+    'Stage':
+        'Cell_16B_Adjusted_Model_Evaluation',
+
+    'Status':
+        'Completed_Pending_Review',
+
+    'Execution_Date':
+        datetime.now().isoformat(),
+
+    'Validation_N':
+        len(validation),
+
+    'Algorithms':
+        registry['Model'].nunique(),
+
+    'Saved_Models_Evaluated':
+        20,
+
+    'Measurement_Scenarios':
+        3,
+
+    'Training_Strategies':
+        2,
+
+    'Evaluation_Strategies':
+        2,
+
+    'Total_Evaluation_Records':
+        len(results_df),
+
+    'Corrected_Predictors':
+        len(correction_variables),
+
+    'Albumin_PSI_Sensitivity_Completed':
+        True,
+
+    'Model_Retraining_Performed':
+        False,
+
+    'Original_Models_Modified':
+        False,
+
+    'Original_Data_Modified':
+        False,
+
+    'Design_Based_Confidence_Intervals':
+        False,
+
+    'Final_Laboratory_Approval':
+        False,
+
+    'Final_Model_Selection':
+        False,
+
+    'Probability_Calibration_Loaded':
+        False,
+
+    'Conformal_Calibration_Loaded':
+        False,
+
+    'Temporal_Test_Loaded':
+        False
+
+}
+
+with open(
+
+    CHECKPOINT_DIR / 'Cell_16B_Checkpoint.json',
+
+    'w'
+
+) as f:
+
+    json.dump(
+        checkpoint,
+        f,
+        indent=4
+    )
+
+# ------------------------------------------------------------
+# 19. Display results
+# ------------------------------------------------------------
+
+print("\n" + "=" * 70)
+print("MEASUREMENT-ADJUSTED MODEL EVALUATION")
+print("=" * 70)
+
+for key, value in checkpoint.items():
+
+    print(f"{key}: {value}")
+
+print("\nAUROC COMPARISONS")
+
+display(
+
+    comparison_df.loc[
+        comparison_df['Metric'].eq('AUROC')
+    ].round(5)
+
+)
+
+print("\nIMPROVEMENT SUMMARY")
+
+display(
+    summary_df.round(5)
+)
+
+print("\nBEST MODELS PER SCENARIO")
+
+display(
+
+    best_models_df[[
+        'Model',
+        'Training',
+        'Evaluation',
+        'Scenario',
+        'AUROC',
+        'AUPRC',
+        'Brier_Score',
+        'Log_Loss'
+    ]].round(5)
+
+)
+
+print("\nALBUMIN PSI SENSITIVITY")
+
+display(
+    albumin_psi_df.round(5)
+)
+
+print(f"\n[OK] Report saved to:\n{report_path}")
+
+print("\nCell 16B completed successfully.")

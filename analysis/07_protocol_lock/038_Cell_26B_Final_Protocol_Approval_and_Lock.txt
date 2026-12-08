@@ -1,0 +1,1114 @@
+
+# ============================================================
+# CELL 26B — FINAL PROTOCOL APPROVAL AND LOCK
+# Version 26.2
+# ============================================================
+
+import json
+import hashlib
+import copy
+import time
+import os
+
+import pandas as pd
+
+from pathlib import Path
+from datetime import datetime, timezone
+from IPython.display import display
+
+START_TIME = time.time()
+
+# Explicit investigator approval
+APPROVE_FINAL_PROTOCOL = True
+
+assert APPROVE_FINAL_PROTOCOL is True
+
+# ============================================================
+# 1. DIRECTORIES
+# ============================================================
+
+BASE_DIR = Path(
+    '/content/drive/MyDrive/NHANES_Research'
+)
+
+assert BASE_DIR.exists(), 'Google Drive is not mounted.'
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+REPORT_DIR = (
+    BASE_DIR / '07_Results'
+    / 'Final_Research_Protocol'
+)
+
+PROTOCOL_DIR = (
+    BASE_DIR / '06_Uncertainty'
+    / 'Final_Research_Protocol'
+)
+
+# Draft files
+
+draft_checkpoint_path = (
+    CHECKPOINT_DIR
+    / 'Cell_26_Draft_Checkpoint.json'
+)
+
+draft_protocol_path = (
+    PROTOCOL_DIR
+    / 'Draft_Final_Research_Protocol.json'
+)
+
+draft_manifest_path = (
+    PROTOCOL_DIR
+    / 'Draft_Frozen_Artifact_Manifest.json'
+)
+
+draft_report_path = (
+    REPORT_DIR
+    / '26_Draft_Research_Protocol.xlsx'
+)
+
+# Final files
+
+final_protocol_path = (
+    PROTOCOL_DIR
+    / 'Final_Research_Protocol.json'
+)
+
+final_manifest_path = (
+    PROTOCOL_DIR
+    / 'Frozen_Artifact_Manifest.json'
+)
+
+final_report_path = (
+    REPORT_DIR
+    / '26_Final_Research_Protocol.xlsx'
+)
+
+authorization_path = (
+    PROTOCOL_DIR
+    / 'Temporal_Test_Authorization.json'
+)
+
+final_checkpoint_path = (
+    CHECKPOINT_DIR
+    / 'Cell_26_Checkpoint.json'
+)
+
+# ============================================================
+# 2. UTILITY FUNCTIONS
+# ============================================================
+
+def load_json(path):
+
+    with open(path, encoding='utf-8') as f:
+
+        return json.load(f)
+
+
+def save_json(data, path):
+
+    temporary = path.with_suffix('.tmp')
+
+    with open(
+        temporary,
+        'w',
+        encoding='utf-8'
+    ) as f:
+
+        json.dump(
+            data,
+            f,
+            indent=4,
+            default=str,
+            allow_nan=False
+        )
+
+    os.replace(temporary, path)
+
+
+def file_hash(path):
+
+    assert path.is_file(), f'Missing file: {path}'
+
+    digest = hashlib.sha256()
+
+    with open(path, 'rb') as f:
+
+        for block in iter(
+            lambda: f.read(1024 * 1024),
+            b''
+        ):
+
+            digest.update(block)
+
+    return digest.hexdigest()
+
+
+def object_hash(data):
+
+    encoded = json.dumps(
+        data,
+        sort_keys=True,
+        separators=(',', ':'),
+        default=str,
+        allow_nan=False
+    ).encode('utf-8')
+
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def relative_path(path):
+
+    return str(path.relative_to(BASE_DIR))
+
+
+def resolve_path(path):
+
+    path = Path(path)
+
+    if not path.is_absolute():
+
+        path = BASE_DIR / path
+
+    path = path.resolve()
+
+    assert path.is_relative_to(
+        BASE_DIR.resolve()
+    )
+
+    return path
+
+
+def utc_now():
+
+    return datetime.now(
+        timezone.utc
+    ).isoformat()
+
+# ============================================================
+# 3. PROTECT EXISTING FINAL PROTOCOL
+# ============================================================
+
+assert not (
+    CHECKPOINT_DIR
+    / 'Cell_27_Checkpoint.json'
+).exists(), 'Cell 27 has already been executed.'
+
+final_paths = [
+
+    final_protocol_path,
+
+    final_manifest_path,
+
+    final_report_path,
+
+    authorization_path,
+
+    final_checkpoint_path
+]
+
+existing_final_files = [
+
+    str(path)
+
+    for path in final_paths
+
+    if path.exists()
+]
+
+assert not existing_final_files, (
+
+    'Final protocol files already exist. '
+    'Do not overwrite them automatically.\n'
+
+    + '\n'.join(existing_final_files)
+)
+
+# ============================================================
+# 4. LOAD DRAFT ARTIFACTS
+# ============================================================
+
+for path in [
+
+    draft_checkpoint_path,
+
+    draft_protocol_path,
+
+    draft_manifest_path,
+
+    draft_report_path
+]:
+
+    assert path.is_file(), f'Missing file: {path}'
+
+draft_checkpoint = load_json(
+    draft_checkpoint_path
+)
+
+draft_protocol = load_json(
+    draft_protocol_path
+)
+
+draft_manifest = load_json(
+    draft_manifest_path
+)
+
+print('[OK] All draft files located.')
+
+# ============================================================
+# 5. VERIFY DRAFT CHECKPOINT
+# ============================================================
+
+assert draft_checkpoint['Status'] == (
+    'Draft_Completed_Pending_Approval'
+)
+
+assert draft_checkpoint[
+    'All_Integrity_Checks_Passed'
+] is True
+
+assert draft_checkpoint[
+    'Temporal_Test_Loaded'
+] is False
+
+assert draft_checkpoint[
+    'Temporal_Test_Performance_Inspected'
+] is False
+
+assert draft_checkpoint[
+    'Temporal_Test_Access_Allowed'
+] is False
+
+assert draft_checkpoint[
+    'Final_Protocol_Locked'
+] is False
+
+assert draft_checkpoint[
+    'Independent_Performance_Evaluated'
+] is False
+
+for flag in [
+
+    'Base_Models_Retrained',
+
+    'Calibrators_Refitted',
+
+    'Conformal_Thresholds_Refitted',
+
+    'Model_Selection_Changed',
+
+    'Calibration_Selection_Changed'
+]:
+
+    assert draft_checkpoint[flag] is False
+
+print('[OK] Draft checkpoint verified.')
+
+# ============================================================
+# 6. VERIFY DRAFT FILE HASHES
+# ============================================================
+
+
+# ============================================================
+# 6. VERIFY DRAFT FILE HASHES — CORRECTED
+# ============================================================
+
+# Verify protocol file integrity
+
+assert file_hash(
+    draft_protocol_path
+) == draft_checkpoint['Protocol_SHA256']
+
+# Verify manifest file integrity
+
+assert file_hash(
+    draft_manifest_path
+) == draft_checkpoint['Manifest_SHA256']
+
+# Verify Excel report integrity
+
+assert file_hash(
+    draft_report_path
+) == draft_checkpoint['Report_SHA256']
+
+# Verify protocol content integrity
+
+assert object_hash(
+    draft_protocol
+) == draft_checkpoint['Protocol_Content_SHA256']
+
+# Retrieve manifest content hash from the protocol
+
+expected_manifest_content_hash = draft_protocol[
+    'Artifact_Manifest_Content_SHA256'
+]
+
+actual_manifest_content_hash = object_hash(
+    draft_manifest
+)
+
+assert (
+    actual_manifest_content_hash
+    == expected_manifest_content_hash
+), 'Manifest content hash mismatch.'
+
+# Additional verification if the checkpoint contains
+# the optional manifest content hash
+
+if 'Manifest_Content_SHA256' in draft_checkpoint:
+
+    assert actual_manifest_content_hash == (
+        draft_checkpoint['Manifest_Content_SHA256']
+    )
+
+print('[OK] Draft file hashes reproduced.')
+
+print('[OK] Manifest content integrity verified.')
+
+
+# ============================================================
+# 7. VERIFY ALL FROZEN ARTIFACTS
+# ============================================================
+
+integrity_records = []
+
+for record in draft_manifest['Artifacts']:
+
+    path = resolve_path(record['Path'])
+
+    actual_hash = file_hash(path)
+
+    expected_hash = record['SHA256']
+
+    passed = (
+
+        actual_hash == expected_hash
+
+        and path.stat().st_size
+            == record['Size_Bytes']
+    )
+
+    integrity_records.append({
+
+        'Artifact': record['Path'],
+
+        'Expected_SHA256': expected_hash,
+
+        'Actual_SHA256': actual_hash,
+
+        'Passed': passed
+    })
+
+    assert passed, (
+
+        f'Frozen artifact changed: {path}'
+    )
+
+integrity_df = pd.DataFrame(
+    integrity_records
+)
+
+assert integrity_df['Passed'].all()
+
+assert len(integrity_df) == draft_checkpoint[
+    'Frozen_Artifacts'
+]
+
+print(
+
+    '[OK] Frozen artifacts verified:',
+
+    len(integrity_df)
+)
+
+# ============================================================
+# 8. VERIFY RESEARCH CONFIGURATION
+# ============================================================
+
+assert set(
+    draft_protocol['Primary_Models']
+) == {'M2', 'M4'}
+
+assert set(
+    draft_protocol['Approved_Models']
+) == {'M1', 'M2', 'M3', 'M4', 'M6'}
+
+assert draft_protocol['Pending_Models'] == ['M5']
+
+assert draft_protocol['Primary_Outcome'] == (
+    'Albuminuria'
+)
+
+assert draft_protocol[
+    'Outcome_Threshold_mg_g'
+] == 30
+
+assert draft_protocol[
+    'Temporal_Test_Cycle'
+] == '2021-2023'
+
+assert len(
+    draft_protocol['Frozen_Models']
+) == 6
+
+assert len(
+    draft_protocol['Frozen_Calibrators']
+) == 12
+
+assert len(
+    draft_protocol['Frozen_Conformal_Configurations']
+) == 180
+
+approved_configurations = [
+
+    record
+
+    for record in draft_protocol[
+        'Frozen_Conformal_Configurations'
+    ]
+
+    if record['Approved_For_Temporal_Test']
+]
+
+assert len(approved_configurations) == 90
+
+assert draft_protocol[
+    'Statistical_Inference'
+]['Bootstrap_Replicates'] == 2000
+
+assert draft_protocol[
+    'Statistical_Inference'
+]['Primary_Multiple_Testing_Correction'] == 'Holm'
+
+assert draft_protocol[
+    'Laboratory_Harmonization'
+]['M5_Temporal_Test_Approved'] is False
+
+assert draft_protocol[
+    'Survey_Weighting'
+]['Weight_Documentation_Verification_Required'] is True
+
+assert draft_protocol[
+    'Clinical_Decision_Utility'
+]['Threshold_Clinically_Validated'] is False
+
+print('[OK] Research configuration verified.')
+
+# ============================================================
+# 9. VERIFY FROZEN ANALYSIS RESTRICTIONS
+# ============================================================
+
+cohort_policy = draft_protocol['Temporal_Cohort']
+
+for restriction in [
+
+    'Model_Retraining_Allowed',
+
+    'Probability_Recalibration_Allowed',
+
+    'Conformal_Refitting_Allowed',
+
+    'Threshold_Optimization_Allowed',
+
+    'Feature_Selection_Allowed'
+]:
+
+    assert cohort_policy[restriction] is False
+
+assert draft_protocol[
+    'Temporal_Test_Loaded'
+] is False
+
+assert draft_protocol[
+    'Temporal_Test_Performance_Inspected'
+] is False
+
+print('[OK] Frozen analysis restrictions preserved.')
+
+# ============================================================
+# 10. READ DRAFT EXCEL REPORT
+# ============================================================
+
+reports = pd.read_excel(
+
+    draft_report_path,
+
+    sheet_name=None,
+
+    engine='openpyxl'
+)
+
+assert 'Approval_Checklist' in reports
+
+assert 'Protocol_Summary' in reports
+
+approval_df = reports[
+    'Approval_Checklist'
+].copy()
+
+approval_mask = approval_df['Item'].eq(
+    'Final investigator approval'
+)
+
+assert approval_mask.sum() == 1
+
+# Approve only the investigator approval item.
+# All other methodological limitations remain unchanged.
+
+approval_df.loc[
+    approval_mask,
+    'Completed'
+] = True
+
+approval_df.loc[
+    approval_mask,
+    'Notes'
+] = 'Approved through Cell 26B'
+
+required_checks = approval_df.loc[
+
+    approval_df[
+        'Required_For_Protocol_Lock'
+    ].eq(True)
+]
+
+assert required_checks[
+    'Completed'
+].eq(True).all()
+
+reports['Approval_Checklist'] = approval_df
+
+print('[OK] All required approval checks passed.')
+
+# ============================================================
+# 11. CREATE FINAL LOCKED PROTOCOL
+# ============================================================
+
+final_protocol = copy.deepcopy(
+    draft_protocol
+)
+
+final_manifest = copy.deepcopy(
+    draft_manifest
+)
+
+approval_timestamp = utc_now()
+
+final_protocol.update({
+
+    'Final_Protocol_Locked': True,
+
+    'Temporal_Test_Access_Allowed': True,
+
+    'Investigator_Approval_UTC':
+        approval_timestamp,
+
+    'Approval_Cell': 'Cell_26B',
+
+    'Approval_Version': '26.2'
+})
+
+# Confirm that no scientific specifications changed.
+
+approval_fields = {
+
+    'Final_Protocol_Locked',
+
+    'Temporal_Test_Access_Allowed',
+
+    'Investigator_Approval_UTC',
+
+    'Approval_Cell',
+
+    'Approval_Version'
+}
+
+original_scientific_protocol = {
+
+    key: value
+
+    for key, value in draft_protocol.items()
+
+    if key not in approval_fields
+}
+
+final_scientific_protocol = {
+
+    key: value
+
+    for key, value in final_protocol.items()
+
+    if key not in approval_fields
+}
+
+assert object_hash(
+
+    original_scientific_protocol
+
+) == object_hash(
+
+    final_scientific_protocol
+)
+
+assert object_hash(
+    final_manifest
+) == object_hash(
+    draft_manifest
+)
+
+protocol_content_hash = object_hash(
+    final_protocol
+)
+
+manifest_content_hash = object_hash(
+    final_manifest
+)
+
+print('[OK] Scientific protocol remains unchanged.')
+
+# ============================================================
+# 12. UPDATE FINAL EXCEL REPORT
+# ============================================================
+
+summary_df = reports[
+    'Protocol_Summary'
+].copy()
+
+summary_updates = {
+
+    'Final_Protocol_Locked': 'True',
+
+    'Temporal_Test_Access_Allowed': 'True',
+
+    'Temporal_Test_Loaded': 'False',
+
+    'Protocol_Content_SHA256':
+        protocol_content_hash,
+
+    'Manifest_Content_SHA256':
+        manifest_content_hash
+}
+
+for item, value in summary_updates.items():
+
+    mask = summary_df['Item'].eq(item)
+
+    assert mask.sum() == 1
+
+    summary_df.loc[
+        mask,
+        'Specification'
+    ] = value
+
+summary_df = pd.concat([
+
+    summary_df,
+
+    pd.DataFrame([
+
+        {
+
+            'Item': 'Investigator_Approval_UTC',
+
+            'Specification': approval_timestamp
+        },
+
+        {
+
+            'Item': 'Approval_Cell',
+
+            'Specification': 'Cell_26B'
+        },
+
+        {
+
+            'Item': 'Scientific_Protocol_Changed',
+
+            'Specification': 'False'
+        }
+    ])
+
+], ignore_index=True)
+
+reports['Protocol_Summary'] = summary_df
+
+reports['Final_Integrity_Audit'] = integrity_df
+
+# ============================================================
+# 13. SAVE FINAL PROTOCOL AND MANIFEST
+# ============================================================
+
+save_json(
+
+    final_protocol,
+
+    final_protocol_path
+)
+
+save_json(
+
+    final_manifest,
+
+    final_manifest_path
+)
+
+assert object_hash(
+
+    load_json(final_protocol_path)
+
+) == protocol_content_hash
+
+assert object_hash(
+
+    load_json(final_manifest_path)
+
+) == manifest_content_hash
+
+print('[SAVED] Final protocol and manifest.')
+
+# ============================================================
+# 14. SAVE FINAL EXCEL AND CSV REPORTS
+# ============================================================
+
+temporary_report = (
+
+    REPORT_DIR
+
+    / '26_Final_Research_Protocol.tmp.xlsx'
+)
+
+with pd.ExcelWriter(
+
+    temporary_report,
+
+    engine='openpyxl'
+
+) as writer:
+
+    for sheet_name, frame in reports.items():
+
+        frame.to_excel(
+
+            writer,
+
+            sheet_name=sheet_name,
+
+            index=False
+        )
+
+        worksheet = writer.sheets[sheet_name]
+
+        worksheet.freeze_panes = 'A2'
+
+        worksheet.auto_filter.ref = (
+            worksheet.dimensions
+        )
+
+        frame.to_csv(
+
+            REPORT_DIR
+
+            / f'Cell26_Final_{sheet_name}.csv',
+
+            index=False
+        )
+
+os.replace(
+
+    temporary_report,
+
+    final_report_path
+)
+
+print('[SAVED] Final Excel and CSV reports.')
+
+# ============================================================
+# 15. CREATE TEMPORAL TEST AUTHORIZATION
+# ============================================================
+
+authorization = {
+
+    'Authorization_Version': '26.2',
+
+    'Authorized_At_UTC': approval_timestamp,
+
+    'Authorized_Stage':
+        'Cell_27_Independent_Temporal_Test',
+
+    'Authorized_Cycle': '2021-2023',
+
+    'Authorized_Models':
+        final_protocol['Approved_Models'],
+
+    'Primary_Models':
+        final_protocol['Primary_Models'],
+
+    'Excluded_Models':
+        final_protocol['Pending_Models'],
+
+    'Protocol_Path':
+        relative_path(final_protocol_path),
+
+    'Protocol_SHA256':
+        file_hash(final_protocol_path),
+
+    'Protocol_Content_SHA256':
+        protocol_content_hash,
+
+    'Manifest_Path':
+        relative_path(final_manifest_path),
+
+    'Manifest_SHA256':
+        file_hash(final_manifest_path),
+
+    'Final_Protocol_Locked': True,
+
+    'Temporal_Test_Access_Allowed': True,
+
+    'Performance_Evaluation_Requires_Weight_Verification':
+        True,
+
+    'Performance_Evaluation_Requires_Cohort_Verification':
+        True,
+
+    'Performance_Evaluation_Requires_Survey_Design_Verification':
+        True,
+
+    'Model_Retraining_Allowed': False,
+
+    'Calibration_Refitting_Allowed': False,
+
+    'Conformal_Refitting_Allowed': False,
+
+    'Feature_Selection_Allowed': False,
+
+    'Threshold_Optimization_Allowed': False
+}
+
+save_json(
+
+    authorization,
+
+    authorization_path
+)
+
+print('[SAVED] Temporal test authorization.')
+
+# ============================================================
+# 16. SAVE FINAL CHECKPOINT
+# ============================================================
+
+final_checkpoint = copy.deepcopy(
+    draft_checkpoint
+)
+
+final_checkpoint.update({
+
+    'Version': '26.2',
+
+    'Status': 'Completed_Protocol_Locked',
+
+    'Execution_Date_UTC': utc_now(),
+
+    'Investigator_Approval_UTC':
+        approval_timestamp,
+
+    'Approval_Cell': 'Cell_26B',
+
+    'All_Integrity_Checks_Passed': True,
+
+    'All_Required_Approval_Checks_Passed': True,
+
+    'Scientific_Protocol_Changed': False,
+
+    'Final_Protocol_Locked': True,
+
+    'Temporal_Test_Access_Allowed': True,
+
+    'Temporal_Test_Loaded': False,
+
+    'Temporal_Test_Performance_Inspected': False,
+
+    'Independent_Performance_Evaluated': False,
+
+    'Protocol_Path':
+        relative_path(final_protocol_path),
+
+    'Protocol_SHA256':
+        file_hash(final_protocol_path),
+
+    'Protocol_Content_SHA256':
+        protocol_content_hash,
+
+    'Manifest_Path':
+        relative_path(final_manifest_path),
+
+    'Manifest_SHA256':
+        file_hash(final_manifest_path),
+
+    'Manifest_Content_SHA256':
+        manifest_content_hash,
+
+    'Authorization_SHA256':
+        file_hash(authorization_path),
+
+    'Report_Path':
+        relative_path(final_report_path),
+
+    'Report_SHA256':
+        file_hash(final_report_path),
+
+    'Excel_Worksheets':
+        len(reports),
+
+    'Execution_Minutes':
+        float((time.time() - START_TIME) / 60)
+})
+
+save_json(
+
+    final_checkpoint,
+
+    final_checkpoint_path
+)
+
+# ============================================================
+# 17. FINAL VERIFICATION
+# ============================================================
+
+saved_checkpoint = load_json(
+    final_checkpoint_path
+)
+
+saved_authorization = load_json(
+    authorization_path
+)
+
+saved_protocol = load_json(
+    final_protocol_path
+)
+
+assert saved_checkpoint[
+    'Final_Protocol_Locked'
+] is True
+
+assert saved_authorization[
+    'Temporal_Test_Access_Allowed'
+] is True
+
+assert saved_protocol[
+    'Temporal_Test_Loaded'
+] is False
+
+assert saved_checkpoint[
+    'Protocol_SHA256'
+] == file_hash(
+    final_protocol_path
+)
+
+assert saved_checkpoint[
+    'Manifest_SHA256'
+] == file_hash(
+    final_manifest_path
+)
+
+assert saved_checkpoint[
+    'Authorization_SHA256'
+] == file_hash(
+    authorization_path
+)
+
+assert saved_checkpoint[
+    'Report_SHA256'
+] == file_hash(
+    final_report_path
+)
+
+assert saved_authorization[
+    'Protocol_SHA256'
+] == saved_checkpoint[
+    'Protocol_SHA256'
+]
+
+for record in final_manifest['Artifacts']:
+
+    assert file_hash(
+
+        resolve_path(record['Path'])
+
+    ) == record['SHA256']
+
+# ============================================================
+# 18. DISPLAY FINAL RESULTS
+# ============================================================
+
+print('\n' + '=' * 75)
+
+print('CELL 26B — COMPLETED SUCCESSFULLY')
+
+print('=' * 75)
+
+results = pd.DataFrame([
+
+    ('Frozen artifacts verified', len(integrity_df)),
+
+    ('Primary models', 'M2, M4'),
+
+    ('Approved temporal models', 5),
+
+    ('Frozen calibrators', 12),
+
+    ('Approved conformal configurations', 90),
+
+    ('Scientific protocol changed', False),
+
+    ('Base models retrained', False),
+
+    ('Calibrators refitted', False),
+
+    ('Conformal thresholds refitted', False),
+
+    ('Final protocol locked', True),
+
+    ('Temporal test access allowed', True),
+
+    ('Temporal test loaded', False),
+
+    ('Independent performance evaluated', False),
+
+    ('Survey weight verification pending', True)
+
+], columns=['Item', 'Result'])
+
+display(results)
+
+print('\nFINAL APPROVAL CHECKLIST')
+
+display(approval_df)
+
+print('\nSAVED FILES')
+
+for path in final_paths:
+
+    print(f'[SAVED] {path}')
+
+print('\n' + '=' * 75)
+
+print('FINAL RESEARCH PROTOCOL LOCKED')
+
+print('TEMPORAL TEST ACCESS AUTHORIZED')
+
+print('TEMPORAL TEST DATA HAVE NOT BEEN LOADED')
+
+print('CELL 27 WEIGHT AND DESIGN VERIFICATION REQUIRED')
+
+print('=' * 75)
+
+print(
+
+    '\nExecution time:',
+
+    round((time.time() - START_TIME), 2),
+
+    'seconds'
+)

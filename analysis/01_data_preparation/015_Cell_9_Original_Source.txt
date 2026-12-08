@@ -1,0 +1,782 @@
+# ============================================================
+# Cell 9: Outcome Definition and Analytical Cohort Selection
+# ============================================================
+
+import pandas as pd
+import numpy as np
+import json
+
+from pathlib import Path
+from datetime import datetime
+from IPython.display import display
+
+# ------------------------------------------------------------
+# 1. Project directories
+# ------------------------------------------------------------
+
+BASE_DIR = Path('/content/drive/MyDrive/NHANES_Research')
+
+INPUT_DIR = (
+    BASE_DIR / '02_Processed_Data' / 'Harmonized_Data'
+)
+
+OUTPUT_DIR = (
+    BASE_DIR / '02_Processed_Data' / 'Analytical_Cohorts'
+)
+
+REPORT_DIR = (
+    BASE_DIR / '07_Results' / 'Cohort_Selection'
+)
+
+HARMONIZATION_DIR = (
+    BASE_DIR / '07_Results' / 'Data_Harmonization'
+)
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+for directory in [OUTPUT_DIR, REPORT_DIR, CHECKPOINT_DIR]:
+    directory.mkdir(parents=True, exist_ok=True)
+
+# ------------------------------------------------------------
+# 2. Load harmonized dataset
+# ------------------------------------------------------------
+
+df = pd.read_parquet(
+    INPUT_DIR /
+    'NHANES_2015_2023_Harmonized_Adults.parquet'
+)
+
+with open(HARMONIZATION_DIR / 'Feature_Sets.json') as f:
+    feature_sets = json.load(f)
+
+assert len(df) == 22760
+assert df['Age'].ge(20).all()
+
+assert not df.duplicated(
+    subset=['NHANES_Cycle', 'Participant_ID']
+).any()
+
+print(f"Loaded adults: {len(df):,}")
+
+# ------------------------------------------------------------
+# 3. Verify outcome measurements
+# ------------------------------------------------------------
+
+for col in [
+    'UACR',
+    'Urinary_Albumin',
+    'Urinary_Creatinine'
+]:
+
+    df[col] = pd.to_numeric(
+        df[col],
+        errors='coerce'
+    ).replace(
+        [np.inf, -np.inf],
+        np.nan
+    )
+
+df['Valid_UACR'] = (
+    df['UACR'].notna()
+    & df['UACR'].ge(0)
+)
+
+# ------------------------------------------------------------
+# 4. Independently calculate UACR for verification
+# ------------------------------------------------------------
+#
+# Urinary albumin: ug/mL
+# Urinary creatinine: mg/dL
+#
+# UACR (mg/g) = 100 * albumin / creatinine
+#
+# Official NHANES UACR remains the primary outcome source.
+# Recalculated UACR is used for verification only.
+# ------------------------------------------------------------
+
+valid_components = (
+
+    df['Urinary_Albumin'].notna()
+
+    & df['Urinary_Creatinine'].notna()
+
+    & df['Urinary_Albumin'].ge(0)
+
+    & df['Urinary_Creatinine'].gt(0)
+
+)
+
+df['UACR_Recalculated'] = np.nan
+
+df.loc[
+    valid_components,
+    'UACR_Recalculated'
+] = (
+
+    100
+    * df.loc[valid_components, 'Urinary_Albumin']
+    / df.loc[valid_components, 'Urinary_Creatinine']
+
+)
+
+df['UACR_Recalculated'] = (
+    df['UACR_Recalculated']
+    .replace([np.inf, -np.inf], np.nan)
+)
+
+df['UACR_Absolute_Difference'] = (
+
+    df['UACR']
+    - df['UACR_Recalculated']
+
+).abs()
+
+# ------------------------------------------------------------
+# 5. Create primary binary outcome
+# ------------------------------------------------------------
+
+df['Albuminuria'] = pd.Series(
+    pd.NA,
+    index=df.index,
+    dtype='Int8'
+)
+
+df.loc[
+    df['Valid_UACR'] & df['UACR'].lt(30),
+    'Albuminuria'
+] = 0
+
+df.loc[
+    df['Valid_UACR'] & df['UACR'].ge(30),
+    'Albuminuria'
+] = 1
+
+# ------------------------------------------------------------
+# 6. Create albuminuria severity categories
+# ------------------------------------------------------------
+
+df['Albuminuria_Category'] = pd.Series(
+    pd.NA,
+    index=df.index,
+    dtype='string'
+)
+
+df.loc[
+    df['Valid_UACR'] & df['UACR'].lt(30),
+    'Albuminuria_Category'
+] = 'A1'
+
+df.loc[
+    df['Valid_UACR']
+    & df['UACR'].between(30, 300),
+    'Albuminuria_Category'
+] = 'A2'
+
+df.loc[
+    df['Valid_UACR'] & df['UACR'].gt(300),
+    'Albuminuria_Category'
+] = 'A3'
+
+# ------------------------------------------------------------
+# 7. Verify agreement between official and recalculated UACR
+# ------------------------------------------------------------
+
+verification_records = []
+disagreement_records = []
+
+for cycle, group in df.groupby('NHANES_Cycle'):
+
+    paired = group.loc[
+
+        group['Valid_UACR']
+
+        & group['UACR_Recalculated'].notna()
+
+    ].copy()
+
+    official_class = (
+        paired['UACR'] >= 30
+    ).astype(int)
+
+    calculated_class = (
+        paired['UACR_Recalculated'] >= 30
+    ).astype(int)
+
+    disagreement = (
+        official_class != calculated_class
+    )
+
+    verification_records.append({
+
+        'Cycle': cycle,
+
+        'Paired_Measurements': len(paired),
+
+        'Mean_Absolute_Difference':
+            paired['UACR_Absolute_Difference'].mean(),
+
+        'Median_Absolute_Difference':
+            paired['UACR_Absolute_Difference'].median(),
+
+        'Maximum_Absolute_Difference':
+            paired['UACR_Absolute_Difference'].max(),
+
+        'Classification_Disagreements':
+            int(disagreement.sum()),
+
+        'Classification_Agreement_Pct':
+            100 * (~disagreement).mean()
+
+    })
+
+    disagreement_records.append(
+
+        paired.loc[
+            disagreement,
+            [
+                'NHANES_Cycle',
+                'Participant_ID',
+                'UACR',
+                'Urinary_Albumin',
+                'Urinary_Creatinine',
+                'UACR_Recalculated',
+                'UACR_Absolute_Difference'
+            ]
+        ]
+
+    )
+
+verification_df = pd.DataFrame(
+    verification_records
+)
+
+disagreement_df = pd.concat(
+    disagreement_records,
+    ignore_index=True
+)
+
+# ------------------------------------------------------------
+# 8. Define temporal partitions
+# ------------------------------------------------------------
+
+partition_mapping = {
+
+    '2015-2016': 'Development',
+
+    '2017-2020': 'Validation_Calibration',
+
+    '2021-2023': 'Temporal_Test'
+
+}
+
+df['Study_Partition'] = (
+    df['NHANES_Cycle'].map(partition_mapping)
+)
+
+assert df['Study_Partition'].notna().all()
+
+# ------------------------------------------------------------
+# 9. Define analytical and excluded cohorts
+# ------------------------------------------------------------
+
+analytical_df = df.loc[
+    df['Valid_UACR']
+].copy()
+
+excluded_df = df.loc[
+    ~df['Valid_UACR']
+].copy()
+
+assert analytical_df['Albuminuria'].notna().all()
+
+assert excluded_df['Albuminuria'].isna().all()
+
+assert len(analytical_df) + len(excluded_df) == len(df)
+
+# ------------------------------------------------------------
+# 10. Create cohort summary
+# ------------------------------------------------------------
+
+cohort_records = []
+
+for cycle, group in df.groupby('NHANES_Cycle'):
+
+    eligible = group.loc[
+        group['Valid_UACR']
+    ]
+
+    cohort_records.append({
+
+        'Cycle': cycle,
+
+        'Study_Partition':
+            partition_mapping[cycle],
+
+        'Total_Adults':
+            len(group),
+
+        'Included':
+            len(eligible),
+
+        'Excluded_Missing_UACR':
+            len(group) - len(eligible),
+
+        'Inclusion_Pct':
+            100 * len(eligible) / len(group)
+
+    })
+
+cohort_summary_df = pd.DataFrame(
+    cohort_records
+)
+
+# ------------------------------------------------------------
+# 11. Summarize outcome distribution
+# ------------------------------------------------------------
+#
+# Do not inspect temporal-test outcome prevalence at this stage.
+# The test outcomes are retained but not used for development.
+# ------------------------------------------------------------
+
+development_validation_df = analytical_df.loc[
+    analytical_df['Study_Partition'] != 'Temporal_Test'
+].copy()
+
+outcome_records = []
+
+for cycle, group in development_validation_df.groupby(
+    'NHANES_Cycle'
+):
+
+    n_positive = int(
+        group['Albuminuria'].eq(1).sum()
+    )
+
+    n_negative = int(
+        group['Albuminuria'].eq(0).sum()
+    )
+
+    outcome_records.append({
+
+        'Cycle': cycle,
+
+        'Analytical_N': len(group),
+
+        'Negative_N': n_negative,
+
+        'Positive_N': n_positive,
+
+        'Unweighted_Prevalence_Pct':
+            100 * n_positive / len(group),
+
+        'Negative_to_Positive_Ratio':
+            n_negative / n_positive
+            if n_positive > 0 else np.nan,
+
+        'A1_N':
+            int(group['Albuminuria_Category'].eq('A1').sum()),
+
+        'A2_N':
+            int(group['Albuminuria_Category'].eq('A2').sum()),
+
+        'A3_N':
+            int(group['Albuminuria_Category'].eq('A3').sum())
+
+    })
+
+outcome_summary_df = pd.DataFrame(
+    outcome_records
+)
+
+# ------------------------------------------------------------
+# 12. Audit survey weights
+# ------------------------------------------------------------
+#
+# Preserve weights without applying them yet.
+# Weight selection depends on the analytical population.
+# ------------------------------------------------------------
+
+weight_records = []
+
+for cycle, group in analytical_df.groupby('NHANES_Cycle'):
+
+    for weight in [
+        'MEC_Weight',
+        'Phlebotomy_Weight'
+    ]:
+
+        valid = (
+
+            group[weight].notna()
+
+            & np.isfinite(group[weight])
+
+            & group[weight].gt(0)
+
+        )
+
+        weight_records.append({
+
+            'Cycle': cycle,
+
+            'Weight_Variable': weight,
+
+            'Analytical_N': len(group),
+
+            'Valid_Positive_Weights':
+                int(valid.sum()),
+
+            'Missing_Weights':
+                int(group[weight].isna().sum()),
+
+            'Zero_Weights':
+                int(group[weight].eq(0).sum()),
+
+            'Negative_Weights':
+                int(group[weight].lt(0).sum()),
+
+            'Valid_Weight_Pct':
+                100 * valid.mean()
+
+        })
+
+weight_summary_df = pd.DataFrame(
+    weight_records
+)
+
+# ------------------------------------------------------------
+# 13. Check data leakage
+# ------------------------------------------------------------
+
+forbidden_features = {
+
+    'UACR',
+    'UACR_Recalculated',
+    'UACR_Absolute_Difference',
+    'Urinary_Albumin',
+    'Urinary_Creatinine',
+    'Albuminuria',
+    'Albuminuria_Category',
+    'Valid_UACR',
+    'Participant_ID',
+    'NHANES_Cycle',
+    'Study_Partition',
+    'Survey_Stratum',
+    'Survey_PSU',
+    'MEC_Weight',
+    'Phlebotomy_Weight',
+    'Interview_Exam_Status'
+
+}
+
+for name, features in feature_sets.items():
+
+    assert not set(features).intersection(
+        forbidden_features
+    ), f"Forbidden feature in {name}"
+
+    assert set(features).issubset(
+        analytical_df.columns
+    )
+
+# ------------------------------------------------------------
+# 14. Save analytical datasets
+# ------------------------------------------------------------
+
+df.to_parquet(
+
+    OUTPUT_DIR /
+    'All_Adults_With_Outcome_Status.parquet',
+
+    index=False
+
+)
+
+analytical_df.to_parquet(
+
+    OUTPUT_DIR /
+    'Full_Analytical_Cohort.parquet',
+
+    index=False
+
+)
+
+excluded_df.to_parquet(
+
+    OUTPUT_DIR /
+    'Excluded_Missing_UACR.parquet',
+
+    index=False
+
+)
+
+partition_records = []
+
+for partition, group in analytical_df.groupby(
+    'Study_Partition'
+):
+
+    output_path = (
+        OUTPUT_DIR / f'{partition}.parquet'
+    )
+
+    group.to_parquet(
+        output_path,
+        index=False
+    )
+
+    partition_records.append({
+
+        'Partition': partition,
+
+        'Participants': len(group),
+
+        'Columns': group.shape[1],
+
+        'File': output_path.name
+
+    })
+
+    print(
+        f"[OK] {partition}: "
+        f"{len(group):,} participants"
+    )
+
+partition_summary_df = pd.DataFrame(
+    partition_records
+)
+
+# ------------------------------------------------------------
+# 15. Verify partition independence
+# ------------------------------------------------------------
+
+partition_ids = {}
+
+for partition, group in analytical_df.groupby(
+    'Study_Partition'
+):
+
+    partition_ids[partition] = set(
+        group['Participant_ID']
+    )
+
+assert not (
+
+    partition_ids['Development']
+
+    & partition_ids['Validation_Calibration']
+
+)
+
+assert not (
+
+    partition_ids['Development']
+
+    & partition_ids['Temporal_Test']
+
+)
+
+assert not (
+
+    partition_ids['Validation_Calibration']
+
+    & partition_ids['Temporal_Test']
+
+)
+
+# ------------------------------------------------------------
+# 16. Save cohort reports
+# ------------------------------------------------------------
+
+reports = {
+
+    'Cohort_Summary':
+        cohort_summary_df,
+
+    'Outcome_Distribution':
+        outcome_summary_df,
+
+    'UACR_Verification':
+        verification_df,
+
+    'UACR_Disagreements':
+        disagreement_df,
+
+    'Survey_Weight_Audit':
+        weight_summary_df,
+
+    'Partition_Summary':
+        partition_summary_df
+
+}
+
+# Save detailed test-outcome verification separately.
+# Do not inspect this file during model development.
+
+test_verification = verification_df.loc[
+    verification_df['Cycle'] == '2021-2023'
+]
+
+test_disagreements = disagreement_df.loc[
+    disagreement_df['NHANES_Cycle'] == '2021-2023'
+]
+
+with pd.ExcelWriter(
+
+    REPORT_DIR / '09_Reserved_Test_Outcome_Audit.xlsx',
+
+    engine='openpyxl'
+
+) as writer:
+
+    test_verification.to_excel(
+        writer,
+        sheet_name='Verification',
+        index=False
+    )
+
+    test_disagreements.to_excel(
+        writer,
+        sheet_name='Disagreements',
+        index=False
+    )
+
+reports['UACR_Verification'] = verification_df.loc[
+    verification_df['Cycle'] != '2021-2023'
+]
+
+reports['UACR_Disagreements'] = disagreement_df.loc[
+    disagreement_df['NHANES_Cycle'] != '2021-2023'
+]
+
+report_path = (
+
+    REPORT_DIR /
+    '09_Outcome_and_Cohort_Report.xlsx'
+
+)
+
+with pd.ExcelWriter(
+    report_path,
+    engine='openpyxl'
+) as writer:
+
+    for name, table in reports.items():
+
+        table.to_excel(
+            writer,
+            sheet_name=name,
+            index=False
+        )
+
+        table.to_csv(
+            REPORT_DIR / f'{name}.csv',
+            index=False
+        )
+
+# ------------------------------------------------------------
+# 17. Save checkpoint
+# ------------------------------------------------------------
+
+checkpoint = {
+
+    'Stage':
+        'Cell_9_Outcome_and_Cohort_Selection',
+
+    'Status':
+        'Provisional_Cohorts_Created',
+
+    'Execution_Date':
+        datetime.now().isoformat(),
+
+    'Primary_Outcome':
+        'Albuminuria',
+
+    'Outcome_Threshold_mg_g':
+        30,
+
+    'Total_Adults':
+        len(df),
+
+    'Analytical_Cohort':
+        len(analytical_df),
+
+    'Excluded_Missing_Outcome':
+        len(excluded_df),
+
+    'Development_N':
+        len(partition_ids['Development']),
+
+    'Validation_Calibration_N':
+        len(partition_ids['Validation_Calibration']),
+
+    'Temporal_Test_N':
+        len(partition_ids['Temporal_Test']),
+
+    'Outcome_Imputation_Performed':
+        False,
+
+    'Predictor_Imputation_Performed':
+        False,
+
+    'Scaling_Performed':
+        False,
+
+    'Partition_Overlap':
+        False,
+
+    'Data_Leakage_Name_Check':
+        'Passed',
+
+    'Test_Prevalence_Displayed':
+        False,
+
+    'Survey_Weighting_Applied':
+        False,
+
+    'Final_Semantic_Approval':
+        False
+
+}
+
+with open(
+
+    CHECKPOINT_DIR / 'Cell_9_Checkpoint.json',
+
+    'w'
+
+) as f:
+
+    json.dump(checkpoint, f, indent=4)
+
+# ------------------------------------------------------------
+# 18. Display results
+# ------------------------------------------------------------
+
+print("\n" + "=" * 70)
+print("OUTCOME AND ANALYTICAL COHORT SUMMARY")
+print("=" * 70)
+
+for key, value in checkpoint.items():
+    print(f"{key}: {value}")
+
+print("\nCOHORT SUMMARY")
+display(cohort_summary_df.round(3))
+
+print("\nOUTCOME DISTRIBUTION")
+display(outcome_summary_df.round(3))
+
+print("\nUACR VERIFICATION")
+display(reports['UACR_Verification'].round(4))
+
+print("\nSURVEY WEIGHT AUDIT")
+display(weight_summary_df.round(3))
+
+print("\nPARTITION SUMMARY")
+display(partition_summary_df)
+
+print(f"\n[OK] Report saved to:\n{report_path}")
+
+print(f"\n[OK] Datasets saved to:\n{OUTPUT_DIR}")
+
+print("\nCell 9 completed.")

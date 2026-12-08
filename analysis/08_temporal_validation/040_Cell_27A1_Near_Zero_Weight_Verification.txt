@@ -1,0 +1,2471 @@
+
+# ============================================================
+# CELL 27A.1 — NEAR-ZERO SURVEY WEIGHT VERIFICATION
+# Version 27A.1.2
+#
+# FIX: Automatic SAS XPT character encoding fallback
+#
+# Diagnostic analysis only
+# No model predictions
+# No model retraining
+# No modification of frozen artifacts
+# ============================================================
+
+import json
+import hashlib
+import zipfile
+import io
+import time
+import os
+import tempfile
+import subprocess
+import sys
+
+import numpy as np
+import pandas as pd
+
+from pathlib import Path
+from datetime import datetime, timezone
+from IPython.display import display
+
+START_TIME = time.time()
+VERSION = '27A.1.2'
+NEAR_ZERO_THRESHOLD = 1e-10
+
+# ============================================================
+# 1. DIRECTORIES
+# ============================================================
+
+BASE_DIR = Path(
+    '/content/drive/MyDrive/NHANES_Research'
+)
+
+assert BASE_DIR.exists(), 'Google Drive is not mounted.'
+
+RAW_DIR = BASE_DIR / '01_Raw_Data'
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+INDIVIDUAL_DIR = (
+    BASE_DIR
+    / '02_Processed_Data'
+    / 'Individual_Datasets'
+)
+
+REPORT_DIR = (
+    BASE_DIR
+    / '07_Results'
+    / 'Temporal_Validation'
+    / '27A1_Weight_Verification'
+)
+
+COHORT_DIR = (
+    BASE_DIR
+    / '02_Processed_Data'
+    / 'Analytical_Cohorts'
+)
+
+TEMPORAL_DIR = (
+    BASE_DIR
+    / '02_Processed_Data'
+    / 'Temporal_Validation'
+)
+
+REPORT_DIR.mkdir(
+    parents=True,
+    exist_ok=True
+)
+
+# ============================================================
+# 2. UTILITY FUNCTIONS
+# ============================================================
+
+def load_json(path):
+
+    with open(path, encoding='utf-8') as f:
+        return json.load(f)
+
+
+def file_hash(path):
+
+    digest = hashlib.sha256()
+
+    with open(path, 'rb') as f:
+
+        for block in iter(
+            lambda: f.read(1024 * 1024),
+            b''
+        ):
+            digest.update(block)
+
+    return digest.hexdigest()
+
+
+def save_json(data, path):
+
+    temporary = path.with_suffix('.tmp')
+
+    with open(
+        temporary,
+        'w',
+        encoding='utf-8'
+    ) as f:
+
+        json.dump(
+            data,
+            f,
+            indent=4,
+            default=str,
+            allow_nan=False
+        )
+
+    os.replace(temporary, path)
+
+
+def utc_now():
+
+    return datetime.now(
+        timezone.utc
+    ).isoformat()
+
+
+def near_zero_mask(values):
+
+    values = pd.to_numeric(
+        values,
+        errors='coerce'
+    )
+
+    return (
+        np.isfinite(values)
+        & values.gt(0)
+        & values.lt(NEAR_ZERO_THRESHOLD)
+    )
+
+
+def positive_weight_mask(values):
+
+    values = pd.to_numeric(
+        values,
+        errors='coerce'
+    )
+
+    return (
+        np.isfinite(values)
+        & values.gt(0)
+    )
+
+
+def kish_ess(weights):
+
+    weights = np.asarray(
+        weights,
+        dtype=float
+    )
+
+    weights = weights[
+        np.isfinite(weights)
+        & (weights > 0)
+    ]
+
+    if len(weights) == 0:
+        return np.nan
+
+    return float(
+        weights.sum() ** 2
+        / np.sum(weights ** 2)
+    )
+
+
+def minimum_or_nan(values):
+
+    return (
+        float(values.min())
+        if len(values) > 0
+        else np.nan
+    )
+
+# ============================================================
+# 3. VERIFY PREVIOUS CHECKPOINTS
+# ============================================================
+
+checkpoint26 = load_json(
+    CHECKPOINT_DIR
+    / 'Cell_26_Checkpoint.json'
+)
+
+checkpoint27a = load_json(
+    CHECKPOINT_DIR
+    / 'Cell_27A_Checkpoint.json'
+)
+
+assert checkpoint26[
+    'Final_Protocol_Locked'
+] is True
+
+assert checkpoint27a[
+    'All_Integrity_Checks_Passed'
+] is True
+
+assert checkpoint27a[
+    'Predictive_Performance_Evaluated'
+] is False
+
+assert checkpoint27a[
+    'Model_Predictions_Generated'
+] is False
+
+assert checkpoint27a[
+    'Cell27B_Authorized'
+] is False
+
+later_checkpoints = [
+
+    p for p in CHECKPOINT_DIR.glob(
+        'Cell_27*_Checkpoint.json'
+    )
+
+    if p.name not in [
+
+        'Cell_27A_Checkpoint.json',
+        'Cell_27A1_Checkpoint.json'
+    ]
+]
+
+assert not later_checkpoints, (
+    'Later temporal analyses already exist.'
+)
+
+print('[OK] Previous checkpoints verified.')
+
+# ============================================================
+# 4. VERIFY FROZEN ARTIFACTS
+# ============================================================
+
+protocol_dir = (
+    BASE_DIR
+    / '06_Uncertainty'
+    / 'Final_Research_Protocol'
+)
+
+protocol_path = (
+    protocol_dir
+    / 'Final_Research_Protocol.json'
+)
+
+manifest_path = (
+    protocol_dir
+    / 'Frozen_Artifact_Manifest.json'
+)
+
+assert file_hash(protocol_path) == (
+    checkpoint26['Protocol_SHA256']
+)
+
+assert file_hash(manifest_path) == (
+    checkpoint26['Manifest_SHA256']
+)
+
+manifest = load_json(manifest_path)
+
+integrity_records = []
+
+for record in manifest['Artifacts']:
+
+    path = Path(record['Path'])
+
+    if not path.is_absolute():
+        path = BASE_DIR / path
+
+    actual_hash = file_hash(path)
+
+    passed = (
+        actual_hash == record['SHA256']
+        and path.stat().st_size
+            == record['Size_Bytes']
+    )
+
+    integrity_records.append({
+
+        'Artifact': record['Path'],
+
+        'Expected_SHA256': record['SHA256'],
+
+        'Actual_SHA256': actual_hash,
+
+        'Passed': passed
+    })
+
+    assert passed, f'Artifact changed: {path}'
+
+integrity_df = pd.DataFrame(
+    integrity_records
+)
+
+print(
+    '[OK] Frozen artifacts verified:',
+    len(integrity_df)
+)
+
+# ============================================================
+# 5. INSTALL INDEPENDENT SAS READER
+# ============================================================
+
+try:
+
+    import pyreadstat
+
+except ImportError:
+
+    subprocess.check_call([
+
+        sys.executable,
+
+        '-m',
+
+        'pip',
+
+        'install',
+
+        '-q',
+
+        'pyreadstat'
+    ])
+
+    import pyreadstat
+
+print('Pandas version:', pd.__version__)
+print('Pyreadstat version:', pyreadstat.__version__)
+
+# ============================================================
+# 6. ROBUST XPT READER — ENCODING FIX
+# ============================================================
+
+encoding_records = []
+
+
+def read_xport_robust(path, component, cycle):
+
+    encodings = [
+
+        'UTF-8',
+
+        'WINDOWS-1252',
+
+        'ISO-8859-1'
+    ]
+
+    errors = []
+
+    for encoding in encodings:
+
+        try:
+
+            df, metadata = pyreadstat.read_xport(
+
+                str(path),
+
+                encoding=encoding
+            )
+
+            encoding_records.append({
+
+                'Cycle': cycle,
+
+                'Component': component,
+
+                'Successful_Encoding': encoding,
+
+                'Previous_Failed_Attempts':
+                    len(errors),
+
+                'Previous_Errors':
+                    ' | '.join(errors),
+
+                'Read_Successful': True
+            })
+
+            if encoding != 'UTF-8':
+
+                print(
+                    f'[OK] {component}: '
+                    f'Encoding fallback to {encoding}'
+                )
+
+            return df, metadata
+
+        except UnicodeError as error:
+
+            errors.append(
+                f'{encoding}: {str(error)}'
+            )
+
+            print(
+                f'[INFO] {component}: '
+                f'{encoding} failed. '
+                'Trying next encoding.'
+            )
+
+    encoding_records.append({
+
+        'Cycle': cycle,
+
+        'Component': component,
+
+        'Successful_Encoding': None,
+
+        'Previous_Failed_Attempts':
+            len(errors),
+
+        'Previous_Errors':
+            ' | '.join(errors),
+
+        'Read_Successful': False
+    })
+
+    raise RuntimeError(
+
+        f'Unable to decode {component}. '
+        f'Errors: {errors}'
+    )
+
+# ============================================================
+# 7. LOCATE ORIGINAL ZIP FILES
+# ============================================================
+
+ZIP_NAMES = {
+
+    '2015-2016':
+        'NHANES_2015_2016.zip',
+
+    '2017-2020':
+        'NHANES_2017_2020.zip',
+
+    '2021-2023':
+        'NHANES_2021_2023.zip'
+}
+
+ZIP_FILES = {}
+
+for cycle, filename in ZIP_NAMES.items():
+
+    matches = list(
+        RAW_DIR.rglob(filename)
+    )
+
+    if not matches:
+
+        matches = list(
+            BASE_DIR.rglob(filename)
+        )
+
+    assert len(matches) == 1, (
+
+        f'Expected one ZIP for {cycle}; '
+        f'found {len(matches)}'
+    )
+
+    ZIP_FILES[cycle] = matches[0]
+
+    print(
+        f'[OK] {cycle}: '
+        f'{matches[0].name}'
+    )
+
+# ============================================================
+# 8. TEST SAS XPT ZERO REPRESENTATION
+# ============================================================
+
+synthetic = pd.DataFrame({
+
+    'TEST_ID': np.arange(1, 7, dtype=float),
+
+    'WEIGHT': [
+
+        0.0,
+
+        1.0,
+
+        1000.0,
+
+        1e-12,
+
+        1e-20,
+
+        np.nan
+    ]
+})
+
+with tempfile.TemporaryDirectory() as tmp:
+
+    synthetic_path = (
+        Path(tmp)
+        / 'zero_test.xpt'
+    )
+
+    pyreadstat.write_xport(
+
+        synthetic,
+
+        str(synthetic_path),
+
+        file_format_version=5
+    )
+
+    pandas_synthetic = pd.read_sas(
+
+        synthetic_path,
+
+        format='xport'
+    )
+
+    readstat_synthetic, _ = read_xport_robust(
+
+        synthetic_path,
+
+        'Synthetic_Zero_Test',
+
+        'Synthetic'
+    )
+
+zero_test_df = pd.DataFrame({
+
+    'Original_Value':
+        synthetic['WEIGHT'],
+
+    'Pandas_Value':
+        pandas_synthetic['WEIGHT'],
+
+    'Pyreadstat_Value':
+        readstat_synthetic['WEIGHT']
+})
+
+zero_test_df['Pandas_Near_Zero'] = (
+
+    near_zero_mask(
+        zero_test_df['Pandas_Value']
+    )
+)
+
+zero_test_df['Readstat_Exact_Zero'] = (
+
+    zero_test_df[
+        'Pyreadstat_Value'
+    ].eq(0)
+)
+
+print('\nSYNTHETIC SAS XPT ZERO TEST')
+
+display(zero_test_df)
+
+# ============================================================
+# 9. IDENTIFY WEIGHT VARIABLES
+# ============================================================
+
+COMPONENTS = {
+
+    '2015-2016': {
+
+        'DEMO_I': [
+
+            'WTINT2YR',
+
+            'WTMEC2YR'
+        ],
+
+        'GLU_I': ['WTSAF2YR'],
+
+        'TRIGLY_I': ['WTSAF2YR']
+    },
+
+    '2017-2020': {
+
+        'P_DEMO': [
+
+            'WTINTPRP',
+
+            'WTMECPRP'
+        ],
+
+        'P_GLU': ['WTSAFPRP'],
+
+        'P_TRIGLY': ['WTSAFPRP']
+    },
+
+    '2021-2023': {
+
+        'DEMO_L': [
+
+            'WTINT2YR',
+
+            'WTMEC2YR'
+        ],
+
+        'BIOPRO_L': ['WTPH2YR'],
+
+        'CBC_L': ['WTPH2YR'],
+
+        'GHB_L': ['WTPH2YR'],
+
+        'HDL_L': ['WTPH2YR'],
+
+        'TCHOL_L': ['WTPH2YR'],
+
+        'HSCRP_L': ['WTPH2YR'],
+
+        'GLU_L': ['WTSAF2YR'],
+
+        'TRIGLY_L': ['WTSAF2YR']
+    }
+}
+
+# ============================================================
+# 10. READ ORIGINAL XPT FILES USING BOTH READERS
+# ============================================================
+
+reader_records = []
+affected_records = []
+source_records = []
+
+for cycle, components in COMPONENTS.items():
+
+    print('\n' + '=' * 65)
+    print('VERIFYING CYCLE:', cycle)
+    print('=' * 65)
+
+    with zipfile.ZipFile(
+        ZIP_FILES[cycle]
+    ) as archive:
+
+        members = archive.namelist()
+
+        for component, variables in components.items():
+
+            matches = [
+
+                member for member in members
+
+                if Path(member).name.upper()
+                == f'{component}.XPT'.upper()
+            ]
+
+            assert len(matches) == 1, (
+
+                f'Cannot uniquely locate {component}'
+            )
+
+            raw_bytes = archive.read(
+                matches[0]
+            )
+
+            pandas_raw = pd.read_sas(
+
+                io.BytesIO(raw_bytes),
+
+                format='xport'
+            )
+
+            # --------------------------------------------
+            # CORRECTED ENCODING HANDLING
+            # --------------------------------------------
+
+            with tempfile.TemporaryDirectory() as tmp:
+
+                xpt_path = (
+
+                    Path(tmp)
+
+                    / f'{component}.xpt'
+                )
+
+                xpt_path.write_bytes(raw_bytes)
+
+                readstat_raw, _ = read_xport_robust(
+
+                    xpt_path,
+
+                    component,
+
+                    cycle
+                )
+
+            # --------------------------------------------
+            # END OF ENCODING FIX
+            # --------------------------------------------
+
+            parquet_path = (
+
+                INDIVIDUAL_DIR
+
+                / cycle
+
+                / f'{component}.parquet'
+            )
+
+            assert parquet_path.exists()
+
+            processed = pd.read_parquet(
+                parquet_path
+            )
+
+            assert not pandas_raw[
+                'SEQN'
+            ].duplicated().any()
+
+            assert not readstat_raw[
+                'SEQN'
+            ].duplicated().any()
+
+            assert not processed[
+                'SEQN'
+            ].duplicated().any()
+
+            assert set(pandas_raw['SEQN']) == (
+
+                set(readstat_raw['SEQN'])
+            )
+
+            assert set(pandas_raw['SEQN']) == (
+
+                set(processed['SEQN'])
+            )
+
+            source_records.append({
+
+                'Cycle': cycle,
+
+                'Component': component,
+
+                'Original_ZIP':
+                    str(ZIP_FILES[cycle]),
+
+                'XPT_Member':
+                    matches[0],
+
+                'XPT_SHA256':
+
+                    hashlib.sha256(
+                        raw_bytes
+                    ).hexdigest(),
+
+                'Processed_SHA256':
+
+                    file_hash(parquet_path),
+
+                'Original_N':
+                    len(pandas_raw),
+
+                'Readstat_N':
+                    len(readstat_raw),
+
+                'Processed_N':
+                    len(processed)
+            })
+
+            for variable in variables:
+
+                assert variable in pandas_raw.columns, (
+                    f'{component}: {variable} missing'
+                )
+
+                assert variable in readstat_raw.columns
+
+                assert variable in processed.columns
+
+                comparison = (
+
+                    pandas_raw[
+
+                        ['SEQN', variable]
+
+                    ].rename(columns={
+
+                        variable: 'Pandas_XPT'
+                    })
+
+                    .merge(
+
+                        readstat_raw[
+
+                            ['SEQN', variable]
+
+                        ].rename(columns={
+
+                            variable: 'Readstat_XPT'
+                        }),
+
+                        on='SEQN',
+
+                        validate='one_to_one'
+                    )
+
+                    .merge(
+
+                        processed[
+
+                            ['SEQN', variable]
+
+                        ].rename(columns={
+
+                            variable: 'Processed_Value'
+                        }),
+
+                        on='SEQN',
+
+                        validate='one_to_one'
+                    )
+                )
+
+                p = comparison['Pandas_XPT']
+
+                r = comparison['Readstat_XPT']
+
+                s = comparison['Processed_Value']
+
+                near_zero = near_zero_mask(p)
+
+                processed_near_zero = (
+
+                    near_zero_mask(s)
+                )
+
+                confirmed_zero = (
+
+                    processed_near_zero
+
+                    & r.eq(0)
+                )
+
+                unresolved = (
+
+                    processed_near_zero
+
+                    & ~r.eq(0)
+                )
+
+                ordinary_positive = (
+
+                    p.ge(NEAR_ZERO_THRESHOLD)
+
+                    & r.ge(NEAR_ZERO_THRESHOLD)
+
+                    & np.isfinite(p)
+
+                    & np.isfinite(r)
+                )
+
+                ordinary_match = np.isclose(
+
+                    p[ordinary_positive],
+
+                    r[ordinary_positive],
+
+                    rtol=1e-10,
+
+                    atol=1e-12
+                )
+
+                processed_match = np.isclose(
+
+                    p.to_numpy(dtype=float),
+
+                    s.to_numpy(dtype=float),
+
+                    rtol=1e-10,
+
+                    atol=0,
+
+                    equal_nan=True
+                )
+
+                missingness_match = (
+
+                    p.isna().eq(r.isna())
+                )
+
+                reader_records.append({
+
+                    'Cycle': cycle,
+
+                    'Component': component,
+
+                    'Variable': variable,
+
+                    'N': len(comparison),
+
+                    'Pandas_Exact_Zero_N':
+                        int(p.eq(0).sum()),
+
+                    'Readstat_Exact_Zero_N':
+                        int(r.eq(0).sum()),
+
+                    'Processed_Exact_Zero_N':
+                        int(s.eq(0).sum()),
+
+                    'Pandas_Near_Zero_N':
+                        int(near_zero.sum()),
+
+                    'Processed_Near_Zero_N':
+                        int(processed_near_zero.sum()),
+
+                    'Confirmed_Zero_Artifacts_N':
+                        int(confirmed_zero.sum()),
+
+                    'Unresolved_Near_Zero_N':
+                        int(unresolved.sum()),
+
+                    'Pandas_Missing_N':
+                        int(p.isna().sum()),
+
+                    'Readstat_Missing_N':
+                        int(r.isna().sum()),
+
+                    'Missingness_Mismatch_N':
+                        int((~missingness_match).sum()),
+
+                    'Pandas_Processed_Mismatch_N':
+                        int((~processed_match).sum()),
+
+                    'Ordinary_Positive_Compared_N':
+                        int(ordinary_positive.sum()),
+
+                    'Ordinary_Positive_Mismatch_N':
+                        int((~ordinary_match).sum()),
+
+                    'Minimum_Pandas_Positive':
+                        minimum_or_nan(p[p.gt(0)]),
+
+                    'Minimum_Readstat_Positive':
+                        minimum_or_nan(r[r.gt(0)]),
+
+                    'Minimum_Processed_Positive':
+                        minimum_or_nan(s[s.gt(0)])
+                })
+
+                affected = comparison.loc[
+
+                    processed_near_zero
+
+                    | near_zero
+
+                ].copy()
+
+                affected['Cycle'] = cycle
+
+                affected['Component'] = component
+
+                affected['Variable'] = variable
+
+                affected['Confirmed_Zero_Artifact'] = (
+
+                    affected[
+                        'Readstat_XPT'
+                    ].eq(0)
+
+                    & near_zero_mask(
+
+                        affected['Processed_Value']
+                    )
+                )
+
+                affected_records.append(
+                    affected
+                )
+
+                print(
+
+                    f'{component}.{variable}: '
+
+                    f'Near-zero={processed_near_zero.sum():,}, '
+
+                    f'Confirmed zero={confirmed_zero.sum():,}, '
+
+                    f'Unresolved={unresolved.sum():,}'
+                )
+
+reader_df = pd.DataFrame(reader_records)
+
+source_df = pd.DataFrame(source_records)
+
+encoding_df = pd.DataFrame(encoding_records)
+
+affected_df = pd.concat(
+
+    affected_records,
+
+    ignore_index=True
+)
+
+assert encoding_df[
+    'Read_Successful'
+].all()
+
+reader_discrepancy_n = int(
+
+    reader_df[
+
+        [
+
+            'Ordinary_Positive_Mismatch_N',
+
+            'Missingness_Mismatch_N',
+
+            'Pandas_Processed_Mismatch_N'
+        ]
+
+    ].sum().sum()
+)
+
+print('\nORIGINAL XPT READER COMPARISON')
+
+display(reader_df)
+
+print('\nENCODING AUDIT')
+
+display(encoding_df)
+
+# ============================================================
+# 11. AUDIT ANALYTICAL COHORTS
+# ============================================================
+
+COHORT_FILES = {
+
+    '2015-2016':
+
+        COHORT_DIR / 'Development.parquet',
+
+    '2017-2020':
+
+        COHORT_DIR
+        / 'Validation_Calibration.parquet',
+
+    '2021-2023':
+
+        COHORT_DIR / 'Temporal_Test.parquet'
+}
+
+cohort_records = []
+
+cohort_affected_records = []
+
+cohort_hash_records = []
+
+for cycle, path in COHORT_FILES.items():
+
+    assert path.exists()
+
+    before_hash = file_hash(path)
+
+    cohort = pd.read_parquet(
+
+        path,
+
+        columns=[
+
+            'Participant_ID',
+
+            'MEC_Weight',
+
+            'Phlebotomy_Weight'
+        ]
+    )
+
+    assert not cohort[
+        'Participant_ID'
+    ].duplicated().any()
+
+    for weight in [
+
+        'MEC_Weight',
+
+        'Phlebotomy_Weight'
+    ]:
+
+        if cycle == '2015-2016':
+
+            component = 'DEMO_I'
+
+            variable = 'WTMEC2YR'
+
+        elif cycle == '2017-2020':
+
+            component = 'P_DEMO'
+
+            variable = 'WTMECPRP'
+
+        elif weight == 'MEC_Weight':
+
+            component = 'DEMO_L'
+
+            variable = 'WTMEC2YR'
+
+        else:
+
+            component = 'BIOPRO_L'
+
+            variable = 'WTPH2YR'
+
+        confirmed_ids = set(
+
+            affected_df.loc[
+
+                affected_df['Cycle'].eq(cycle)
+
+                & affected_df['Component'].eq(component)
+
+                & affected_df['Variable'].eq(variable)
+
+                & affected_df[
+                    'Confirmed_Zero_Artifact'
+                ],
+
+                'SEQN'
+            ]
+        )
+
+        w = pd.to_numeric(
+
+            cohort[weight],
+
+            errors='coerce'
+        )
+
+        original_eligible = (
+
+            positive_weight_mask(w)
+        )
+
+        near_zero = near_zero_mask(w)
+
+        confirmed = (
+
+            near_zero
+
+            & cohort['Participant_ID'].isin(
+                confirmed_ids
+            )
+        )
+
+        unresolved = (
+
+            near_zero
+
+            & ~confirmed
+        )
+
+        hypothetical_weights = w.copy()
+
+        hypothetical_weights.loc[
+            confirmed
+        ] = 0.0
+
+        corrected_eligible = (
+
+            positive_weight_mask(
+                hypothetical_weights
+            )
+        )
+
+        cohort_records.append({
+
+            'Cycle': cycle,
+
+            'Weight': weight,
+
+            'Cohort_N': len(cohort),
+
+            'Original_Eligible_N':
+                int(original_eligible.sum()),
+
+            'Near_Zero_N':
+                int(near_zero.sum()),
+
+            'Confirmed_Zero_Artifacts_N':
+                int(confirmed.sum()),
+
+            'Unresolved_Near_Zero_N':
+                int(unresolved.sum()),
+
+            'Hypothetical_Corrected_Eligible_N':
+                int(corrected_eligible.sum()),
+
+            'Eligibility_Change_N':
+
+                int(corrected_eligible.sum())
+
+                - int(original_eligible.sum()),
+
+            'Original_Sum_Weights':
+
+                float(
+                    w[original_eligible].sum()
+                ),
+
+            'Hypothetical_Corrected_Sum_Weights':
+
+                float(
+
+                    hypothetical_weights[
+                        corrected_eligible
+                    ].sum()
+                ),
+
+            'Original_Kish_ESS':
+                kish_ess(w),
+
+            'Hypothetical_Corrected_Kish_ESS':
+                kish_ess(hypothetical_weights),
+
+            'Original_File_Modified': False
+        })
+
+        affected_cohort = cohort.loc[
+
+            near_zero,
+
+            ['Participant_ID', weight]
+
+        ].copy()
+
+        affected_cohort = affected_cohort.rename(
+
+            columns={
+                weight: 'Original_Weight'
+            }
+        )
+
+        affected_cohort['Cycle'] = cycle
+
+        affected_cohort['Weight'] = weight
+
+        affected_cohort['Confirmed_Zero_Artifact'] = (
+
+            confirmed.loc[
+                affected_cohort.index
+            ].to_numpy()
+        )
+
+        cohort_affected_records.append(
+            affected_cohort
+        )
+
+    after_hash = file_hash(path)
+
+    assert before_hash == after_hash
+
+    cohort_hash_records.append({
+
+        'Cycle': cycle,
+
+        'File': str(path),
+
+        'Before_SHA256': before_hash,
+
+        'After_SHA256': after_hash,
+
+        'Unchanged': before_hash == after_hash
+    })
+
+cohort_audit_df = pd.DataFrame(
+    cohort_records
+)
+
+cohort_affected_df = pd.concat(
+
+    cohort_affected_records,
+
+    ignore_index=True
+)
+
+cohort_hash_df = pd.DataFrame(
+    cohort_hash_records
+)
+
+print('\nANALYTICAL COHORT WEIGHT AUDIT')
+
+display(cohort_audit_df)
+
+# ============================================================
+# 12. VERIFY BLOOD SAMPLE AVAILABILITY
+# ============================================================
+
+temporal_path = (
+
+    TEMPORAL_DIR
+
+    / 'Temporal_Test_Prepared.parquet'
+)
+
+assert file_hash(temporal_path) == (
+
+    checkpoint27a['Prepared_Cohort_SHA256']
+)
+
+BLOOD_FEATURES = [
+
+    'WBC',
+
+    'RBC',
+
+    'Hemoglobin',
+
+    'Hematocrit',
+
+    'MCV',
+
+    'Platelet_Count',
+
+    'RDW',
+
+    'HbA1c',
+
+    'HDL',
+
+    'Total_Cholesterol',
+
+    'Serum_Creatinine',
+
+    'BUN',
+
+    'Serum_Albumin',
+
+    'Uric_Acid',
+
+    'Sodium',
+
+    'Potassium',
+
+    'Chloride',
+
+    'Calcium',
+
+    'Phosphorus',
+
+    'Total_Protein',
+
+    'ALT',
+
+    'AST',
+
+    'ALP',
+
+    'hsCRP'
+]
+
+# Read only columns required for this diagnostic.
+# No outcome or prediction columns are loaded.
+
+temporal = pd.read_parquet(
+
+    temporal_path,
+
+    columns=[
+
+        'Participant_ID',
+
+        'MEC_Weight',
+
+        'Phlebotomy_Weight'
+
+    ] + BLOOD_FEATURES
+)
+
+assert len(temporal) == 5910
+
+assert not temporal[
+    'Participant_ID'
+].duplicated().any()
+
+near_zero_phleb = near_zero_mask(
+
+    temporal['Phlebotomy_Weight']
+)
+
+confirmed_temporal_ids = set(
+
+    cohort_affected_df.loc[
+
+        cohort_affected_df[
+            'Cycle'
+        ].eq('2021-2023')
+
+        & cohort_affected_df[
+            'Weight'
+        ].eq('Phlebotomy_Weight')
+
+        & cohort_affected_df[
+            'Confirmed_Zero_Artifact'
+        ],
+
+        'Participant_ID'
+    ]
+)
+
+confirmed_temporal = (
+
+    near_zero_phleb
+
+    & temporal['Participant_ID'].isin(
+
+        confirmed_temporal_ids
+    )
+)
+
+unresolved_temporal = (
+
+    near_zero_phleb
+
+    & ~confirmed_temporal
+)
+
+observed_blood_count = (
+
+    temporal[BLOOD_FEATURES]
+
+    .notna()
+
+    .sum(axis=1)
+)
+
+groups = {
+
+    'Confirmed_Zero_Artifact':
+
+        confirmed_temporal,
+
+    'Unresolved_Near_Zero':
+
+        unresolved_temporal,
+
+    'Ordinary_Positive_Weight':
+
+        np.isfinite(
+            temporal['Phlebotomy_Weight']
+        )
+
+        & temporal['Phlebotomy_Weight'].ge(
+
+            NEAR_ZERO_THRESHOLD
+        ),
+
+    'Exact_Zero_Weight':
+
+        temporal['Phlebotomy_Weight'].eq(0),
+
+    'Missing_Weight':
+
+        temporal['Phlebotomy_Weight'].isna()
+}
+
+blood_records = []
+
+blood_feature_records = []
+
+for group_name, mask in groups.items():
+
+    n = int(mask.sum())
+
+    counts = observed_blood_count.loc[mask]
+
+    blood_records.append({
+
+        'Weight_Group': group_name,
+
+        'N': n,
+
+        'All_Blood_Features_Missing_N':
+            int(counts.eq(0).sum()),
+
+        'At_Least_One_Blood_Feature_N':
+            int(counts.gt(0).sum()),
+
+        'All_Blood_Features_Observed_N':
+
+            int(
+
+                counts.eq(
+                    len(BLOOD_FEATURES)
+                ).sum()
+            ),
+
+        'Mean_Observed_Blood_Features':
+
+            float(counts.mean())
+
+            if n > 0 else np.nan
+    })
+
+    for feature in BLOOD_FEATURES:
+
+        observed_n = int(
+
+            temporal.loc[mask, feature]
+
+            .notna()
+
+            .sum()
+        )
+
+        blood_feature_records.append({
+
+            'Weight_Group': group_name,
+
+            'Feature': feature,
+
+            'Group_N': n,
+
+            'Observed_N': observed_n,
+
+            'Missing_N': n - observed_n,
+
+            'Missing_Percent':
+
+                100 * (n - observed_n) / n
+
+                if n > 0 else np.nan
+        })
+
+blood_availability_df = pd.DataFrame(
+    blood_records
+)
+
+blood_feature_df = pd.DataFrame(
+    blood_feature_records
+)
+
+print('\nBLOOD SAMPLE AVAILABILITY')
+
+display(blood_availability_df)
+
+# ============================================================
+# 13. HYPOTHETICAL MODEL ELIGIBILITY
+# ============================================================
+
+model_weight_mapping = {
+
+    'M1': 'MEC_Weight',
+
+    'M2': 'Phlebotomy_Weight',
+
+    'M3': 'Phlebotomy_Weight',
+
+    'M4': 'Phlebotomy_Weight',
+
+    'M6': 'Phlebotomy_Weight'
+}
+
+eligibility_records = []
+
+for model_id, weight in model_weight_mapping.items():
+
+    confirmed_ids = set(
+
+        cohort_affected_df.loc[
+
+            cohort_affected_df[
+                'Cycle'
+            ].eq('2021-2023')
+
+            & cohort_affected_df[
+                'Weight'
+            ].eq(weight)
+
+            & cohort_affected_df[
+                'Confirmed_Zero_Artifact'
+            ],
+
+            'Participant_ID'
+        ]
+    )
+
+    original_weight = temporal[weight].copy()
+
+    confirmed = (
+
+        near_zero_mask(original_weight)
+
+        & temporal['Participant_ID'].isin(
+            confirmed_ids
+        )
+    )
+
+    hypothetical_weight = original_weight.copy()
+
+    hypothetical_weight.loc[confirmed] = 0.0
+
+    old_mask = positive_weight_mask(
+
+        original_weight
+    )
+
+    new_mask = positive_weight_mask(
+
+        hypothetical_weight
+    )
+
+    eligibility_records.append({
+
+        'Model_ID': model_id,
+
+        'Applicable_Weight': weight,
+
+        'Unweighted_Evaluation_N':
+            len(temporal),
+
+        'Original_Weighted_Eligible_N':
+            int(old_mask.sum()),
+
+        'Hypothetical_Weighted_Eligible_N':
+            int(new_mask.sum()),
+
+        'Confirmed_Exclusions_N':
+            int(confirmed.sum()),
+
+        'Original_Kish_ESS':
+            kish_ess(original_weight),
+
+        'Hypothetical_Kish_ESS':
+            kish_ess(hypothetical_weight),
+
+        'Actual_Correction_Applied': False
+    })
+
+eligibility_df = pd.DataFrame(
+    eligibility_records
+)
+
+print('\nHYPOTHETICAL MODEL ELIGIBILITY')
+
+display(eligibility_df)
+
+# ============================================================
+# 14. SENSITIVITY TO NEAR-ZERO THRESHOLD
+# ============================================================
+
+threshold_records = []
+
+for threshold in [
+
+    1e-90,
+
+    1e-80,
+
+    1e-78,
+
+    1e-70,
+
+    1e-50,
+
+    1e-30,
+
+    1e-15,
+
+    1e-10,
+
+    1e-6
+]:
+
+    for weight in [
+
+        'MEC_Weight',
+
+        'Phlebotomy_Weight'
+    ]:
+
+        w = temporal[weight]
+
+        flagged = (
+
+            np.isfinite(w)
+
+            & w.gt(0)
+
+            & w.lt(threshold)
+        )
+
+        threshold_records.append({
+
+            'Threshold': threshold,
+
+            'Weight': weight,
+
+            'Flagged_N':
+                int(flagged.sum()),
+
+            'Flagged_Sum_Weights':
+
+                float(w[flagged].sum())
+        })
+
+threshold_df = pd.DataFrame(
+    threshold_records
+)
+
+print('\nTHRESHOLD SENSITIVITY')
+
+display(threshold_df)
+
+# ============================================================
+# 15. CHECK WHETHER EARLIER ANALYSES ARE AFFECTED
+# ============================================================
+
+historical_audit = cohort_audit_df.loc[
+
+    cohort_audit_df['Cycle'].isin([
+
+        '2015-2016',
+
+        '2017-2020'
+    ])
+].copy()
+
+historical_confirmed = int(
+
+    historical_audit[
+        'Confirmed_Zero_Artifacts_N'
+    ].sum()
+)
+
+historical_unresolved = int(
+
+    historical_audit[
+        'Unresolved_Near_Zero_N'
+    ].sum()
+)
+
+temporal_confirmed = int(
+
+    cohort_audit_df.loc[
+
+        cohort_audit_df['Cycle'].eq('2021-2023'),
+
+        'Confirmed_Zero_Artifacts_N'
+    ].sum()
+)
+
+temporal_unresolved = int(
+
+    cohort_audit_df.loc[
+
+        cohort_audit_df['Cycle'].eq('2021-2023'),
+
+        'Unresolved_Near_Zero_N'
+    ].sum()
+)
+
+if reader_discrepancy_n > 0:
+
+    recommendation = (
+
+        'Additional reader discrepancies detected. '
+        'Review numerical and missingness differences '
+        'before approving any weight correction.'
+    )
+
+elif historical_confirmed > 0:
+
+    recommendation = (
+
+        'Historical analytical weights contain '
+        'confirmed zero artifacts. Review affected '
+        'weighted analyses before proceeding.'
+    )
+
+elif historical_unresolved > 0:
+
+    recommendation = (
+
+        'Unresolved historical near-zero weights '
+        'require further investigation.'
+    )
+
+elif temporal_unresolved > 0:
+
+    recommendation = (
+
+        'Unresolved temporal near-zero weights '
+        'require further investigation.'
+    )
+
+elif temporal_confirmed > 0:
+
+    recommendation = (
+
+        'Confirmed temporal zero artifacts. '
+        'Prepare a documented eligibility correction '
+        'before Cell 27B.'
+    )
+
+else:
+
+    recommendation = (
+
+        'No confirmed near-zero artifacts in '
+        'the analytical cohorts.'
+    )
+
+# ============================================================
+# 16. REVERIFY ORIGINAL ARTIFACTS
+# ============================================================
+
+for record in manifest['Artifacts']:
+
+    path = Path(record['Path'])
+
+    if not path.is_absolute():
+
+        path = BASE_DIR / path
+
+    assert file_hash(path) == record['SHA256']
+
+assert file_hash(temporal_path) == (
+
+    checkpoint27a['Prepared_Cohort_SHA256']
+)
+
+assert file_hash(protocol_path) == (
+
+    checkpoint26['Protocol_SHA256']
+)
+
+assert file_hash(manifest_path) == (
+
+    checkpoint26['Manifest_SHA256']
+)
+
+assert cohort_hash_df['Unchanged'].all()
+
+print('[OK] All original artifacts remain unchanged.')
+
+# ============================================================
+# 17. SUMMARY
+# ============================================================
+
+encoding_fallback_n = int(
+
+    encoding_df[
+        'Previous_Failed_Attempts'
+    ].gt(0).sum()
+)
+
+summary_df = pd.DataFrame([
+
+    ('Version', VERSION),
+
+    ('Cycles_Inspected', 3),
+
+    ('Weight_Component_Combinations',
+     len(reader_df)),
+
+    ('Original_XPT_Files_Inspected',
+     len(source_df)),
+
+    ('Frozen_Artifacts_Verified',
+     len(integrity_df)),
+
+    ('Encoding_Fallbacks',
+     encoding_fallback_n),
+
+    ('All_XPT_Reads_Successful',
+     bool(encoding_df['Read_Successful'].all())),
+
+    ('Additional_Reader_Discrepancies',
+     reader_discrepancy_n),
+
+    ('Diagnostic_Near_Zero_Threshold',
+     NEAR_ZERO_THRESHOLD),
+
+    ('Synthetic_Zero_Read_By_Pandas',
+
+     float(
+
+         zero_test_df.loc[
+             0, 'Pandas_Value'
+         ]
+     )),
+
+    ('Synthetic_Zero_Read_By_Pyreadstat',
+
+     float(
+
+         zero_test_df.loc[
+             0, 'Pyreadstat_Value'
+         ]
+     )),
+
+    ('Historical_Confirmed_Zero_Weight_Entries',
+     historical_confirmed),
+
+    ('Historical_Unresolved_Weight_Entries',
+     historical_unresolved),
+
+    ('Temporal_Confirmed_Zero_Weight_Entries',
+     temporal_confirmed),
+
+    ('Temporal_Unresolved_Weight_Entries',
+     temporal_unresolved),
+
+    ('Temporal_Confirmed_Phlebotomy_Zero_N',
+     int(confirmed_temporal.sum())),
+
+    ('Temporal_Unweighted_N',
+     len(temporal)),
+
+    ('Original_Data_Modified', False),
+
+    ('Models_Retrained', False),
+
+    ('Calibrators_Refitted', False),
+
+    ('Conformal_Thresholds_Refitted', False),
+
+    ('Predictive_Performance_Evaluated', False),
+
+    ('Cell27B_Authorized', False),
+
+    ('Recommendation', recommendation)
+
+], columns=['Item', 'Result'])
+
+# ============================================================
+# 18. METHODOLOGICAL NOTES
+# ============================================================
+
+notes_df = pd.DataFrame([
+
+    (
+
+        'Character encoding',
+
+        'UTF-8, Windows-1252 and ISO-8859-1 '
+        'are attempted sequentially when reading '
+        'original XPT files. Encoding decisions '
+        'are recorded for reproducibility.'
+    ),
+
+    (
+
+        'Near-zero threshold',
+
+        'Used for diagnostic flagging only; '
+        'not an automatic exclusion criterion.'
+    ),
+
+    (
+
+        'Independent reader',
+
+        'Original SAS XPT files are compared '
+        'using pandas and pyreadstat.'
+    ),
+
+    (
+
+        'Confirmed artifact',
+
+        'A processed near-zero positive weight '
+        'corresponds to an exact zero read '
+        'from the original XPT by pyreadstat.'
+    ),
+
+    (
+
+        'Unresolved values',
+
+        'Near-zero values not confirmed as zero '
+        'are retained for further review.'
+    ),
+
+    (
+
+        'Additional discrepancies',
+
+        'Ordinary positive numerical values, '
+        'missingness patterns and processed '
+        'values are compared across readers.'
+    ),
+
+    (
+
+        'Weighted eligibility',
+
+        'Participants with confirmed zero survey '
+        'weights would be excluded from the '
+        'applicable weighted analytical domain.'
+    ),
+
+    (
+
+        'Unweighted evaluation',
+
+        'Zero survey weights do not automatically '
+        'exclude participants from unweighted '
+        'predictive evaluation.'
+    ),
+
+    (
+
+        'Effective sample size',
+
+        'A near-zero weight may affect eligibility '
+        'counts while having negligible impact '
+        'on the sum of weights and Kish ESS.'
+    ),
+
+    (
+
+        'Historical analyses',
+
+        'All three cycles are inspected to identify '
+        'possible effects on previously completed '
+        'survey-weighted analyses.'
+    ),
+
+    (
+
+        'Weight entry counts',
+
+        'Historical and temporal summary totals '
+        'count weight entries, not necessarily '
+        'unique participants.'
+    ),
+
+    (
+
+        'Protocol integrity',
+
+        'No frozen models, datasets, calibrators, '
+        'or conformal thresholds are modified.'
+    ),
+
+    (
+
+        'Independent temporal evaluation',
+
+        'No model predictions or predictive '
+        'performance metrics are generated.'
+    ),
+
+    (
+
+        'Temporal diagnostic access',
+
+        'Only identifiers, weights and laboratory '
+        'predictor availability are inspected '
+        'during the temporal cohort diagnostic.'
+    )
+
+], columns=[
+
+    'Topic',
+
+    'Methodological_Note'
+])
+
+# ============================================================
+# 19. SAVE EXCEL AND CSV REPORTS
+# ============================================================
+
+reports = {
+
+    'Summary':
+        summary_df,
+
+    'Synthetic_Zero_Test':
+        zero_test_df,
+
+    'XPT_Reader_Comparison':
+        reader_df,
+
+    'Original_XPT_Sources':
+        source_df,
+
+    'Encoding_Audit':
+        encoding_df,
+
+    'Near_Zero_Original_Records':
+        affected_df,
+
+    'Analytical_Cohort_Audit':
+        cohort_audit_df,
+
+    'Affected_Cohort_Participants':
+        cohort_affected_df,
+
+    'Historical_Weight_Audit':
+        historical_audit,
+
+    'Blood_Sample_Availability':
+        blood_availability_df,
+
+    'Blood_Feature_Availability':
+        blood_feature_df,
+
+    'Hypothetical_Eligibility':
+        eligibility_df,
+
+    'Threshold_Sensitivity':
+        threshold_df,
+
+    'Cohort_Integrity':
+        cohort_hash_df,
+
+    'Frozen_Artifact_Audit':
+        integrity_df,
+
+    'Methodological_Notes':
+        notes_df
+}
+
+report_path = (
+
+    REPORT_DIR
+
+    / '27A1_Near_Zero_Weight_Verification.xlsx'
+)
+
+temporary_report = (
+
+    REPORT_DIR
+
+    / '27A1_Near_Zero_Weight_Verification.tmp.xlsx'
+)
+
+with pd.ExcelWriter(
+
+    temporary_report,
+
+    engine='openpyxl'
+
+) as writer:
+
+    for sheet_name, frame in reports.items():
+
+        frame.to_excel(
+
+            writer,
+
+            sheet_name=sheet_name,
+
+            index=False
+        )
+
+        worksheet = writer.sheets[sheet_name]
+
+        worksheet.freeze_panes = 'A2'
+
+        worksheet.auto_filter.ref = (
+
+            worksheet.dimensions
+        )
+
+        frame.to_csv(
+
+            REPORT_DIR
+
+            / f'Cell27A1_{sheet_name}.csv',
+
+            index=False
+        )
+
+        print(
+
+            f'[SAVED] {sheet_name}: '
+
+            f'{len(frame):,} records'
+        )
+
+os.replace(
+
+    temporary_report,
+
+    report_path
+)
+
+# ============================================================
+# 20. SAVE DIAGNOSTIC ARTIFACTS
+# ============================================================
+
+affected_path = (
+
+    REPORT_DIR
+
+    / 'Near_Zero_Weight_Records.parquet'
+)
+
+affected_df.to_parquet(
+
+    affected_path,
+
+    index=False
+)
+
+cohort_affected_path = (
+
+    REPORT_DIR
+
+    / 'Affected_Analytical_Participants.parquet'
+)
+
+cohort_affected_df.to_parquet(
+
+    cohort_affected_path,
+
+    index=False
+)
+
+encoding_path = (
+
+    REPORT_DIR
+
+    / 'Encoding_Audit.csv'
+)
+
+encoding_df.to_csv(
+
+    encoding_path,
+
+    index=False
+)
+
+# ============================================================
+# 21. SAVE CHECKPOINT
+# ============================================================
+
+checkpoint = {
+
+    'Stage':
+
+        'Cell_27A1_Near_Zero_Weight_Verification',
+
+    'Version': VERSION,
+
+    'Execution_Date_UTC': utc_now(),
+
+    'Status': 'Completed_Pending_Review',
+
+    'Cycles_Inspected': 3,
+
+    'Frozen_Artifacts_Verified':
+        len(integrity_df),
+
+    'All_Integrity_Checks_Passed': True,
+
+    'All_XPT_Reads_Successful':
+
+        bool(
+            encoding_df['Read_Successful'].all()
+        ),
+
+    'Encoding_Fallbacks':
+        encoding_fallback_n,
+
+    'Additional_Reader_Discrepancies':
+        reader_discrepancy_n,
+
+    'Near_Zero_Threshold':
+        NEAR_ZERO_THRESHOLD,
+
+    'Historical_Confirmed_Zero_Weight_Entries':
+        historical_confirmed,
+
+    'Historical_Unresolved_Weight_Entries':
+        historical_unresolved,
+
+    'Temporal_Confirmed_Zero_Weight_Entries':
+        temporal_confirmed,
+
+    'Temporal_Unresolved_Weight_Entries':
+        temporal_unresolved,
+
+    'Temporal_Confirmed_Phlebotomy_Zero_N':
+        int(confirmed_temporal.sum()),
+
+    'Historical_Review_Required':
+
+        bool(
+
+            historical_confirmed > 0
+
+            or historical_unresolved > 0
+
+            or reader_discrepancy_n > 0
+        ),
+
+    'Original_Data_Modified': False,
+
+    'Weight_Correction_Applied': False,
+
+    'Base_Models_Retrained': False,
+
+    'Calibrators_Refitted': False,
+
+    'Conformal_Thresholds_Refitted': False,
+
+    'Final_Protocol_Locked': True,
+
+    'Temporal_Test_Loaded': True,
+
+    'Model_Predictions_Generated': False,
+
+    'Predictive_Performance_Evaluated': False,
+
+    'Independent_Performance_Evaluated': False,
+
+    'Cell27B_Authorized': False,
+
+    'Report_Path':
+
+        str(report_path.relative_to(BASE_DIR)),
+
+    'Report_SHA256':
+        file_hash(report_path),
+
+    'Affected_Records_SHA256':
+        file_hash(affected_path),
+
+    'Affected_Cohort_SHA256':
+        file_hash(cohort_affected_path),
+
+    'Encoding_Audit_SHA256':
+        file_hash(encoding_path),
+
+    'Final_Protocol_SHA256':
+        file_hash(protocol_path),
+
+    'Excel_Worksheets':
+        len(reports),
+
+    'Recommendation':
+        recommendation,
+
+    'Execution_Minutes':
+
+        float(
+
+            (time.time() - START_TIME) / 60
+        )
+}
+
+checkpoint_path = (
+
+    CHECKPOINT_DIR
+
+    / 'Cell_27A1_Checkpoint.json'
+)
+
+save_json(
+
+    checkpoint,
+
+    checkpoint_path
+)
+
+# ============================================================
+# 22. FINAL INTEGRITY VERIFICATION
+# ============================================================
+
+saved_checkpoint = load_json(
+    checkpoint_path
+)
+
+assert saved_checkpoint[
+    'Report_SHA256'
+] == file_hash(report_path)
+
+assert saved_checkpoint[
+    'Affected_Records_SHA256'
+] == file_hash(affected_path)
+
+assert saved_checkpoint[
+    'Affected_Cohort_SHA256'
+] == file_hash(cohort_affected_path)
+
+assert saved_checkpoint[
+    'Encoding_Audit_SHA256'
+] == file_hash(encoding_path)
+
+assert saved_checkpoint[
+    'Predictive_Performance_Evaluated'
+] is False
+
+assert saved_checkpoint[
+    'Weight_Correction_Applied'
+] is False
+
+assert saved_checkpoint[
+    'Cell27B_Authorized'
+] is False
+
+print('[OK] Saved checkpoint verified.')
+
+# ============================================================
+# 23. DISPLAY FINAL RESULTS
+# ============================================================
+
+print('\n' + '=' * 75)
+
+print('CELL 27A.1 — COMPLETED')
+
+print('VERSION:', VERSION)
+
+print('=' * 75)
+
+display(summary_df)
+
+print('\nENCODING AUDIT')
+
+display(encoding_df)
+
+print('\nSYNTHETIC ZERO VERIFICATION')
+
+display(zero_test_df)
+
+print('\nANALYTICAL COHORT AUDIT')
+
+display(cohort_audit_df)
+
+print('\nBLOOD SAMPLE AVAILABILITY')
+
+display(blood_availability_df)
+
+print('\nHYPOTHETICAL MODEL ELIGIBILITY')
+
+display(eligibility_df)
+
+print('\nRECOMMENDATION')
+
+print(recommendation)
+
+print('\nSAVED REPORT')
+
+print(report_path)
+
+print('\nCHECKPOINT')
+
+print(checkpoint_path)
+
+print('\n' + '=' * 75)
+
+print('ALL ORIGINAL ARTIFACTS PRESERVED')
+
+print('NO WEIGHT CORRECTIONS APPLIED')
+
+print('NO MODEL PREDICTIONS GENERATED')
+
+print('NO PREDICTIVE PERFORMANCE EVALUATED')
+
+print('CELL 27B PENDING REVIEW')
+
+print('=' * 75)
+
+print(
+
+    'Execution time (minutes):',
+
+    round(
+
+        (time.time() - START_TIME) / 60,
+
+        3
+    )
+)

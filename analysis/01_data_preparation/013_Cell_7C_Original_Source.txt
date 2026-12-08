@@ -1,0 +1,339 @@
+# ============================================================
+# Cell 7C: Laboratory Harmonization Review
+# ============================================================
+
+import pandas as pd
+import json
+import re
+
+from pathlib import Path
+from datetime import datetime
+from IPython.display import display
+
+BASE_DIR = Path('/content/drive/MyDrive/NHANES_Research')
+
+HARMONIZATION_DIR = (
+    BASE_DIR / '07_Results' / 'Data_Harmonization'
+)
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+# ------------------------------------------------------------
+# 1. Load existing documentation
+# ------------------------------------------------------------
+
+master_df = pd.read_csv(
+    HARMONIZATION_DIR / 'Master_Dictionary.csv'
+)
+
+notes_df = pd.read_csv(
+    HARMONIZATION_DIR / 'Official_Analytic_Notes.csv'
+)
+
+# ------------------------------------------------------------
+# 2. Identify laboratory components
+# ------------------------------------------------------------
+
+laboratory_components = [
+
+    'BIOPRO',
+    'CBC',
+    'GHB',
+    'HDL',
+    'TCHOL',
+    'HSCRP',
+    'ALB_CR'
+
+]
+
+def identify_component(dataset):
+
+    dataset = str(dataset)
+
+    dataset = re.sub(r'^P_', '', dataset)
+    dataset = re.sub(r'_[IL]$', '', dataset)
+
+    return dataset
+
+notes_df['Component'] = (
+    notes_df['Dataset'].apply(identify_component)
+)
+
+laboratory_notes = notes_df.loc[
+    notes_df['Component'].isin(laboratory_components)
+].copy()
+
+# ------------------------------------------------------------
+# 3. Extract complete analytic notes
+# ------------------------------------------------------------
+
+analytic_notes = laboratory_notes.loc[
+    laboratory_notes['Section'].str.contains(
+        'analytic notes',
+        case=False,
+        na=False
+    )
+].copy()
+
+# ------------------------------------------------------------
+# 4. Flag relevant methodological issues
+# ------------------------------------------------------------
+
+review_patterns = {
+
+    'Regression_Equation':
+        r'regression equation|Deming regression',
+
+    'Forward_Equation':
+        r'forward equation|forward regression',
+
+    'Backward_Equation':
+        r'backward[s]? equation|backward regression',
+
+    'Instrument_Change':
+        r'instrument change|analyzer change|method change',
+
+    'Bridging_Study':
+        r'bridging stud|method validation',
+
+    'No_Correction':
+        r'no correction|no statistical adjustment|'
+        r'no adjustment|adjustment is not',
+
+    'Detection_Limit':
+        r'lower limit of detection|LLOD',
+
+    'Phlebotomy_Weight':
+        r'WTPH2YR|phlebotomy weight',
+
+    'Comparability':
+        r'comparab|harmoniz'
+
+}
+
+for name, pattern in review_patterns.items():
+
+    analytic_notes[name] = (
+        analytic_notes['Documentation']
+        .fillna('')
+        .str.contains(
+            pattern,
+            case=False,
+            regex=True
+        )
+    )
+
+# ------------------------------------------------------------
+# 5. Build laboratory review summary
+# ------------------------------------------------------------
+
+summary_columns = [
+
+    'Cycle',
+    'Dataset',
+    'Component'
+
+] + list(review_patterns.keys())
+
+review_summary = (
+    analytic_notes[summary_columns]
+    .sort_values(['Component', 'Cycle'])
+    .reset_index(drop=True)
+)
+
+# ------------------------------------------------------------
+# 6. Extract laboratory feature mappings
+# ------------------------------------------------------------
+
+laboratory_features = master_df.loc[
+    master_df['Feature_Group'].isin(['B', 'C'])
+].copy()
+
+laboratory_features = laboratory_features[[
+    'Cycle',
+    'Harmonized_Name',
+    'Original_Variable',
+    'Merged_Variable',
+    'Source_Dataset',
+    'Unit',
+    'Official_Label',
+    'Source_URL'
+]]
+
+# Do not automatically approve correction equations.
+
+laboratory_features['Correction_Status'] = (
+    'Pending_Manual_Review'
+)
+
+laboratory_features['Correction_Intercept'] = None
+laboratory_features['Correction_Slope'] = None
+laboratory_features['Reference_Cycle'] = None
+laboratory_features['Correction_Justification'] = None
+
+# ------------------------------------------------------------
+# 7. Save complete analytic notes as text
+# ------------------------------------------------------------
+
+LAB_REVIEW_DIR = (
+    HARMONIZATION_DIR / 'Laboratory_Review'
+)
+
+LAB_REVIEW_DIR.mkdir(
+    parents=True,
+    exist_ok=True
+)
+
+for component in laboratory_components:
+
+    component_notes = laboratory_notes.loc[
+        laboratory_notes['Component'] == component
+    ]
+
+    text_parts = []
+
+    for _, row in component_notes.iterrows():
+
+        text_parts.append(
+
+            f"\n{'=' * 70}\n"
+            f"Cycle: {row['Cycle']}\n"
+            f"Dataset: {row['Dataset']}\n"
+            f"Section: {row['Section']}\n"
+            f"Source: {row['Source_URL']}\n"
+            f"{'=' * 70}\n"
+            f"{row['Documentation']}\n"
+
+        )
+
+    output_path = (
+        LAB_REVIEW_DIR /
+        f'{component}_Official_Notes.txt'
+    )
+
+    output_path.write_text(
+        '\n'.join(text_parts),
+        encoding='utf-8'
+    )
+
+# ------------------------------------------------------------
+# 8. Save review reports
+# ------------------------------------------------------------
+
+reports = {
+
+    'Laboratory_Review_Summary': review_summary,
+
+    'Laboratory_Feature_Mappings': laboratory_features,
+
+    'Laboratory_Analytic_Notes': analytic_notes,
+
+    'Complete_Laboratory_Notes': laboratory_notes
+
+}
+
+report_path = (
+    HARMONIZATION_DIR /
+    '07C_Laboratory_Harmonization_Review.xlsx'
+)
+
+with pd.ExcelWriter(
+    report_path,
+    engine='openpyxl'
+) as writer:
+
+    for name, df in reports.items():
+
+        df.to_csv(
+            HARMONIZATION_DIR / f'{name}.csv',
+            index=False
+        )
+
+        excel_df = df.copy()
+
+        for col in excel_df.select_dtypes(
+            include='object'
+        ).columns:
+
+            excel_df[col] = excel_df[col].map(
+                lambda x: x[:32000]
+                if isinstance(x, str)
+                else x
+            )
+
+        excel_df.to_excel(
+            writer,
+            sheet_name=name,
+            index=False
+        )
+
+# ------------------------------------------------------------
+# 9. Save checkpoint
+# ------------------------------------------------------------
+
+checkpoint = {
+
+    'Stage': 'Cell_7C_Laboratory_Harmonization_Review',
+
+    'Status': 'Documentation_Prepared',
+
+    'Execution_Date': datetime.now().isoformat(),
+
+    'Laboratory_Components':
+        len(laboratory_components),
+
+    'Laboratory_Features':
+        laboratory_features['Harmonized_Name'].nunique(),
+
+    'Laboratory_Feature_Mappings':
+        len(laboratory_features),
+
+    'Analytic_Notes':
+        len(analytic_notes),
+
+    'Regression_Equation_Flags':
+        int(analytic_notes['Regression_Equation'].sum()),
+
+    'Correction_Equations_Approved': False,
+
+    'Participant_Data_Modified': False
+
+}
+
+with open(
+    CHECKPOINT_DIR / 'Cell_7C_Checkpoint.json',
+    'w'
+) as f:
+
+    json.dump(checkpoint, f, indent=4)
+
+# ------------------------------------------------------------
+# 10. Display results
+# ------------------------------------------------------------
+
+print("=" * 70)
+print("LABORATORY HARMONIZATION REVIEW")
+print("=" * 70)
+
+for key, value in checkpoint.items():
+    print(f"{key}: {value}")
+
+print("\nLABORATORY REVIEW SUMMARY")
+
+display(review_summary)
+
+print("\nLABORATORY FEATURES")
+
+display(
+    laboratory_features[
+        [
+            'Harmonized_Name',
+            'Original_Variable',
+            'Unit'
+        ]
+    ].drop_duplicates()
+)
+
+print(f"\n[OK] Report saved to:\n{report_path}")
+
+print("\nCell 7C completed.")

@@ -1,0 +1,4443 @@
+
+# ============================================================
+# CELL 29 — EXTENDED DEMOGRAPHIC EQUITY ANALYSIS
+# Version: 29.1.0
+#
+# Post-hoc analysis of frozen temporal predictions
+# No model retraining
+# No probability recalibration
+# No conformal threshold refitting
+# No subgroup-specific threshold optimization
+# ============================================================
+
+from google.colab import drive
+drive.mount('/content/drive')
+
+import json
+import hashlib
+from pathlib import Path
+from datetime import datetime, timezone
+from itertools import combinations
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from scipy.stats import rankdata
+from sklearn.metrics import roc_auc_score
+from tqdm.auto import tqdm
+
+from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.utils import get_column_letter
+
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
+
+VERSION = "29.1.0"
+
+BASE = Path("/content/drive/MyDrive/NHANES_Research")
+
+CHECKPOINT_DIR = BASE / "09_Checkpoints"
+
+OUTPUT_DIR = (
+    BASE / "07_Results" / "Temporal_Validation"
+    / "29_Extended_Demographic_Equity"
+)
+
+FIGURE_DIR = (
+    BASE / "08_Figures" / "Temporal_Validation"
+    / "29_Extended_Demographic_Equity"
+)
+
+ARTIFACT_DIR = OUTPUT_DIR / "Analytical_Artifacts"
+
+INFERENCE_DIR = (
+    BASE / "07_Results" / "Temporal_Validation"
+    / "27H_Statistical_Inference"
+)
+
+for directory in [
+    OUTPUT_DIR,
+    FIGURE_DIR,
+    ARTIFACT_DIR
+]:
+    directory.mkdir(parents=True, exist_ok=True)
+
+PRIMARY_MODELS = ["M2", "M4"]
+
+SCENARIOS = [
+    "Unweighted_Calibration",
+    "Weighted_Calibration"
+]
+
+PRIMARY_SCENARIO = "Unweighted_Calibration"
+
+METHODS = ["Marginal", "Mondrian"]
+
+ALPHA = 0.10
+
+CLINICAL_THRESHOLD = 0.10
+
+N_BOOTSTRAP = 2000
+
+MIN_N = 100
+MIN_POSITIVE = 20
+MIN_NEGATIVE = 20
+
+MIN_ESS = 50
+MIN_CLASS_ESS = 30
+
+MIN_VALID_FRACTION = 0.95
+
+TOL = 1e-10
+
+GROUPINGS = [
+    "Age_Group",
+    "Sex_Group",
+    "Race_Ethnicity_Group"
+]
+
+GROUP_ORDER = {
+    "Age_Group": [
+        "20-39",
+        "40-59",
+        "60+"
+    ],
+    "Sex_Group": [
+        "Male",
+        "Female"
+    ],
+    "Race_Ethnicity_Group": [
+        "Mexican American",
+        "Other Hispanic",
+        "Non-Hispanic White",
+        "Non-Hispanic Black",
+        "Non-Hispanic Asian",
+        "Other or Multiracial"
+    ]
+}
+
+COLORS = {
+    "Marginal": "#E69F00",
+    "Mondrian": "#009E73",
+    "Probability": "#336699"
+}
+
+plt.rcParams.update({
+    "font.family": "DejaVu Sans",
+    "font.size": 11,
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "figure.dpi": 120,
+    "savefig.dpi": 600
+})
+
+checks = []
+figure_paths = []
+
+group_records = []
+performance_records = []
+distribution_records = []
+threshold_records = []
+decomposition_records = []
+bootstrap_records = []
+disparity_records = []
+pairwise_records = []
+calibration_records = []
+reproduction_records = []
+
+group_masks = {}
+point_store = {}
+boot_store = {}
+cdf_records = []
+
+print("=" * 80)
+print("CELL 29 — EXTENDED DEMOGRAPHIC EQUITY ANALYSIS")
+print("=" * 80)
+
+# ============================================================
+# 2. HELPER FUNCTIONS
+# ============================================================
+
+def check(name, condition, details="", critical=True):
+
+    status = "PASS" if bool(condition) else "FAIL"
+
+    checks.append({
+        "Check": name,
+        "Status": status,
+        "Critical": critical,
+        "Details": str(details)
+    })
+
+    print(f"[{status}] {name}")
+
+    if critical and not condition:
+
+        raise RuntimeError(
+            f"{name}: {details}"
+        )
+
+
+def sha256_file(path):
+
+    h = hashlib.sha256()
+
+    with open(path, "rb") as f:
+
+        for chunk in iter(
+            lambda: f.read(1024 * 1024),
+            b""
+        ):
+
+            h.update(chunk)
+
+    return h.hexdigest()
+
+
+def load_json(path):
+
+    with open(path, "r", encoding="utf-8") as f:
+
+        return json.load(f)
+
+
+def resolve_path(path):
+
+    path = Path(str(path))
+
+    return (
+        path if path.is_absolute()
+        else BASE / path
+    )
+
+
+def load_checkpoint(cell):
+
+    return load_json(
+        CHECKPOINT_DIR /
+        f"Cell_{cell}_Checkpoint.json"
+    )
+
+
+def verified_file(path, expected_hash=None):
+
+    path = resolve_path(path)
+
+    check(
+        f"Input exists: {path.name}",
+        path.exists(),
+        str(path)
+    )
+
+    if expected_hash:
+
+        check(
+            f"SHA256 verified: {path.name}",
+            sha256_file(path) == expected_hash
+        )
+
+    return path
+
+
+def normalize(value):
+
+    return "".join(
+        c for c in str(value).lower()
+        if c.isalnum()
+    )
+
+
+def find_column(df, candidates):
+
+    lookup = {
+        normalize(c): c
+        for c in df.columns
+    }
+
+    for candidate in candidates:
+
+        if normalize(candidate) in lookup:
+
+            return lookup[
+                normalize(candidate)
+            ]
+
+    raise KeyError(
+        f"Required column missing: {candidates}"
+    )
+
+
+def divide(a, b):
+
+    return float(a / b) if b > 0 else np.nan
+
+
+def array_divide(a, b):
+
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+
+    return np.divide(
+        a,
+        b,
+        out=np.full_like(a, np.nan),
+        where=b > 0
+    )
+
+
+def weighted_mean(x, w):
+
+    x = np.asarray(x, dtype=float)
+    w = np.asarray(w, dtype=float)
+
+    return divide(
+        np.sum(x * w),
+        np.sum(w)
+    )
+
+
+def effective_sample_size(w):
+
+    w = np.asarray(w, dtype=float)
+
+    return divide(
+        w.sum() ** 2,
+        np.sum(w ** 2)
+    )
+
+
+def weighted_quantile(x, w, quantiles):
+
+    x = np.asarray(x, dtype=float)
+    w = np.asarray(w, dtype=float)
+
+    valid = (
+        np.isfinite(x)
+        & np.isfinite(w)
+        & (w > 0)
+    )
+
+    x = x[valid]
+    w = w[valid]
+
+    if len(x) == 0:
+
+        return np.full(
+            len(quantiles),
+            np.nan
+        )
+
+    order = np.argsort(
+        x,
+        kind="mergesort"
+    )
+
+    x = x[order]
+    w = w[order]
+
+    cumulative = np.cumsum(w) / w.sum()
+
+    indices = np.searchsorted(
+        cumulative,
+        quantiles,
+        side="left"
+    )
+
+    indices = np.clip(
+        indices,
+        0,
+        len(x) - 1
+    )
+
+    return x[indices]
+
+
+def percentile_ci(values):
+
+    values = np.asarray(
+        values, dtype=float
+    )
+
+    valid = values[
+        np.isfinite(values)
+    ]
+
+    fraction = len(valid) / len(values)
+
+    if fraction < MIN_VALID_FRACTION:
+
+        return np.nan, np.nan, fraction
+
+    lower, upper = np.quantile(
+        valid,
+        [0.025, 0.975]
+    )
+
+    return (
+        float(lower),
+        float(upper),
+        float(fraction)
+    )
+
+
+def config_id(model, scenario, method):
+
+    return (
+        f"{model}__{scenario}__{method}"
+        f"__A{int(round(ALPHA * 100)):02d}"
+    )
+
+
+def reconstruct_sets(p, q0, q1):
+
+    return (
+        (p <= q0).astype(np.int8)
+        + 2 * ((1 - p) <= q1).astype(np.int8)
+    )
+
+
+def save_figure(fig, filename):
+
+    path = FIGURE_DIR / filename
+
+    fig.savefig(
+        path,
+        dpi=600,
+        bbox_inches="tight",
+        facecolor="white"
+    )
+
+    figure_paths.append(path)
+
+    plt.show()
+    plt.close(fig)
+
+
+# ============================================================
+# 3. VERIFY PREVIOUS RESEARCH STAGES
+# ============================================================
+
+print("\nSTEP 1 — Verifying research checkpoints")
+
+c20 = load_checkpoint("20")
+c26 = load_checkpoint("26")
+c27e = load_checkpoint("27E")
+c27f = load_checkpoint("27F")
+c27h = load_checkpoint("27H")
+c28 = load_checkpoint("28")
+
+check(
+    "Final research protocol locked",
+    c26.get("Final_Protocol_Locked") is True
+)
+
+check(
+    "Temporal test access authorized",
+    c26.get("Temporal_Test_Access_Allowed") is True
+)
+
+check(
+    "Cell 28 completed",
+    c28.get("Cell28_Completed") is True
+)
+
+check(
+    "Cell 29 execution authorized",
+    c28.get("Cell29_Ready_For_Execution") is True
+)
+
+cell28_registry_path = verified_file(
+    c28["Registry_Path"],
+    c28.get("Registry_SHA256")
+)
+
+cell28_registry = load_json(
+    cell28_registry_path
+)
+
+manifest_path = verified_file(
+    BASE / "06_Uncertainty"
+    / "Final_Research_Protocol"
+    / "Frozen_Artifact_Manifest.json",
+    c26.get("Manifest_SHA256")
+)
+
+manifest = load_json(manifest_path)
+
+for artifact in manifest.get("Artifacts", []):
+
+    verified_file(
+        artifact["Path"],
+        artifact["SHA256"]
+    )
+
+conformal_registry_path = verified_file(
+    BASE / "06_Uncertainty"
+    / "Conformal_Prediction"
+    / "Conformal_Registry.json",
+    c20.get("Conformal_Registry_SHA256")
+)
+
+conformal_registry = load_json(
+    conformal_registry_path
+)
+
+configurations = conformal_registry[
+    "Configurations"
+]
+
+if isinstance(configurations, dict):
+
+    configurations = list(
+        configurations.values()
+    )
+
+config_lookup = {
+    c["Configuration_ID"]: c
+    for c in configurations
+}
+
+# ============================================================
+# 4. LOAD TEMPORAL PREDICTIONS
+# ============================================================
+
+print("\nSTEP 2 — Loading frozen temporal predictions")
+
+temporal_path = verified_file(
+    c27e.get(
+        "Temporal_Decisions_Path",
+        c27e.get("Selective_Predictions_Path")
+    ),
+    c27e.get(
+        "Temporal_Decisions_SHA256",
+        c27e.get("Selective_Predictions_SHA256")
+    )
+)
+
+temporal = pd.read_parquet(
+    temporal_path
+)
+
+check(
+    "Temporal participant IDs unique",
+    temporal["Participant_ID"].is_unique
+)
+
+check(
+    "Common weighted eligibility valid",
+    temporal["Eligible_Common_Weighted"]
+    .isin([True, False, 0, 1]).all()
+)
+
+temporal = temporal.loc[
+    temporal["Eligible_Common_Weighted"]
+    .astype(bool)
+].copy()
+
+temporal = temporal.reset_index(drop=True)
+
+check(
+    "Expected common weighted temporal sample",
+    len(temporal) == 5680,
+    len(temporal)
+)
+
+# ============================================================
+# 5. LOAD DEMOGRAPHIC VARIABLES
+# ============================================================
+
+print("\nSTEP 3 — Loading demographic information")
+
+harmonized_path = verified_file(
+    BASE / "02_Processed_Data"
+    / "Harmonized_Data"
+    / "NHANES_2015_2023_Harmonized_Adults.parquet"
+)
+
+demographics = pd.read_parquet(
+    harmonized_path,
+    columns=[
+        "Participant_ID",
+        "Age",
+        "Sex",
+        "Race_Ethnicity"
+    ]
+)
+
+demographics = demographics.loc[
+    demographics["Participant_ID"].isin(
+        temporal["Participant_ID"]
+    )
+].copy()
+
+check(
+    "Demographic participant IDs unique",
+    demographics["Participant_ID"].is_unique
+)
+
+# Avoid accidental duplicated demographic columns.
+
+for col in [
+    "Age",
+    "Sex",
+    "Race_Ethnicity"
+]:
+
+    if col in temporal.columns:
+
+        temporal = temporal.drop(
+            columns=col
+        )
+
+temporal = temporal.merge(
+    demographics,
+    on="Participant_ID",
+    how="left",
+    validate="one_to_one",
+    indicator=True
+)
+
+check(
+    "All temporal participants matched to demographics",
+    temporal["_merge"].eq("both").all()
+)
+
+temporal = temporal.drop(
+    columns="_merge"
+)
+
+temporal["Age"] = pd.to_numeric(
+    temporal["Age"],
+    errors="coerce"
+)
+
+temporal["Sex"] = pd.to_numeric(
+    temporal["Sex"],
+    errors="coerce"
+)
+
+temporal["Race_Ethnicity"] = pd.to_numeric(
+    temporal["Race_Ethnicity"],
+    errors="coerce"
+)
+
+check(
+    "Adult age values valid",
+    temporal["Age"].notna().all()
+    and temporal["Age"].ge(20).all()
+)
+
+check(
+    "Sex codes valid",
+    temporal["Sex"].isin([1, 2]).all()
+)
+
+check(
+    "Race and ethnicity codes valid",
+    temporal["Race_Ethnicity"]
+    .isin([1, 2, 3, 4, 6, 7]).all()
+)
+
+temporal["Age_Group"] = pd.cut(
+    temporal["Age"],
+    bins=[20, 40, 60, np.inf],
+    labels=["20-39", "40-59", "60+"],
+    right=False
+).astype(str)
+
+temporal["Sex_Group"] = temporal[
+    "Sex"
+].map({
+    1: "Male",
+    2: "Female"
+})
+
+temporal["Race_Ethnicity_Group"] = temporal[
+    "Race_Ethnicity"
+].map({
+    1: "Mexican American",
+    2: "Other Hispanic",
+    3: "Non-Hispanic White",
+    4: "Non-Hispanic Black",
+    6: "Non-Hispanic Asian",
+    7: "Other or Multiracial"
+})
+
+y = temporal[
+    "Albuminuria"
+].to_numpy(dtype=int)
+
+w = temporal[
+    "Phlebotomy_Weight"
+].to_numpy(dtype=float)
+
+check(
+    "Binary outcome valid",
+    np.isin(y, [0, 1]).all()
+    and len(np.unique(y)) == 2
+)
+
+check(
+    "Survey weights valid",
+    np.isfinite(w).all()
+    and (w > 0).all()
+)
+
+print("\nTemporal N:", len(y))
+print("Positive N:", int(y.sum()))
+
+print(
+    "Weighted prevalence:",
+    round(weighted_mean(y, w), 6)
+)
+
+# ============================================================
+# 6. LOAD VERIFIED BOOTSTRAP FACTORS
+# ============================================================
+
+print("\nSTEP 4 — Loading saved Rao-Wu factors")
+
+bootstrap_inputs = cell28_registry[
+    "Input_Artifacts"
+]
+
+factor_info = bootstrap_inputs[
+    "Bootstrap_Factors"
+]
+
+frame_info = bootstrap_inputs[
+    "Bootstrap_PSU_Frame"
+]
+
+factor_path = verified_file(
+    factor_info["Path"],
+    factor_info["SHA256"]
+)
+
+frame_path = verified_file(
+    frame_info["Path"],
+    frame_info["SHA256"]
+)
+
+frame = (
+    pd.read_csv(frame_path)
+    if frame_path.suffix.lower() == ".csv"
+    else pd.read_parquet(frame_path)
+)
+
+factors = np.load(
+    factor_path,
+    allow_pickle=False
+)
+
+if factors.shape == (
+    len(frame),
+    N_BOOTSTRAP
+):
+
+    factors = factors.T
+
+check(
+    "Bootstrap factor dimensions valid",
+    factors.shape == (
+        N_BOOTSTRAP,
+        len(frame)
+    ),
+    factors.shape
+)
+
+check(
+    "Bootstrap factors finite and nonnegative",
+    np.isfinite(factors).all()
+    and (factors >= 0).all()
+)
+
+stratum_col = find_column(
+    frame,
+    [
+        "Survey_Stratum",
+        "SDMVSTRA",
+        "Stratum",
+        "Stratum_ID"
+    ]
+)
+
+psu_col = find_column(
+    frame,
+    [
+        "Survey_PSU",
+        "SDMVPSU",
+        "PSU",
+        "PSU_ID"
+    ]
+)
+
+frame_keys = list(zip(
+    frame[stratum_col].astype(float),
+    frame[psu_col].astype(float)
+))
+
+check(
+    "Bootstrap PSU keys unique",
+    len(set(frame_keys)) == len(frame_keys)
+)
+
+psu_lookup = {
+    key: i
+    for i, key in enumerate(frame_keys)
+}
+
+participant_keys = list(zip(
+    temporal["Survey_Stratum"].astype(float),
+    temporal["Survey_PSU"].astype(float)
+))
+
+check(
+    "All participants mapped to bootstrap PSUs",
+    set(participant_keys).issubset(
+        set(frame_keys)
+    )
+)
+
+psu_indices = np.array([
+    psu_lookup[key]
+    for key in participant_keys
+])
+
+# Verify Rao-Wu factor constraints by stratum.
+
+for stratum in frame[stratum_col].unique():
+
+    idx = np.flatnonzero(
+        frame[stratum_col].to_numpy()
+        == stratum
+    )
+
+    nh = len(idx)
+
+    check(
+        f"Stratum {stratum}: at least two PSUs",
+        nh >= 2
+    )
+
+    check(
+        f"Stratum {stratum}: factor sum",
+        np.allclose(
+            factors[:, idx].sum(axis=1),
+            nh,
+            atol=1e-10,
+            rtol=0
+        )
+    )
+
+    recovered_counts = (
+        factors[:, idx]
+        * (nh - 1) / nh
+    )
+
+    check(
+        f"Stratum {stratum}: multinomial counts",
+        np.allclose(
+            recovered_counts,
+            np.round(recovered_counts),
+            atol=1e-10,
+            rtol=0
+        )
+    )
+
+# Aggregate weighted contributions at PSU level.
+# This avoids storing a large participant-level
+# replicate-weight matrix.
+
+N_PSU = len(frame)
+
+
+def psu_totals(values):
+
+    values = np.asarray(
+        values,
+        dtype=float
+    )
+
+    return np.bincount(
+        psu_indices,
+        weights=w * values,
+        minlength=N_PSU
+    )
+
+
+def bootstrap_total(values):
+
+    return factors @ psu_totals(
+        values
+    )
+
+
+def bootstrap_ratio(numerator, denominator):
+
+    return array_divide(
+        bootstrap_total(numerator),
+        bootstrap_total(denominator)
+    )
+
+
+# ============================================================
+# 7. SUBGROUP REGISTRY
+# ============================================================
+
+print("\nSTEP 5 — Constructing subgroup registry")
+
+for grouping in GROUPINGS:
+
+    assigned = np.zeros(
+        len(y),
+        dtype=int
+    )
+
+    for group in GROUP_ORDER[grouping]:
+
+        mask = (
+            temporal[grouping].to_numpy()
+            == group
+        )
+
+        assigned += mask.astype(int)
+
+        pos_mask = mask & (y == 1)
+        neg_mask = mask & (y == 0)
+
+        n = int(mask.sum())
+        n_pos = int(pos_mask.sum())
+        n_neg = int(neg_mask.sum())
+
+        ess = effective_sample_size(
+            w[mask]
+        )
+
+        ess_pos = effective_sample_size(
+            w[pos_mask]
+        )
+
+        ess_neg = effective_sample_size(
+            w[neg_mask]
+        )
+
+        eligible = bool(
+            n >= MIN_N
+            and n_pos >= MIN_POSITIVE
+            and n_neg >= MIN_NEGATIVE
+            and ess >= MIN_ESS
+            and ess_pos >= MIN_CLASS_ESS
+            and ess_neg >= MIN_CLASS_ESS
+        )
+
+        group_masks[
+            (grouping, group)
+        ] = mask
+
+        group_records.append({
+            "Grouping": grouping,
+            "Group": group,
+            "N": n,
+            "Positive_N": n_pos,
+            "Negative_N": n_neg,
+            "Weighted_Prevalence": weighted_mean(
+                y[mask], w[mask]
+            ),
+            "Weighted_Population_Share": divide(
+                w[mask].sum(),
+                w.sum()
+            ),
+            "ESS": ess,
+            "Positive_ESS": ess_pos,
+            "Negative_ESS": ess_neg,
+            "Eligible_For_Inference": eligible,
+            "Reporting_Status": (
+                "Eligible"
+                if eligible
+                else "Descriptive_Only_Limited_Support"
+            )
+        })
+
+    check(
+        f"{grouping}: exhaustive and exclusive groups",
+        np.all(assigned == 1)
+    )
+
+group_df = pd.DataFrame(
+    group_records
+)
+
+eligibility_lookup = {
+    (r["Grouping"], r["Group"]):
+    r["Eligible_For_Inference"]
+    for r in group_records
+}
+
+print(
+    group_df.round(4).to_string(index=False)
+)
+
+# ============================================================
+# 8. CLINICAL AND CONFORMAL METRICS
+# ============================================================
+
+def subgroup_metrics(p, sets, mask):
+
+    yg = y[mask]
+    wg = w[mask]
+    pg = p[mask]
+    sg = sets[mask]
+
+    positive = yg == 1
+    negative = yg == 0
+
+    include_positive = (
+        (sg & 2) > 0
+    )
+
+    include_negative = (
+        (sg & 1) > 0
+    )
+
+    covered = np.where(
+        positive,
+        include_positive,
+        include_negative
+    )
+
+    deferred = np.isin(
+        sg, [0, 3]
+    )
+
+    singleton = np.isin(
+        sg, [1, 2]
+    )
+
+    referral = sg != 1
+
+    predicted_class = (
+        sg == 2
+    ).astype(int)
+
+    singleton_error = (
+        singleton
+        & (predicted_class != yg)
+    )
+
+    probability_referral = (
+        pg >= CLINICAL_THRESHOLD
+    )
+
+    conformal_nb = weighted_mean(
+        referral * (
+            yg
+            - (1 - yg)
+            * CLINICAL_THRESHOLD
+            / (1 - CLINICAL_THRESHOLD)
+        ),
+        wg
+    )
+
+    probability_nb = weighted_mean(
+        probability_referral * (
+            yg
+            - (1 - yg)
+            * CLINICAL_THRESHOLD
+            / (1 - CLINICAL_THRESHOLD)
+        ),
+        wg
+    )
+
+    auc = (
+        roc_auc_score(
+            yg,
+            pg,
+            sample_weight=wg
+        )
+        if len(np.unique(yg)) == 2
+        else np.nan
+    )
+
+    return {
+        "AUROC": auc,
+
+        "Brier_Score": weighted_mean(
+            (pg - yg) ** 2,
+            wg
+        ),
+
+        "Overall_Coverage": weighted_mean(
+            covered,
+            wg
+        ),
+
+        "Positive_Coverage": weighted_mean(
+            include_positive[positive],
+            wg[positive]
+        ),
+
+        "Negative_Coverage": weighted_mean(
+            include_negative[negative],
+            wg[negative]
+        ),
+
+        "Deferral_Rate": weighted_mean(
+            deferred,
+            wg
+        ),
+
+        "Positive_Deferral_Rate": weighted_mean(
+            deferred[positive],
+            wg[positive]
+        ),
+
+        "Negative_Deferral_Rate": weighted_mean(
+            deferred[negative],
+            wg[negative]
+        ),
+
+        "Empty_Set_Rate": weighted_mean(
+            sg == 0,
+            wg
+        ),
+
+        "Selective_Risk": divide(
+            np.sum(wg * singleton_error),
+            np.sum(wg * singleton)
+        ),
+
+        "Referral_Rate": weighted_mean(
+            referral,
+            wg
+        ),
+
+        "Referral_Sensitivity": weighted_mean(
+            referral[positive],
+            wg[positive]
+        ),
+
+        "Referral_Specificity": weighted_mean(
+            ~referral[negative],
+            wg[negative]
+        ),
+
+        "False_Positive_per_1000": (
+            1000 * weighted_mean(
+                referral & negative,
+                wg
+            )
+        ),
+
+        "Missed_Positive_per_1000": (
+            1000 * weighted_mean(
+                (~referral) & positive,
+                wg
+            )
+        ),
+
+        "Conformal_Net_Benefit": conformal_nb,
+
+        "Probability_Net_Benefit": probability_nb,
+
+        "Net_Benefit_Difference": (
+            conformal_nb - probability_nb
+        )
+    }
+
+
+# ============================================================
+# 9. BOOTSTRAP METRICS
+# ============================================================
+
+def bootstrap_subgroup_metrics(p, sets, mask):
+
+    g = mask.astype(float)
+
+    positive = g * y
+    negative = g * (1 - y)
+
+    include_positive = (
+        (sets & 2) > 0
+    ).astype(float)
+
+    include_negative = (
+        (sets & 1) > 0
+    ).astype(float)
+
+    covered = (
+        y * include_positive
+        + (1 - y) * include_negative
+    )
+
+    deferred = np.isin(
+        sets, [0, 3]
+    ).astype(float)
+
+    singleton = np.isin(
+        sets, [1, 2]
+    ).astype(float)
+
+    referral = (
+        sets != 1
+    ).astype(float)
+
+    predicted_class = (
+        sets == 2
+    ).astype(int)
+
+    singleton_error = (
+        singleton
+        * (predicted_class != y)
+    )
+
+    probability_referral = (
+        p >= CLINICAL_THRESHOLD
+    ).astype(float)
+
+    benefit = (
+        y
+        - (1 - y)
+        * CLINICAL_THRESHOLD
+        / (1 - CLINICAL_THRESHOLD)
+    )
+
+    return {
+        "Brier_Score": bootstrap_ratio(
+            g * (p - y) ** 2,
+            g
+        ),
+
+        "Overall_Coverage": bootstrap_ratio(
+            g * covered,
+            g
+        ),
+
+        "Positive_Coverage": bootstrap_ratio(
+            positive * include_positive,
+            positive
+        ),
+
+        "Negative_Coverage": bootstrap_ratio(
+            negative * include_negative,
+            negative
+        ),
+
+        "Deferral_Rate": bootstrap_ratio(
+            g * deferred,
+            g
+        ),
+
+        "Positive_Deferral_Rate": bootstrap_ratio(
+            positive * deferred,
+            positive
+        ),
+
+        "Negative_Deferral_Rate": bootstrap_ratio(
+            negative * deferred,
+            negative
+        ),
+
+        "Empty_Set_Rate": bootstrap_ratio(
+            g * (sets == 0),
+            g
+        ),
+
+        "Selective_Risk": bootstrap_ratio(
+            g * singleton_error,
+            g * singleton
+        ),
+
+        "Referral_Rate": bootstrap_ratio(
+            g * referral,
+            g
+        ),
+
+        "Referral_Sensitivity": bootstrap_ratio(
+            positive * referral,
+            positive
+        ),
+
+        "Referral_Specificity": bootstrap_ratio(
+            negative * (1 - referral),
+            negative
+        ),
+
+        "False_Positive_per_1000": (
+            1000 * bootstrap_ratio(
+                negative * referral,
+                g
+            )
+        ),
+
+        "Missed_Positive_per_1000": (
+            1000 * bootstrap_ratio(
+                positive * (1 - referral),
+                g
+            )
+        ),
+
+        "Conformal_Net_Benefit": bootstrap_ratio(
+            g * referral * benefit,
+            g
+        ),
+
+        "Probability_Net_Benefit": bootstrap_ratio(
+            g * probability_referral * benefit,
+            g
+        ),
+
+        "Net_Benefit_Difference": bootstrap_ratio(
+            g * (
+                referral - probability_referral
+            ) * benefit,
+            g
+        )
+    }
+
+
+# Efficient tie-aware weighted AUROC bootstrap.
+# Predictions are fixed across all replicates.
+
+def bootstrap_auc(p, mask, chunk_size=100):
+
+    pg = p[mask]
+    yg = y[mask]
+    wg = w[mask]
+    ig = psu_indices[mask]
+
+    order = np.argsort(
+        pg,
+        kind="mergesort"
+    )
+
+    pg = pg[order]
+    yg = yg[order]
+    wg = wg[order]
+    ig = ig[order]
+
+    starts = np.r_[
+        0,
+        np.flatnonzero(
+            pg[1:] != pg[:-1]
+        ) + 1
+    ]
+
+    results = np.full(
+        N_BOOTSTRAP,
+        np.nan
+    )
+
+    for start in range(
+        0,
+        N_BOOTSTRAP,
+        chunk_size
+    ):
+
+        stop = min(
+            start + chunk_size,
+            N_BOOTSTRAP
+        )
+
+        wb = (
+            factors[start:stop, ig]
+            * wg[None, :]
+        )
+
+        positive = np.add.reduceat(
+            wb * yg[None, :],
+            starts,
+            axis=1
+        )
+
+        negative = np.add.reduceat(
+            wb * (1 - yg[None, :]),
+            starts,
+            axis=1
+        )
+
+        previous_negative = (
+            np.cumsum(
+                negative,
+                axis=1
+            ) - negative
+        )
+
+        numerator = np.sum(
+            positive * (
+                previous_negative
+                + 0.5 * negative
+            ),
+            axis=1
+        )
+
+        denominator = (
+            positive.sum(axis=1)
+            * negative.sum(axis=1)
+        )
+
+        results[start:stop] = array_divide(
+            numerator,
+            denominator
+        )
+
+    return results
+
+
+# ============================================================
+# 10. UNIT TESTS
+# ============================================================
+
+print("\nSTEP 6 — Unit tests")
+
+test_p = np.array([
+    0.10, 0.30, 0.50, 0.90
+])
+
+test_sets = reconstruct_sets(
+    test_p,
+    q0=0.60,
+    q1=0.70
+)
+
+check(
+    "Unit test: conformal set encoding",
+    np.array_equal(
+        test_sets,
+        np.array([1, 3, 3, 2])
+    )
+)
+
+test_quantiles = weighted_quantile(
+    np.array([1., 2., 3.]),
+    np.array([1., 2., 1.]),
+    [0.25, 0.50, 0.75]
+)
+
+check(
+    "Unit test: weighted quantiles",
+    np.array_equal(
+        test_quantiles,
+        np.array([1., 2., 2.])
+    )
+)
+
+check(
+    "Unit test: effective sample size",
+    np.isclose(
+        effective_sample_size(
+            np.ones(10)
+        ),
+        10
+    )
+)
+
+test_probability = temporal[
+    "M2__Unweighted_Calibration"
+].to_numpy(dtype=float)
+
+test_mask = group_masks[
+    ("Age_Group", "20-39")
+]
+
+# Compare fast bootstrap AUROC against sklearn
+# using the same replicate weights.
+
+test_auc = bootstrap_auc(
+    test_probability,
+    test_mask
+)
+
+for b in [0, 1, 10, 100, 999]:
+
+    wb = (
+        w[test_mask]
+        * factors[
+            b,
+            psu_indices[test_mask]
+        ]
+    )
+
+    if (
+        wb[y[test_mask] == 1].sum() > 0
+        and wb[y[test_mask] == 0].sum() > 0
+    ):
+
+        expected_auc = roc_auc_score(
+            y[test_mask],
+            test_probability[test_mask],
+            sample_weight=wb
+        )
+
+        check(
+            f"AUROC bootstrap reproduction: replicate {b}",
+            np.isclose(
+                test_auc[b],
+                expected_auc,
+                atol=1e-12,
+                rtol=0
+            )
+        )
+
+# ============================================================
+# 11. MAIN DEMOGRAPHIC EQUITY ANALYSIS
+# ============================================================
+
+print("\nSTEP 7 — Subgroup performance and inference")
+
+auc_cache = {}
+
+for model in PRIMARY_MODELS:
+
+    for scenario in SCENARIOS:
+
+        p = temporal[
+            f"{model}__{scenario}"
+        ].to_numpy(dtype=float)
+
+        check(
+            f"Probability values valid: {model}, {scenario}",
+            np.isfinite(p).all()
+            and (p >= 0).all()
+            and (p <= 1).all()
+        )
+
+        for method in METHODS:
+
+            cid = config_id(
+                model,
+                scenario,
+                method
+            )
+
+            cfg = config_lookup[cid]
+
+            q0 = float(cfg["Q0"])
+            q1 = float(cfg["Q1"])
+
+            sets = reconstruct_sets(
+                p, q0, q1
+            )
+
+            saved_sets = temporal[
+                f"{cid}__Set_Code"
+            ].to_numpy(dtype=int)
+
+            check(
+                f"Frozen set reproduction: {cid}",
+                np.array_equal(
+                    sets,
+                    saved_sets
+                )
+            )
+
+            referral = sets != 1
+
+            equivalent_referral = (
+                (p > q0)
+                | ((1 - p) <= q1)
+            )
+
+            check(
+                f"Referral equivalence: {cid}",
+                np.array_equal(
+                    referral,
+                    equivalent_referral
+                )
+            )
+
+            for (
+                grouping,
+                group
+            ), mask in group_masks.items():
+
+                eligible = eligibility_lookup[
+                    (grouping, group)
+                ]
+
+                metrics = subgroup_metrics(
+                    p,
+                    sets,
+                    mask
+                )
+
+                key = (
+                    model,
+                    scenario,
+                    method,
+                    grouping,
+                    group
+                )
+
+                point_store[key] = metrics
+
+                performance_records.append({
+                    "Model_ID": model,
+                    "Probability_Scenario": scenario,
+                    "Method": method,
+                    "Alpha": ALPHA,
+                    "Grouping": grouping,
+                    "Group": group,
+                    "Eligible_For_Inference": eligible,
+                    **metrics
+                })
+
+                if not eligible:
+
+                    continue
+
+                boot = bootstrap_subgroup_metrics(
+                    p,
+                    sets,
+                    mask
+                )
+
+                auc_key = (
+                    model,
+                    scenario,
+                    grouping,
+                    group
+                )
+
+                if auc_key not in auc_cache:
+
+                    auc_cache[auc_key] = bootstrap_auc(
+                        p,
+                        mask
+                    )
+
+                boot["AUROC"] = auc_cache[
+                    auc_key
+                ]
+
+                boot_store[key] = boot
+
+                for metric, values in boot.items():
+
+                    lower, upper, fraction = (
+                        percentile_ci(values)
+                    )
+
+                    bootstrap_records.append({
+                        "Model_ID": model,
+                        "Probability_Scenario": scenario,
+                        "Method": method,
+                        "Alpha": ALPHA,
+                        "Grouping": grouping,
+                        "Group": group,
+                        "Metric": metric,
+                        "Estimate": metrics[metric],
+                        "CI_Lower": lower,
+                        "CI_Upper": upper,
+                        "Valid_Fraction": fraction,
+                        "Bootstrap_Replicates": N_BOOTSTRAP,
+                        "CI_Type": "Percentile",
+                        "Analysis_Status": "Posthoc_Exploratory",
+                        "Multiplicity_Adjustment": "None",
+                        "Degenerate_CI": bool(
+                            np.isfinite(lower)
+                            and np.isfinite(upper)
+                            and np.isclose(
+                                lower,
+                                upper,
+                                atol=1e-14,
+                                rtol=0
+                            )
+                        )
+                    })
+
+performance_df = pd.DataFrame(
+    performance_records
+)
+
+bootstrap_df = pd.DataFrame(
+    bootstrap_records
+)
+
+# ============================================================
+# 12. CLASS-CONDITIONAL PROBABILITY DISTRIBUTIONS
+# ============================================================
+
+print("\nSTEP 8 — Class-conditional score distributions")
+
+for model in PRIMARY_MODELS:
+
+    for scenario in SCENARIOS:
+
+        p = temporal[
+            f"{model}__{scenario}"
+        ].to_numpy(dtype=float)
+
+        for (
+            grouping,
+            group
+        ), mask in group_masks.items():
+
+            for outcome in [0, 1]:
+
+                m = mask & (y == outcome)
+
+                pg = p[m]
+                wg = w[m]
+
+                if len(pg) == 0:
+
+                    continue
+
+                q = weighted_quantile(
+                    pg,
+                    wg,
+                    [0.10, 0.25, 0.50, 0.75, 0.90]
+                )
+
+                mean_p = weighted_mean(
+                    pg,
+                    wg
+                )
+
+                sd_p = np.sqrt(
+                    weighted_mean(
+                        (pg - mean_p) ** 2,
+                        wg
+                    )
+                )
+
+                distribution_records.append({
+                    "Model_ID": model,
+                    "Probability_Scenario": scenario,
+                    "Grouping": grouping,
+                    "Group": group,
+                    "Observed_Class": outcome,
+                    "N": len(pg),
+                    "ESS": effective_sample_size(wg),
+                    "Weighted_Mean_Probability": mean_p,
+                    "Weighted_SD_Probability": sd_p,
+                    "P10": q[0],
+                    "P25": q[1],
+                    "Median": q[2],
+                    "P75": q[3],
+                    "P90": q[4]
+                })
+
+                # Exact weighted empirical CDF.
+
+                order = np.argsort(
+                    pg,
+                    kind="mergesort"
+                )
+
+                ps = pg[order]
+                ws = wg[order]
+
+                unique_p, starts = np.unique(
+                    ps,
+                    return_index=True
+                )
+
+                mass = np.add.reduceat(
+                    ws,
+                    starts
+                )
+
+                cdf = np.cumsum(
+                    mass
+                ) / mass.sum()
+
+                for probability, value in zip(
+                    unique_p,
+                    cdf
+                ):
+
+                    cdf_records.append({
+                        "Model_ID": model,
+                        "Probability_Scenario": scenario,
+                        "Grouping": grouping,
+                        "Group": group,
+                        "Observed_Class": outcome,
+                        "Probability": probability,
+                        "Weighted_CDF": value
+                    })
+
+distribution_df = pd.DataFrame(
+    distribution_records
+)
+
+cdf_df = pd.DataFrame(
+    cdf_records
+)
+
+# ============================================================
+# 13. THRESHOLD-BASED COVERAGE EXPLANATION
+# ============================================================
+
+print("\nSTEP 9 — Explaining coverage disparities")
+
+# Positive-class coverage:
+#
+# P(1 - p <= q1 | Y=1, G=g)
+#
+# Negative-class coverage:
+#
+# P(p <= q0 | Y=0, G=g)
+#
+# These are class-conditional probabilities.
+# Differences in prevalence alone do not explain
+# differences in positive-class coverage.
+
+for model in PRIMARY_MODELS:
+
+    for scenario in SCENARIOS:
+
+        p = temporal[
+            f"{model}__{scenario}"
+        ].to_numpy(dtype=float)
+
+        for method in METHODS:
+
+            cid = config_id(
+                model,
+                scenario,
+                method
+            )
+
+            cfg = config_lookup[cid]
+
+            q0 = float(cfg["Q0"])
+            q1 = float(cfg["Q1"])
+
+            positive_membership = (
+                (1 - p) <= q1
+            )
+
+            negative_membership = (
+                p <= q0
+            )
+
+            for (
+                grouping,
+                group
+            ), mask in group_masks.items():
+
+                positive = mask & (y == 1)
+                negative = mask & (y == 0)
+
+                positive_coverage = weighted_mean(
+                    positive_membership[positive],
+                    w[positive]
+                )
+
+                negative_coverage = weighted_mean(
+                    negative_membership[negative],
+                    w[negative]
+                )
+
+                prevalence = weighted_mean(
+                    y[mask],
+                    w[mask]
+                )
+
+                reconstructed_overall = (
+                    prevalence * positive_coverage
+                    + (1 - prevalence)
+                    * negative_coverage
+                )
+
+                key = (
+                    model,
+                    scenario,
+                    method,
+                    grouping,
+                    group
+                )
+
+                observed = point_store[key]
+
+                reproduction_error = abs(
+                    reconstructed_overall
+                    - observed["Overall_Coverage"]
+                )
+
+                reproduction_records.append({
+                    "Model_ID": model,
+                    "Probability_Scenario": scenario,
+                    "Method": method,
+                    "Grouping": grouping,
+                    "Group": group,
+                    "Observed_Overall_Coverage": (
+                        observed["Overall_Coverage"]
+                    ),
+                    "Reconstructed_Overall_Coverage": (
+                        reconstructed_overall
+                    ),
+                    "Absolute_Error": reproduction_error
+                })
+
+                threshold_records.append({
+                    "Model_ID": model,
+                    "Probability_Scenario": scenario,
+                    "Method": method,
+                    "Grouping": grouping,
+                    "Group": group,
+                    "Q0": q0,
+                    "Q1": q1,
+                    "Positive_Membership_Threshold": 1 - q1,
+                    "Negative_Membership_Threshold": q0,
+                    "Positive_Coverage": positive_coverage,
+                    "Positive_Undercoverage": (
+                        1 - positive_coverage
+                    ),
+                    "Negative_Coverage": negative_coverage,
+                    "Weighted_Prevalence": prevalence,
+                    "Overall_Coverage": reconstructed_overall
+                })
+
+threshold_df = pd.DataFrame(
+    threshold_records
+)
+
+reproduction_df = pd.DataFrame(
+    reproduction_records
+)
+
+check(
+    "Class-conditional coverage decomposition reproduced",
+    reproduction_df[
+        "Absolute_Error"
+    ].le(1e-12).all()
+)
+
+# ============================================================
+# 14. DECOMPOSE MARGINAL-TO-MONDRIAN IMPROVEMENTS
+# ============================================================
+
+print("\nSTEP 10 — Explaining differential coverage gains")
+
+# The gain in positive-class coverage equals the
+# weighted mass of positive participants who enter
+# the prediction set when moving from the marginal
+# threshold to the Mondrian threshold.
+#
+# If the thresholds are nested, this is exactly
+# the mass between the two thresholds.
+#
+# This is an arithmetic explanation, not a causal
+# explanation of demographic differences.
+
+for model in PRIMARY_MODELS:
+
+    for scenario in SCENARIOS:
+
+        p = temporal[
+            f"{model}__{scenario}"
+        ].to_numpy(dtype=float)
+
+        marginal = config_lookup[
+            config_id(
+                model,
+                scenario,
+                "Marginal"
+            )
+        ]
+
+        mondrian = config_lookup[
+            config_id(
+                model,
+                scenario,
+                "Mondrian"
+            )
+        ]
+
+        qm = float(marginal["Q1"])
+        qd = float(mondrian["Q1"])
+
+        in_marginal = (
+            (1 - p) <= qm
+        )
+
+        in_mondrian = (
+            (1 - p) <= qd
+        )
+
+        for (
+            grouping,
+            group
+        ), mask in group_masks.items():
+
+            positive = mask & (y == 1)
+
+            newly_covered = (
+                ~in_marginal
+                & in_mondrian
+            )
+
+            newly_uncovered = (
+                in_marginal
+                & ~in_mondrian
+            )
+
+            gain = weighted_mean(
+                newly_covered[positive],
+                w[positive]
+            )
+
+            loss = weighted_mean(
+                newly_uncovered[positive],
+                w[positive]
+            )
+
+            coverage_m = weighted_mean(
+                in_marginal[positive],
+                w[positive]
+            )
+
+            coverage_d = weighted_mean(
+                in_mondrian[positive],
+                w[positive]
+            )
+
+            error = abs(
+                (coverage_d - coverage_m)
+                - (gain - loss)
+            )
+
+            decomposition_records.append({
+                "Model_ID": model,
+                "Probability_Scenario": scenario,
+                "Grouping": grouping,
+                "Group": group,
+                "Marginal_Threshold": 1 - qm,
+                "Mondrian_Threshold": 1 - qd,
+                "Marginal_Positive_Coverage": coverage_m,
+                "Mondrian_Positive_Coverage": coverage_d,
+                "Newly_Covered_Positive_Mass": gain,
+                "Newly_Uncovered_Positive_Mass": loss,
+                "Net_Positive_Coverage_Gain": (
+                    coverage_d - coverage_m
+                ),
+                "Decomposition_Error": error
+            })
+
+decomposition_df = pd.DataFrame(
+    decomposition_records
+)
+
+check(
+    "Coverage gain decomposition exact",
+    decomposition_df[
+        "Decomposition_Error"
+    ].le(1e-12).all()
+)
+
+# ============================================================
+# 15. DEMOGRAPHIC DISPARITIES
+# ============================================================
+
+print("\nSTEP 11 — Demographic disparity analysis")
+
+DISPARITY_METRICS = [
+    "AUROC",
+    "Brier_Score",
+    "Overall_Coverage",
+    "Positive_Coverage",
+    "Negative_Coverage",
+    "Deferral_Rate",
+    "Positive_Deferral_Rate",
+    "Referral_Rate",
+    "Referral_Sensitivity",
+    "Referral_Specificity",
+    "Selective_Risk",
+    "Conformal_Net_Benefit",
+    "Probability_Net_Benefit"
+]
+
+for model in PRIMARY_MODELS:
+
+    for scenario in SCENARIOS:
+
+        for grouping in GROUPINGS:
+
+            eligible_groups = [
+                group
+                for group in GROUP_ORDER[grouping]
+                if eligibility_lookup[
+                    (grouping, group)
+                ]
+            ]
+
+            if len(eligible_groups) < 2:
+
+                continue
+
+            for metric in DISPARITY_METRICS:
+
+                method_results = {}
+
+                for method in METHODS:
+
+                    keys = [
+                        (
+                            model,
+                            scenario,
+                            method,
+                            grouping,
+                            group
+                        )
+                        for group in eligible_groups
+                    ]
+
+                    values = np.array([
+                        point_store[key][metric]
+                        for key in keys
+                    ])
+
+                    if not np.isfinite(values).all():
+
+                        continue
+
+                    boot_matrix = np.vstack([
+                        boot_store[key][metric]
+                        for key in keys
+                    ])
+
+                    # Use the same eligible groups and
+                    # paired survey replicates for both
+                    # methods.
+
+                    complete = np.isfinite(
+                        boot_matrix
+                    ).all(axis=0)
+
+                    gap_boot = np.full(
+                        N_BOOTSTRAP,
+                        np.nan
+                    )
+
+                    gap_boot[complete] = (
+                        boot_matrix[:, complete].max(axis=0)
+                        - boot_matrix[:, complete].min(axis=0)
+                    )
+
+                    gap = (
+                        values.max()
+                        - values.min()
+                    )
+
+                    lower, upper, fraction = (
+                        percentile_ci(gap_boot)
+                    )
+
+                    method_results[method] = {
+                        "Gap": gap,
+                        "Bootstrap": gap_boot
+                    }
+
+                    disparity_records.append({
+                        "Model_ID": model,
+                        "Probability_Scenario": scenario,
+                        "Grouping": grouping,
+                        "Metric": metric,
+                        "Comparison": method,
+                        "Estimate": gap,
+                        "CI_Lower": lower,
+                        "CI_Upper": upper,
+                        "Valid_Fraction": fraction,
+                        "Lowest_Group": eligible_groups[
+                            int(np.argmin(values))
+                        ],
+                        "Highest_Group": eligible_groups[
+                            int(np.argmax(values))
+                        ],
+                        "Eligible_Groups": " | ".join(
+                            eligible_groups
+                        ),
+                        "Number_of_Groups": len(
+                            eligible_groups
+                        ),
+                        "Inference": (
+                            "Exploratory_Max_Min_Gap"
+                        )
+                    })
+
+                if set(method_results) == set(METHODS):
+
+                    observed_difference = (
+                        method_results["Mondrian"]["Gap"]
+                        - method_results["Marginal"]["Gap"]
+                    )
+
+                    paired_difference = (
+                        method_results["Mondrian"]["Bootstrap"]
+                        - method_results["Marginal"]["Bootstrap"]
+                    )
+
+                    lower, upper, fraction = (
+                        percentile_ci(
+                            paired_difference
+                        )
+                    )
+
+                    disparity_records.append({
+                        "Model_ID": model,
+                        "Probability_Scenario": scenario,
+                        "Grouping": grouping,
+                        "Metric": metric,
+                        "Comparison": (
+                            "Mondrian_Minus_Marginal_Gap"
+                        ),
+                        "Estimate": observed_difference,
+                        "CI_Lower": lower,
+                        "CI_Upper": upper,
+                        "Valid_Fraction": fraction,
+                        "Lowest_Group": "",
+                        "Highest_Group": "",
+                        "Eligible_Groups": " | ".join(
+                            eligible_groups
+                        ),
+                        "Number_of_Groups": len(
+                            eligible_groups
+                        ),
+                        "Inference": (
+                            "Exploratory_Paired_Gap_Change"
+                        )
+                    })
+
+disparity_df = pd.DataFrame(
+    disparity_records
+)
+
+# ============================================================
+# 16. PAIRED SUBGROUP CONTRASTS
+# ============================================================
+
+print("\nSTEP 12 — Paired subgroup contrasts")
+
+# Unlike max-min gaps, fixed group contrasts
+# avoid reselecting extreme groups within each
+# replicate.
+#
+# Age contrast:
+# 60+ minus 20-39
+#
+# Sex contrast:
+# Male minus Female
+#
+# Race/ethnicity contrasts:
+# All eligible pairwise comparisons.
+#
+# All intervals remain exploratory.
+
+PAIRWISE_METRICS = [
+    "AUROC",
+    "Positive_Coverage",
+    "Negative_Coverage",
+    "Overall_Coverage",
+    "Deferral_Rate",
+    "Referral_Rate",
+    "Referral_Sensitivity",
+    "Referral_Specificity",
+    "Conformal_Net_Benefit"
+]
+
+for model in PRIMARY_MODELS:
+
+    for scenario in SCENARIOS:
+
+        for grouping in GROUPINGS:
+
+            eligible_groups = [
+                group
+                for group in GROUP_ORDER[grouping]
+                if eligibility_lookup[
+                    (grouping, group)
+                ]
+            ]
+
+            if grouping == "Age_Group":
+
+                pairs = [
+                    ("60+", "20-39"),
+                    ("40-59", "20-39"),
+                    ("60+", "40-59")
+                ]
+
+            elif grouping == "Sex_Group":
+
+                pairs = [
+                    ("Male", "Female")
+                ]
+
+            else:
+
+                pairs = list(
+                    combinations(
+                        eligible_groups,
+                        2
+                    )
+                )
+
+            for group_a, group_b in pairs:
+
+                if (
+                    group_a not in eligible_groups
+                    or group_b not in eligible_groups
+                ):
+
+                    continue
+
+                for metric in PAIRWISE_METRICS:
+
+                    method_deltas = {}
+
+                    for method in METHODS:
+
+                        key_a = (
+                            model,
+                            scenario,
+                            method,
+                            grouping,
+                            group_a
+                        )
+
+                        key_b = (
+                            model,
+                            scenario,
+                            method,
+                            grouping,
+                            group_b
+                        )
+
+                        delta = (
+                            point_store[key_a][metric]
+                            - point_store[key_b][metric]
+                        )
+
+                        boot_delta = (
+                            boot_store[key_a][metric]
+                            - boot_store[key_b][metric]
+                        )
+
+                        lower, upper, fraction = (
+                            percentile_ci(boot_delta)
+                        )
+
+                        method_deltas[method] = (
+                            delta,
+                            boot_delta
+                        )
+
+                        pairwise_records.append({
+                            "Model_ID": model,
+                            "Probability_Scenario": scenario,
+                            "Grouping": grouping,
+                            "Group_A": group_a,
+                            "Group_B": group_b,
+                            "Metric": metric,
+                            "Comparison": method,
+                            "Difference": delta,
+                            "CI_Lower": lower,
+                            "CI_Upper": upper,
+                            "Valid_Fraction": fraction,
+                            "Multiplicity_Adjustment": "None"
+                        })
+
+                    delta = (
+                        method_deltas["Mondrian"][0]
+                        - method_deltas["Marginal"][0]
+                    )
+
+                    boot_delta = (
+                        method_deltas["Mondrian"][1]
+                        - method_deltas["Marginal"][1]
+                    )
+
+                    lower, upper, fraction = (
+                        percentile_ci(boot_delta)
+                    )
+
+                    pairwise_records.append({
+                        "Model_ID": model,
+                        "Probability_Scenario": scenario,
+                        "Grouping": grouping,
+                        "Group_A": group_a,
+                        "Group_B": group_b,
+                        "Metric": metric,
+                        "Comparison": (
+                            "Mondrian_Minus_Marginal_Contrast"
+                        ),
+                        "Difference": delta,
+                        "CI_Lower": lower,
+                        "CI_Upper": upper,
+                        "Valid_Fraction": fraction,
+                        "Multiplicity_Adjustment": "None"
+                    })
+
+pairwise_df = pd.DataFrame(
+    pairwise_records
+)
+
+# ============================================================
+# 17. WITHIN-GROUP COVERAGE IMPROVEMENTS
+# ============================================================
+
+print("\nSTEP 13 — Within-group method comparisons")
+
+improvement_records = []
+
+for model in PRIMARY_MODELS:
+
+    for scenario in SCENARIOS:
+
+        for (
+            grouping,
+            group
+        ), mask in group_masks.items():
+
+            km = (
+                model,
+                scenario,
+                "Marginal",
+                grouping,
+                group
+            )
+
+            kd = (
+                model,
+                scenario,
+                "Mondrian",
+                grouping,
+                group
+            )
+
+            eligible = eligibility_lookup[
+                (grouping, group)
+            ]
+
+            for metric in [
+                "Positive_Coverage",
+                "Negative_Coverage",
+                "Overall_Coverage",
+                "Deferral_Rate",
+                "Referral_Rate",
+                "Referral_Sensitivity",
+                "Conformal_Net_Benefit"
+            ]:
+
+                delta = (
+                    point_store[kd][metric]
+                    - point_store[km][metric]
+                )
+
+                lower = np.nan
+                upper = np.nan
+                fraction = np.nan
+
+                if eligible:
+
+                    boot_delta = (
+                        boot_store[kd][metric]
+                        - boot_store[km][metric]
+                    )
+
+                    lower, upper, fraction = (
+                        percentile_ci(boot_delta)
+                    )
+
+                improvement_records.append({
+                    "Model_ID": model,
+                    "Probability_Scenario": scenario,
+                    "Grouping": grouping,
+                    "Group": group,
+                    "Metric": metric,
+                    "Marginal": point_store[km][metric],
+                    "Mondrian": point_store[kd][metric],
+                    "Difference_Mondrian_Minus_Marginal": delta,
+                    "CI_Lower": lower,
+                    "CI_Upper": upper,
+                    "Valid_Fraction": fraction,
+                    "Eligible_For_Inference": eligible
+                })
+
+improvement_df = pd.DataFrame(
+    improvement_records
+)
+
+# ============================================================
+# 18. WEIGHTED CALIBRATION SENSITIVITY
+# ============================================================
+
+print("\nSTEP 14 — Weighted calibration sensitivity")
+
+for model in PRIMARY_MODELS:
+
+    for method in METHODS:
+
+        for (
+            grouping,
+            group
+        ), mask in group_masks.items():
+
+            ku = (
+                model,
+                "Unweighted_Calibration",
+                method,
+                grouping,
+                group
+            )
+
+            kw = (
+                model,
+                "Weighted_Calibration",
+                method,
+                grouping,
+                group
+            )
+
+            eligible = eligibility_lookup[
+                (grouping, group)
+            ]
+
+            for metric in [
+                "AUROC",
+                "Brier_Score",
+                "Positive_Coverage",
+                "Negative_Coverage",
+                "Overall_Coverage",
+                "Deferral_Rate",
+                "Referral_Rate",
+                "Conformal_Net_Benefit",
+                "Probability_Net_Benefit"
+            ]:
+
+                delta = (
+                    point_store[kw][metric]
+                    - point_store[ku][metric]
+                )
+
+                lower = np.nan
+                upper = np.nan
+                fraction = np.nan
+
+                if eligible:
+
+                    boot_delta = (
+                        boot_store[kw][metric]
+                        - boot_store[ku][metric]
+                    )
+
+                    lower, upper, fraction = (
+                        percentile_ci(boot_delta)
+                    )
+
+                calibration_records.append({
+                    "Model_ID": model,
+                    "Method": method,
+                    "Grouping": grouping,
+                    "Group": group,
+                    "Metric": metric,
+                    "Unweighted_Calibration": (
+                        point_store[ku][metric]
+                    ),
+                    "Weighted_Calibration": (
+                        point_store[kw][metric]
+                    ),
+                    "Difference_Weighted_Minus_Unweighted": (
+                        delta
+                    ),
+                    "CI_Lower": lower,
+                    "CI_Upper": upper,
+                    "Valid_Fraction": fraction,
+                    "Eligible_For_Inference": eligible
+                })
+
+calibration_df = pd.DataFrame(
+    calibration_records
+)
+
+# ============================================================
+# 19. RECONCILE WITH CELL 27F
+# ============================================================
+
+print("\nSTEP 15 — Reconciling previous fairness results")
+
+# The original Cell 27F results are retained.
+# This step attempts an exact comparison using
+# recognized columns and group labels.
+#
+# If schemas differ, the comparison is recorded
+# as unverified rather than guessed.
+
+previous_reconciliation = []
+
+previous_path = (
+    BASE / "07_Results"
+    / "Temporal_Validation"
+    / "27F_Subgroup_Fairness"
+    / "Fairness_Artifacts"
+    / "Cell27F_Conformal_Fairness.parquet"
+)
+
+if previous_path.exists():
+
+    previous = pd.read_parquet(
+        previous_path
+    )
+
+    print(
+        "Cell 27F columns:",
+        previous.columns.tolist()
+    )
+
+    required = {
+        "Model_ID",
+        "Probability_Scenario",
+        "Method",
+        "Alpha",
+        "Grouping",
+        "Group",
+        "Positive_Coverage"
+    }
+
+    if required.issubset(
+        previous.columns
+    ):
+
+        previous = previous.loc[
+            np.isclose(
+                previous["Alpha"],
+                ALPHA
+            )
+        ].copy()
+
+        keys = [
+            "Model_ID",
+            "Probability_Scenario",
+            "Method",
+            "Grouping",
+            "Group"
+        ]
+
+        for _, row in performance_df.iterrows():
+
+            matches = previous.copy()
+
+            for key in keys:
+
+                matches = matches.loc[
+                    matches[key] == row[key]
+                ]
+
+            if len(matches) == 1:
+
+                old = float(
+                    matches.iloc[0][
+                        "Positive_Coverage"
+                    ]
+                )
+
+                new = float(
+                    row["Positive_Coverage"]
+                )
+
+                error = abs(old - new)
+
+                status = (
+                    "PASS"
+                    if error <= 1e-10
+                    else "FAIL"
+                )
+
+            else:
+
+                old = np.nan
+                new = row["Positive_Coverage"]
+                error = np.nan
+                status = "UNVERIFIED"
+
+            previous_reconciliation.append({
+                **{
+                    key: row[key]
+                    for key in keys
+                },
+                "Previous_Value": old,
+                "Current_Value": new,
+                "Absolute_Error": error,
+                "Matching_Rows": len(matches),
+                "Status": status
+            })
+
+    else:
+
+        previous_reconciliation.append({
+            "Status": "UNVERIFIED",
+            "Details": (
+                "Cell 27F schema differs. "
+                "Manual reconciliation required."
+            ),
+            "Available_Columns": " | ".join(
+                previous.columns
+            )
+        })
+
+else:
+
+    previous_reconciliation.append({
+        "Status": "UNVERIFIED",
+        "Details": "Previous fairness artifact not found."
+    })
+
+previous_reconciliation_df = pd.DataFrame(
+    previous_reconciliation
+)
+
+if (
+    previous_reconciliation_df["Status"]
+    == "FAIL"
+).any():
+
+    raise RuntimeError(
+        "Subgroup results differ from matched Cell 27F rows. "
+        "Investigate evaluation population and weighting "
+        "before interpreting the results."
+    )
+
+# ============================================================
+# 20. PUBLICATION TABLES
+# ============================================================
+
+print("\nSTEP 16 — Building publication tables")
+
+primary_performance = performance_df.loc[
+    performance_df["Probability_Scenario"]
+    == PRIMARY_SCENARIO
+].copy()
+
+primary_coverage = bootstrap_df.loc[
+    (
+        bootstrap_df["Probability_Scenario"]
+        == PRIMARY_SCENARIO
+    )
+    & bootstrap_df["Metric"].isin([
+        "Overall_Coverage",
+        "Positive_Coverage",
+        "Negative_Coverage",
+        "Deferral_Rate"
+    ])
+].copy()
+
+primary_disparities = disparity_df.loc[
+    (
+        disparity_df["Probability_Scenario"]
+        == PRIMARY_SCENARIO
+    )
+    & disparity_df["Metric"].isin([
+        "AUROC",
+        "Positive_Coverage",
+        "Negative_Coverage",
+        "Overall_Coverage",
+        "Deferral_Rate",
+        "Referral_Rate"
+    ])
+].copy()
+
+primary_age_contrasts = pairwise_df.loc[
+    (
+        pairwise_df["Probability_Scenario"]
+        == PRIMARY_SCENARIO
+    )
+    & (pairwise_df["Grouping"] == "Age_Group")
+    & (pairwise_df["Group_A"] == "60+")
+    & (pairwise_df["Group_B"] == "20-39")
+].copy()
+
+primary_age_mechanism = decomposition_df.loc[
+    (
+        decomposition_df["Probability_Scenario"]
+        == PRIMARY_SCENARIO
+    )
+    & (
+        decomposition_df["Grouping"]
+        == "Age_Group"
+    )
+].copy()
+
+primary_sex_race = primary_performance.loc[
+    primary_performance["Grouping"].isin([
+        "Sex_Group",
+        "Race_Ethnicity_Group"
+    ])
+].copy()
+
+# ============================================================
+# 21. FIGURE 29.1 — AGE-SPECIFIC POSITIVE SCORE CDF
+# ============================================================
+
+print("\nSTEP 17 — Generating publication figures")
+
+fig, axes = plt.subplots(
+    1, 2,
+    figsize=(13, 5.5),
+    sharex=True,
+    sharey=True
+)
+
+age_colors = {
+    "20-39": "#0072B2",
+    "40-59": "#E69F00",
+    "60+": "#009E73"
+}
+
+for ax, model in zip(
+    axes,
+    PRIMARY_MODELS
+):
+
+    for group in GROUP_ORDER["Age_Group"]:
+
+        subset = cdf_df.loc[
+            (cdf_df["Model_ID"] == model)
+            & (
+                cdf_df["Probability_Scenario"]
+                == PRIMARY_SCENARIO
+            )
+            & (
+                cdf_df["Grouping"]
+                == "Age_Group"
+            )
+            & (cdf_df["Group"] == group)
+            & (cdf_df["Observed_Class"] == 1)
+        ].sort_values("Probability")
+
+        ax.step(
+            np.r_[
+                0,
+                subset["Probability"].to_numpy(),
+                1
+            ],
+            np.r_[
+                0,
+                subset["Weighted_CDF"].to_numpy(),
+                1
+            ],
+            where="post",
+            color=age_colors[group],
+            linewidth=2,
+            label=f"Age {group}"
+        )
+
+    for method, linestyle in [
+        ("Marginal", "--"),
+        ("Mondrian", ":")
+    ]:
+
+        cfg = config_lookup[
+            config_id(
+                model,
+                PRIMARY_SCENARIO,
+                method
+            )
+        ]
+
+        threshold = 1 - float(
+            cfg["Q1"]
+        )
+
+        ax.axvline(
+            threshold,
+            color="black",
+            linestyle=linestyle,
+            linewidth=1.5,
+            label=(
+                f"{method}: "
+                f"{threshold:.3f}"
+            )
+        )
+
+    ax.set_title(
+        model,
+        fontweight="bold"
+    )
+
+    ax.set_xlabel(
+        "Predicted albuminuria probability"
+    )
+
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1.02)
+
+    ax.grid(alpha=0.15)
+
+axes[0].set_ylabel(
+    "Weighted cumulative proportion\n"
+    "among observed positive cases"
+)
+
+for ax in axes:
+
+    ax.legend(
+        fontsize=8,
+        loc="lower right"
+    )
+
+fig.tight_layout()
+
+save_figure(
+    fig,
+    "Figure_29_01_Age_Positive_Score_CDF.png"
+)
+
+# ============================================================
+# 22. FIGURES 29.2–29.4 — COVERAGE BY DEMOGRAPHICS
+# ============================================================
+
+for grouping, number in [
+    ("Age_Group", "02"),
+    ("Sex_Group", "03"),
+    ("Race_Ethnicity_Group", "04")
+]:
+
+    groups = GROUP_ORDER[grouping]
+
+    fig, axes = plt.subplots(
+        1, 2,
+        figsize=(
+            15 if grouping == "Race_Ethnicity_Group"
+            else 12,
+            6
+        ),
+        sharey=True
+    )
+
+    x = np.arange(
+        len(groups)
+    )
+
+    width = 0.34
+
+    for ax, model in zip(
+        axes,
+        PRIMARY_MODELS
+    ):
+
+        for method, offset in [
+            ("Marginal", -width / 2),
+            ("Mondrian", width / 2)
+        ]:
+
+            for i, group in enumerate(groups):
+
+                key = (
+                    model,
+                    PRIMARY_SCENARIO,
+                    method,
+                    grouping,
+                    group
+                )
+
+                estimate = point_store[key][
+                    "Positive_Coverage"
+                ]
+
+                eligible = eligibility_lookup[
+                    (grouping, group)
+                ]
+
+                ax.bar(
+                    x[i] + offset,
+                    estimate * 100,
+                    width=width,
+                    color=COLORS[method],
+                    alpha=1 if eligible else 0.45,
+                    hatch=None if eligible else "//",
+                    label=method if i == 0 else None
+                )
+
+                if eligible:
+
+                    lower, upper, fraction = (
+                        percentile_ci(
+                            boot_store[key][
+                                "Positive_Coverage"
+                            ]
+                        )
+                    )
+
+                    if (
+                        np.isfinite(lower)
+                        and np.isfinite(upper)
+                    ):
+
+                        # Plot CI endpoints directly,
+                        # allowing asymmetric intervals.
+
+                        xpos = x[i] + offset
+
+                        ax.vlines(
+                            xpos,
+                            lower * 100,
+                            upper * 100,
+                            color="black",
+                            linewidth=1
+                        )
+
+                        ax.hlines(
+                            [lower * 100, upper * 100],
+                            xpos - 0.04,
+                            xpos + 0.04,
+                            color="black",
+                            linewidth=1
+                        )
+
+        ax.axhline(
+            90,
+            color="black",
+            linestyle="--",
+            linewidth=1,
+            label="Nominal coverage"
+        )
+
+        ax.set_xticks(x)
+
+        ax.set_xticklabels(
+            groups,
+            rotation=35 if len(groups) > 3 else 0,
+            ha="right" if len(groups) > 3 else "center"
+        )
+
+        ax.set_title(
+            model,
+            fontweight="bold"
+        )
+
+        ax.set_ylim(0, 108)
+
+        ax.grid(
+            axis="y",
+            alpha=0.15
+        )
+
+    axes[0].set_ylabel(
+        "Positive-class coverage (%)"
+    )
+
+    axes[0].legend(
+        fontsize=9
+    )
+
+    fig.tight_layout()
+
+    save_figure(
+        fig,
+        f"Figure_29_{number}_{grouping}_Coverage.png"
+    )
+
+# ============================================================
+# 23. FIGURE 29.5 — AGE-SPECIFIC COVERAGE GAINS
+# ============================================================
+
+fig, axes = plt.subplots(
+    1, 2,
+    figsize=(12, 5.5),
+    sharey=True
+)
+
+for ax, model in zip(
+    axes,
+    PRIMARY_MODELS
+):
+
+    groups = GROUP_ORDER["Age_Group"]
+
+    subset = primary_age_mechanism.loc[
+        primary_age_mechanism["Model_ID"]
+        == model
+    ].set_index("Group").loc[groups]
+
+    base = (
+        subset["Marginal_Positive_Coverage"]
+        .to_numpy() * 100
+    )
+
+    gain = (
+        subset["Net_Positive_Coverage_Gain"]
+        .to_numpy() * 100
+    )
+
+    if np.all(gain >= -TOL):
+
+        ax.bar(
+            groups,
+            base,
+            color=COLORS["Marginal"],
+            label="Marginal coverage"
+        )
+
+        ax.bar(
+            groups,
+            gain,
+            bottom=base,
+            color=COLORS["Mondrian"],
+            label="Additional coverage"
+        )
+
+    else:
+
+        ax.bar(
+            groups,
+            gain,
+            color=COLORS["Mondrian"],
+            label="Net coverage change"
+        )
+
+    for i, value in enumerate(gain):
+
+        ax.text(
+            i,
+            (
+                base[i] + value + 2
+                if np.all(gain >= -TOL)
+                else value + 2
+            ),
+            f"{value:+.1f} pp",
+            ha="center",
+            fontsize=10
+        )
+
+    ax.set_title(
+        model,
+        fontweight="bold"
+    )
+
+    ax.grid(
+        axis="y",
+        alpha=0.15
+    )
+
+axes[0].set_ylabel(
+    "Coverage / coverage gain (%)"
+)
+
+axes[0].legend(
+    fontsize=9
+)
+
+fig.tight_layout()
+
+save_figure(
+    fig,
+    "Figure_29_05_Age_Coverage_Gain.png"
+)
+
+# ============================================================
+# 24. FIGURE 29.6 — CHANGE IN DEMOGRAPHIC GAPS
+# ============================================================
+
+fig, axes = plt.subplots(
+    1, 2,
+    figsize=(12, 5.5),
+    sharex=True
+)
+
+for ax, model in zip(
+    axes,
+    PRIMARY_MODELS
+):
+
+    subset = primary_disparities.loc[
+        (primary_disparities["Model_ID"] == model)
+        & (
+            primary_disparities["Metric"]
+            == "Positive_Coverage"
+        )
+        & (
+            primary_disparities["Comparison"]
+            == "Mondrian_Minus_Marginal_Gap"
+        )
+    ].copy()
+
+    labels = {
+        "Age_Group": "Age",
+        "Sex_Group": "Sex",
+        "Race_Ethnicity_Group": "Race/ethnicity"
+    }
+
+    positions = np.arange(
+        len(subset)
+    )
+
+    for pos, (_, row) in zip(
+        positions,
+        subset.iterrows()
+    ):
+
+        estimate = row["Estimate"] * 100
+
+        lower = row["CI_Lower"] * 100
+        upper = row["CI_Upper"] * 100
+
+        if (
+            np.isfinite(lower)
+            and np.isfinite(upper)
+        ):
+
+            ax.hlines(
+                pos,
+                lower,
+                upper,
+                color="#336699",
+                linewidth=2
+            )
+
+            ax.vlines(
+                [lower, upper],
+                pos - 0.08,
+                pos + 0.08,
+                color="#336699"
+            )
+
+        ax.scatter(
+            estimate,
+            pos,
+            color="#336699",
+            s=45,
+            zorder=5
+        )
+
+    ax.axvline(
+        0,
+        color="black",
+        linestyle="--",
+        linewidth=1
+    )
+
+    ax.set_yticks(
+        positions
+    )
+
+    ax.set_yticklabels([
+        labels[g]
+        for g in subset["Grouping"]
+    ])
+
+    ax.set_title(
+        model,
+        fontweight="bold"
+    )
+
+    ax.set_xlabel(
+        "Change in positive coverage gap (pp)"
+    )
+
+    ax.grid(
+        axis="x",
+        alpha=0.15
+    )
+
+fig.tight_layout()
+
+save_figure(
+    fig,
+    "Figure_29_06_Demographic_Gap_Changes.png"
+)
+
+# ============================================================
+# 25. FIGURE 29.7 — AGE-SPECIFIC CLINICAL TRADE-OFF
+# ============================================================
+
+fig, axes = plt.subplots(
+    1, 2,
+    figsize=(13, 5.5),
+    sharex=True,
+    sharey=True
+)
+
+for ax, model in zip(
+    axes,
+    PRIMARY_MODELS
+):
+
+    for group in GROUP_ORDER["Age_Group"]:
+
+        for method, marker in [
+            ("Marginal", "o"),
+            ("Mondrian", "D")
+        ]:
+
+            key = (
+                model,
+                PRIMARY_SCENARIO,
+                method,
+                "Age_Group",
+                group
+            )
+
+            metrics = point_store[key]
+
+            x = (
+                metrics["Referral_Rate"] * 100
+            )
+
+            z = (
+                metrics["Referral_Sensitivity"] * 100
+            )
+
+            ax.scatter(
+                x,
+                z,
+                color=age_colors[group],
+                marker=marker,
+                s=80,
+                edgecolor="black",
+                label=f"{group}, {method}"
+            )
+
+    ax.set_title(
+        model,
+        fontweight="bold"
+    )
+
+    ax.set_xlabel(
+        "Referral rate (%)"
+    )
+
+    ax.set_xlim(0, 100)
+    ax.set_ylim(0, 103)
+
+    ax.grid(alpha=0.15)
+
+axes[0].set_ylabel(
+    "Referral sensitivity (%)"
+)
+
+axes[0].legend(
+    fontsize=8,
+    loc="lower right"
+)
+
+fig.tight_layout()
+
+save_figure(
+    fig,
+    "Figure_29_07_Age_Clinical_Tradeoff.png"
+)
+
+# ============================================================
+# 26. FIGURE 29.8 — AUROC BY SEX AND RACE
+# ============================================================
+
+fig, axes = plt.subplots(
+    1, 2,
+    figsize=(13, 6),
+    sharex=True
+)
+
+for ax, grouping in zip(
+    axes,
+    ["Sex_Group", "Race_Ethnicity_Group"]
+):
+
+    groups = GROUP_ORDER[grouping]
+
+    positions = np.arange(
+        len(groups)
+    )
+
+    for model, offset, color in [
+        ("M2", -0.12, "#336699"),
+        ("M4", 0.12, "#009E73")
+    ]:
+
+        for pos, group in zip(
+            positions,
+            groups
+        ):
+
+            key = (
+                model,
+                PRIMARY_SCENARIO,
+                "Marginal",
+                grouping,
+                group
+            )
+
+            estimate = point_store[key]["AUROC"]
+
+            ypos = pos + offset
+
+            if eligibility_lookup[
+                (grouping, group)
+            ]:
+
+                lower, upper, fraction = (
+                    percentile_ci(
+                        boot_store[key]["AUROC"]
+                    )
+                )
+
+                if (
+                    np.isfinite(lower)
+                    and np.isfinite(upper)
+                ):
+
+                    ax.hlines(
+                        ypos,
+                        lower,
+                        upper,
+                        color=color,
+                        linewidth=1.5
+                    )
+
+            ax.scatter(
+                estimate,
+                ypos,
+                color=color,
+                s=40,
+                label=model if pos == 0 else None
+            )
+
+    ax.set_yticks(
+        positions
+    )
+
+    ax.set_yticklabels(
+        groups
+    )
+
+    ax.invert_yaxis()
+
+    ax.set_xlim(0.3, 1.0)
+
+    ax.set_xlabel("AUROC")
+
+    ax.set_title(
+        "Sex" if grouping == "Sex_Group"
+        else "Race/ethnicity",
+        fontweight="bold"
+    )
+
+    ax.legend()
+
+    ax.grid(
+        axis="x",
+        alpha=0.15
+    )
+
+fig.tight_layout()
+
+save_figure(
+    fig,
+    "Figure_29_08_Demographic_AUROC.png"
+)
+
+# ============================================================
+# 27. FINAL VALIDATION
+# ============================================================
+
+print("\nSTEP 18 — Final validation")
+
+check(
+    "Expected demographic groups",
+    len(group_df) == 11,
+    len(group_df)
+)
+
+check(
+    "Expected subgroup performance records",
+    len(performance_df) == 88,
+    len(performance_df)
+)
+
+check(
+    "Expected coverage decomposition records",
+    len(decomposition_df) == 44,
+    len(decomposition_df)
+)
+
+check(
+    "Expected publication figures",
+    len(figure_paths) == 8,
+    len(figure_paths)
+)
+
+check(
+    "All publication figures exist",
+    all(
+        Path(p).exists()
+        for p in figure_paths
+    )
+)
+
+check(
+    "No duplicated subgroup performance records",
+    not performance_df.duplicated([
+        "Model_ID",
+        "Probability_Scenario",
+        "Method",
+        "Grouping",
+        "Group"
+    ]).any()
+)
+
+# Validate bounded metrics with tolerance.
+# Do not hide substantive numerical errors.
+
+bounded_metrics = [
+    "AUROC",
+    "Brier_Score",
+    "Overall_Coverage",
+    "Positive_Coverage",
+    "Negative_Coverage",
+    "Deferral_Rate",
+    "Positive_Deferral_Rate",
+    "Negative_Deferral_Rate",
+    "Empty_Set_Rate",
+    "Selective_Risk",
+    "Referral_Rate",
+    "Referral_Sensitivity",
+    "Referral_Specificity"
+]
+
+for metric in bounded_metrics:
+
+    values = performance_df[
+        metric
+    ].to_numpy(dtype=float)
+
+    finite = values[
+        np.isfinite(values)
+    ]
+
+    check(
+        f"Metric bounds: {metric}",
+        (finite >= -TOL).all()
+        and (finite <= 1 + TOL).all()
+    )
+
+    if np.isnan(values).any():
+
+        checks.append({
+            "Check": f"Undefined metric: {metric}",
+            "Status": "UNVERIFIED",
+            "Critical": False,
+            "Details": (
+                f"{np.isnan(values).sum()} undefined "
+                "values retained; inspect denominators."
+            )
+        })
+
+# Validate confidence intervals when available.
+# Undefined or insufficient-support intervals
+# are not replaced with zeros.
+
+for name, table in [
+    ("Subgroup", bootstrap_df),
+    ("Disparity", disparity_df),
+    ("Pairwise", pairwise_df),
+    ("Improvement", improvement_df),
+    ("Calibration", calibration_df)
+]:
+
+    valid = (
+        table["CI_Lower"].notna()
+        & table["CI_Upper"].notna()
+    )
+
+    check(
+        f"{name}: ordered confidence intervals",
+        (
+            table.loc[valid, "CI_Lower"]
+            <= table.loc[valid, "CI_Upper"]
+        ).all()
+    )
+
+    insufficient = (
+        table["Valid_Fraction"].notna()
+        & (
+            table["Valid_Fraction"]
+            < MIN_VALID_FRACTION
+        )
+    )
+
+    if insufficient.any():
+
+        checks.append({
+            "Check": f"{name}: bootstrap support",
+            "Status": "UNVERIFIED",
+            "Critical": False,
+            "Details": (
+                f"{int(insufficient.sum())} estimates "
+                "with insufficient valid replicates."
+            )
+        })
+
+# Verify that no frozen inputs changed during analysis.
+
+check(
+    "Frozen temporal predictions unchanged",
+    sha256_file(temporal_path)
+    == c27e.get(
+        "Temporal_Decisions_SHA256",
+        c27e.get("Selective_Predictions_SHA256")
+    )
+)
+
+check(
+    "Bootstrap factor file unchanged",
+    sha256_file(factor_path)
+    == factor_info["SHA256"]
+)
+
+check(
+    "Bootstrap PSU frame unchanged",
+    sha256_file(frame_path)
+    == frame_info["SHA256"]
+)
+
+checks_df = pd.DataFrame(checks)
+
+# ============================================================
+# 28. EXECUTIVE SUMMARY
+# ============================================================
+
+summary = {
+    "Version": VERSION,
+
+    "Timestamp_UTC": datetime.now(
+        timezone.utc
+    ).isoformat(),
+
+    "Analysis_Type": "Posthoc_Exploratory",
+
+    "Temporal_N": len(y),
+
+    "Positive_N": int(y.sum()),
+
+    "Weighted_Prevalence": weighted_mean(
+        y, w
+    ),
+
+    "Primary_Models": ", ".join(
+        PRIMARY_MODELS
+    ),
+
+    "Primary_Scenario": PRIMARY_SCENARIO,
+
+    "Alpha": ALPHA,
+
+    "Clinical_Threshold": CLINICAL_THRESHOLD,
+
+    "Demographic_Groupings": len(
+        GROUPINGS
+    ),
+
+    "Demographic_Groups": len(
+        group_df
+    ),
+
+    "Eligible_Subgroups": int(
+        group_df[
+            "Eligible_For_Inference"
+        ].sum()
+    ),
+
+    "Descriptive_Only_Subgroups": int(
+        (
+            ~group_df[
+                "Eligible_For_Inference"
+            ]
+        ).sum()
+    ),
+
+    "Subgroup_Performance_Records": len(
+        performance_df
+    ),
+
+    "Bootstrap_CI_Records": len(
+        bootstrap_df
+    ),
+
+    "Disparity_Records": len(
+        disparity_df
+    ),
+
+    "Pairwise_Contrast_Records": len(
+        pairwise_df
+    ),
+
+    "Coverage_Improvement_Records": len(
+        improvement_df
+    ),
+
+    "Bootstrap_Replicates": N_BOOTSTRAP,
+
+    "Maximum_Coverage_Decomposition_Error": float(
+        reproduction_df[
+            "Absolute_Error"
+        ].max()
+    ),
+
+    "Maximum_Gain_Decomposition_Error": float(
+        decomposition_df[
+            "Decomposition_Error"
+        ].max()
+    ),
+
+    "Figures_Created": len(
+        figure_paths
+    ),
+
+    "Passed_Checks": int(
+        (
+            checks_df["Status"] == "PASS"
+        ).sum()
+    ),
+
+    "Failed_Checks": int(
+        (
+            checks_df["Status"] == "FAIL"
+        ).sum()
+    ),
+
+    "Unverified_Checks": int(
+        (
+            checks_df["Status"] == "UNVERIFIED"
+        ).sum()
+    ),
+
+    "Previous_Results_Matched": int(
+        (
+            previous_reconciliation_df["Status"]
+            == "PASS"
+        ).sum()
+    ),
+
+    "Previous_Results_Unverified": int(
+        (
+            previous_reconciliation_df["Status"]
+            == "UNVERIFIED"
+        ).sum()
+    ),
+
+    "Model_Retraining_Performed": False,
+
+    "Probability_Recalibration_Performed": False,
+
+    "Conformal_Refitting_Performed": False,
+
+    "Subgroup_Threshold_Optimization_Performed": False,
+
+    "Original_Protocol_Modified": False,
+
+    "Multiplicity_Adjustment": "None",
+
+    "Causal_Interpretation_Supported": False
+}
+
+# ============================================================
+# 29. SAVE BOOTSTRAP ARRAYS
+# ============================================================
+
+print("\nSTEP 19 — Saving bootstrap results")
+
+# Save replicate-level estimates for future
+# independent verification.
+
+bootstrap_index = []
+bootstrap_arrays = []
+
+for key, metrics in boot_store.items():
+
+    model, scenario, method, grouping, group = key
+
+    for metric, values in metrics.items():
+
+        bootstrap_index.append({
+            "Column_Index": len(
+                bootstrap_arrays
+            ),
+            "Model_ID": model,
+            "Probability_Scenario": scenario,
+            "Method": method,
+            "Grouping": grouping,
+            "Group": group,
+            "Metric": metric
+        })
+
+        bootstrap_arrays.append(
+            np.asarray(
+                values,
+                dtype=np.float64
+            )
+        )
+
+bootstrap_matrix = np.column_stack(
+    bootstrap_arrays
+)
+
+bootstrap_matrix_path = (
+    ARTIFACT_DIR /
+    "Cell29_Bootstrap_Metrics.npy"
+)
+
+np.save(
+    bootstrap_matrix_path,
+    bootstrap_matrix
+)
+
+bootstrap_index_df = pd.DataFrame(
+    bootstrap_index
+)
+
+# ============================================================
+# 30. EXPORT ANALYTICAL ARTIFACTS
+# ============================================================
+
+print("\nSTEP 20 — Exporting analytical artifacts")
+
+artifact_tables = {
+    "Subgroup_Registry": group_df,
+
+    "Subgroup_Performance": performance_df,
+
+    "Subgroup_Bootstrap_CI": bootstrap_df,
+
+    "Class_Conditional_Distributions": distribution_df,
+
+    "Weighted_Empirical_CDF": cdf_df,
+
+    "Threshold_Analysis": threshold_df,
+
+    "Coverage_Decomposition": decomposition_df,
+
+    "Coverage_Reproduction": reproduction_df,
+
+    "Demographic_Disparities": disparity_df,
+
+    "Pairwise_Contrasts": pairwise_df,
+
+    "Within_Group_Improvements": improvement_df,
+
+    "Calibration_Sensitivity": calibration_df,
+
+    "Primary_Performance": primary_performance,
+
+    "Primary_Coverage": primary_coverage,
+
+    "Primary_Disparities": primary_disparities,
+
+    "Primary_Age_Contrasts": primary_age_contrasts,
+
+    "Primary_Age_Mechanism": primary_age_mechanism,
+
+    "Primary_Sex_Race": primary_sex_race,
+
+    "Previous_Result_Reconciliation": (
+        previous_reconciliation_df
+    ),
+
+    "Bootstrap_Metric_Index": bootstrap_index_df,
+
+    "Validation_Checks": checks_df
+}
+
+output_artifacts = []
+
+for name, table in artifact_tables.items():
+
+    path = ARTIFACT_DIR / (
+        f"Cell29_{name}.parquet"
+    )
+
+    table.to_parquet(
+        path,
+        index=False
+    )
+
+    saved = pd.read_parquet(
+        path
+    )
+
+    if len(saved) != len(table):
+
+        raise RuntimeError(
+            f"Artifact row mismatch: {name}"
+        )
+
+    output_artifacts.append({
+        "Artifact": name,
+        "Path": str(
+            path.relative_to(BASE)
+        ),
+        "SHA256": sha256_file(path),
+        "Rows": len(table),
+        "Size_Bytes": path.stat().st_size
+    })
+
+    print(
+        f"[SAVED] {path.name} "
+        f"({len(table):,} rows)"
+    )
+
+output_artifacts.append({
+    "Artifact": "Bootstrap_Metrics",
+    "Path": str(
+        bootstrap_matrix_path.relative_to(BASE)
+    ),
+    "SHA256": sha256_file(
+        bootstrap_matrix_path
+    ),
+    "Shape": list(
+        bootstrap_matrix.shape
+    ),
+    "Size_Bytes": (
+        bootstrap_matrix_path.stat().st_size
+    )
+})
+
+# ============================================================
+# 31. EXPORT EXCEL REPORT
+# ============================================================
+
+print("\nSTEP 21 — Exporting Excel report")
+
+report_path = (
+    OUTPUT_DIR /
+    "29_Extended_Demographic_Equity_Analysis.xlsx"
+)
+
+excel_tables = {
+    "Executive_Summary": pd.DataFrame([
+        {
+            "Item": k,
+            "Value": v
+        }
+        for k, v in summary.items()
+    ]),
+
+    "Subgroup_Registry": group_df,
+
+    "Primary_Performance": primary_performance,
+
+    "Primary_Coverage_CI": primary_coverage,
+
+    "Primary_Disparities": primary_disparities,
+
+    "Primary_Age_Contrasts": primary_age_contrasts,
+
+    "Primary_Age_Mechanism": primary_age_mechanism,
+
+    "Primary_Sex_Race": primary_sex_race,
+
+    "All_Subgroup_Performance": performance_df,
+
+    "All_Subgroup_CI": bootstrap_df,
+
+    "Score_Distributions": distribution_df,
+
+    "Threshold_Analysis": threshold_df,
+
+    "Coverage_Decomposition": decomposition_df,
+
+    "Coverage_Reproduction": reproduction_df,
+
+    "All_Disparities": disparity_df,
+
+    "Pairwise_Contrasts": pairwise_df,
+
+    "Within_Group_Improvements": improvement_df,
+
+    "Calibration_Sensitivity": calibration_df,
+
+    "Previous_Reconciliation": (
+        previous_reconciliation_df
+    ),
+
+    "Validation_Checks": checks_df,
+
+    "Artifact_Manifest": pd.DataFrame([
+        {
+            k: (
+                json.dumps(v)
+                if isinstance(v, (list, dict))
+                else v
+            )
+            for k, v in artifact.items()
+        }
+        for artifact in output_artifacts
+    ])
+}
+
+with pd.ExcelWriter(
+    report_path,
+    engine="openpyxl"
+) as writer:
+
+    for name, table in excel_tables.items():
+
+        table.to_excel(
+            writer,
+            sheet_name=name[:31],
+            index=False
+        )
+
+    for ws in writer.book.worksheets:
+
+        ws.freeze_panes = "A2"
+
+        ws.auto_filter.ref = ws.dimensions
+
+        for cell in ws[1]:
+
+            cell.font = Font(
+                bold=True,
+                color="FFFFFF"
+            )
+
+            cell.fill = PatternFill(
+                "solid",
+                fgColor="17365D"
+            )
+
+            cell.alignment = Alignment(
+                vertical="center",
+                wrap_text=True
+            )
+
+        ws.row_dimensions[1].height = 32
+
+        for column in ws.columns:
+
+            values = [
+                len(str(cell.value))
+                for cell in list(column)[:200]
+                if cell.value is not None
+            ]
+
+            width = min(
+                max(
+                    max(values, default=10) + 3,
+                    13
+                ),
+                65
+            )
+
+            ws.column_dimensions[
+                get_column_letter(
+                    column[0].column
+                )
+            ].width = width
+
+        for row in ws.iter_rows(
+            min_row=2
+        ):
+
+            for cell in row:
+
+                if isinstance(
+                    cell.value,
+                    float
+                ):
+
+                    if (
+                        cell.value != 0
+                        and abs(cell.value) < 1e-6
+                    ):
+
+                        cell.number_format = (
+                            "0.000E+00"
+                        )
+
+                    else:
+
+                        cell.number_format = (
+                            "0.000000"
+                        )
+
+                if cell.value == "PASS":
+
+                    cell.fill = PatternFill(
+                        "solid",
+                        fgColor="E2F0D9"
+                    )
+
+                elif cell.value == "FAIL":
+
+                    cell.fill = PatternFill(
+                        "solid",
+                        fgColor="FCE4D6"
+                    )
+
+                elif cell.value == "UNVERIFIED":
+
+                    cell.fill = PatternFill(
+                        "solid",
+                        fgColor="FFF2CC"
+                    )
+
+with pd.ExcelFile(
+    report_path
+) as workbook:
+
+    saved_sheets = workbook.sheet_names
+
+check(
+    "Excel report worksheets verified",
+    set(saved_sheets)
+    == set(
+        name[:31]
+        for name in excel_tables
+    )
+)
+
+# ============================================================
+# 32. SAVE REGISTRY AND CHECKPOINT
+# ============================================================
+
+print("\nSTEP 22 — Saving registry and checkpoint")
+
+registry_path = (
+    OUTPUT_DIR /
+    "Extended_Demographic_Equity_Registry.json"
+)
+
+registry = {
+    **summary,
+
+    "Input_Artifacts": {
+        "Temporal_Decisions": {
+            "Path": str(
+                temporal_path.relative_to(BASE)
+            ),
+            "SHA256": sha256_file(
+                temporal_path
+            )
+        },
+
+        "Harmonized_Demographics": {
+            "Path": str(
+                harmonized_path.relative_to(BASE)
+            ),
+            "SHA256": sha256_file(
+                harmonized_path
+            )
+        },
+
+        "Conformal_Registry": {
+            "Path": str(
+                conformal_registry_path.relative_to(BASE)
+            ),
+            "SHA256": sha256_file(
+                conformal_registry_path
+            )
+        },
+
+        "Bootstrap_Factors": {
+            "Path": str(
+                factor_path.relative_to(BASE)
+            ),
+            "SHA256": sha256_file(
+                factor_path
+            )
+        },
+
+        "Bootstrap_PSU_Frame": {
+            "Path": str(
+                frame_path.relative_to(BASE)
+            ),
+            "SHA256": sha256_file(
+                frame_path
+            )
+        },
+
+        "Cell28_Registry": {
+            "Path": str(
+                cell28_registry_path.relative_to(BASE)
+            ),
+            "SHA256": sha256_file(
+                cell28_registry_path
+            )
+        }
+    },
+
+    "Subgroup_Definitions": GROUP_ORDER,
+
+    "Minimum_Subgroup_Requirements": {
+        "N": MIN_N,
+        "Positive_N": MIN_POSITIVE,
+        "Negative_N": MIN_NEGATIVE,
+        "ESS": MIN_ESS,
+        "Class_ESS": MIN_CLASS_ESS
+    },
+
+    "Output_Artifacts": output_artifacts,
+
+    "Report_Path": str(
+        report_path.relative_to(BASE)
+    ),
+
+    "Report_SHA256": sha256_file(
+        report_path
+    ),
+
+    "Figures": [
+        {
+            "Path": str(
+                p.relative_to(BASE)
+            ),
+            "SHA256": sha256_file(p)
+        }
+        for p in figure_paths
+    ],
+
+    "Methodological_Notes": [
+
+        "All analyses are post-hoc and exploratory.",
+
+        "All models, calibrators and conformal thresholds "
+        "were retained without modification.",
+
+        "Positive-class coverage is conditional on "
+        "observed positive outcome status.",
+
+        "Differences in prevalence alone do not explain "
+        "differences in positive-class coverage.",
+
+        "Coverage gain decomposition identifies probability "
+        "mass crossing the shared conformal thresholds.",
+
+        "This decomposition is arithmetic rather than causal.",
+
+        "Subgroups with insufficient sample size or effective "
+        "sample size are retained for descriptive reporting "
+        "but excluded from disparity inference.",
+
+        "Survey bootstrap factors were reused from the "
+        "previously audited temporal analysis.",
+
+        "Confidence intervals condition on frozen predictions "
+        "and do not include model training uncertainty.",
+
+        "Paired subgroup contrasts use identical survey "
+        "replicates.",
+
+        "Max-min disparity intervals are exploratory and may "
+        "be affected by selection of extreme groups.",
+
+        "Fixed age and sex contrasts are also reported.",
+
+        "No multiplicity adjustment was applied.",
+
+        "Degenerate bootstrap intervals do not establish "
+        "absence of population uncertainty.",
+
+        "Race and ethnicity categories are descriptive "
+        "survey classifications and should not be "
+        "interpreted as biological causal mechanisms.",
+
+        "Results concern observed albuminuria among "
+        "participants eligible for the weighted analysis.",
+
+        "Missing or ambiguous reconciliation with Cell 27F "
+        "requires manual review before manuscript submission."
+    ]
+}
+
+with open(
+    registry_path,
+    "w",
+    encoding="utf-8"
+) as f:
+
+    json.dump(
+        registry,
+        f,
+        indent=4,
+        default=str
+    )
+
+for artifact in output_artifacts:
+
+    path = resolve_path(
+        artifact["Path"]
+    )
+
+    if sha256_file(path) != artifact["SHA256"]:
+
+        raise RuntimeError(
+            f"Output artifact hash mismatch: {path.name}"
+        )
+
+checkpoint = {
+    **summary,
+
+    "Cell29_Completed": True,
+
+    "Report_Path": str(
+        report_path.relative_to(BASE)
+    ),
+
+    "Report_SHA256": sha256_file(
+        report_path
+    ),
+
+    "Registry_Path": str(
+        registry_path.relative_to(BASE)
+    ),
+
+    "Registry_SHA256": sha256_file(
+        registry_path
+    ),
+
+    "All_Output_Artifacts_Verified": True,
+
+    "Manuscript_Revision_Ready": (
+        summary["Failed_Checks"] == 0
+    ),
+
+    "Scientific_Review_Required": True,
+
+    "Journal_Submission_Ready": False
+}
+
+checkpoint_path = (
+    CHECKPOINT_DIR /
+    "Cell_29_Checkpoint.json"
+)
+
+with open(
+    checkpoint_path,
+    "w",
+    encoding="utf-8"
+) as f:
+
+    json.dump(
+        checkpoint,
+        f,
+        indent=4,
+        default=str
+    )
+
+check(
+    "Final checkpoint verified",
+    load_json(checkpoint_path)
+    .get("Cell29_Completed") is True
+)
+
+# ============================================================
+# 33. FINAL OUTPUT
+# ============================================================
+
+print("\n" + "=" * 80)
+print("CELL 29 — FINAL SUMMARY")
+print("=" * 80)
+
+for key, value in summary.items():
+
+    print(f"{key}: {value}")
+
+print("\n" + "=" * 80)
+print("AGE-SPECIFIC COVERAGE MECHANISM")
+print("=" * 80)
+
+print(
+    primary_age_mechanism[
+        [
+            "Model_ID",
+            "Group",
+            "Marginal_Positive_Coverage",
+            "Mondrian_Positive_Coverage",
+            "Net_Positive_Coverage_Gain",
+            "Newly_Covered_Positive_Mass"
+        ]
+    ].round(6).to_string(index=False)
+)
+
+print("\n" + "=" * 80)
+print("POSITIVE COVERAGE DISPARITY CHANGES")
+print("=" * 80)
+
+print(
+    primary_disparities.loc[
+        (
+            primary_disparities["Metric"]
+            == "Positive_Coverage"
+        ),
+        [
+            "Model_ID",
+            "Grouping",
+            "Comparison",
+            "Estimate",
+            "CI_Lower",
+            "CI_Upper"
+        ]
+    ].round(6).to_string(index=False)
+)
+
+print("\n" + "=" * 80)
+print("FIXED AGE CONTRAST: 60+ MINUS 20-39")
+print("=" * 80)
+
+print(
+    primary_age_contrasts.loc[
+        (
+            primary_age_contrasts["Metric"]
+            == "Positive_Coverage"
+        ),
+        [
+            "Model_ID",
+            "Comparison",
+            "Difference",
+            "CI_Lower",
+            "CI_Upper"
+        ]
+    ].round(6).to_string(index=False)
+)
+
+print("\n" + "=" * 80)
+print("SEX AND RACE/ETHNICITY RESULTS")
+print("=" * 80)
+
+print(
+    primary_sex_race.loc[
+        primary_sex_race["Method"] == "Mondrian",
+        [
+            "Model_ID",
+            "Grouping",
+            "Group",
+            "AUROC",
+            "Positive_Coverage",
+            "Negative_Coverage",
+            "Deferral_Rate",
+            "Referral_Rate",
+            "Eligible_For_Inference"
+        ]
+    ].round(6).to_string(index=False)
+)
+
+print("\n" + "=" * 80)
+print("FINAL VALIDATION STATUS")
+print("=" * 80)
+
+print(
+    pd.DataFrame(checks)["Status"]
+    .value_counts()
+    .to_string()
+)
+
+print("\nReport saved to:")
+print(report_path)
+
+print("\nFigures saved to:")
+print(FIGURE_DIR)
+
+print("\nAnalytical artifacts saved to:")
+print(ARTIFACT_DIR)
+
+print("\nCheckpoint saved to:")
+print(checkpoint_path)
+
+print("\n" + "=" * 80)
+print("CELL 29 COMPLETED")
+print("MANUSCRIPT REVISION — PENDING SCIENTIFIC REVIEW")
+print("=" * 80)

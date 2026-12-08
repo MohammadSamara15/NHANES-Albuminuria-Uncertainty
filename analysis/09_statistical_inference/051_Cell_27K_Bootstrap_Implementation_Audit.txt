@@ -1,0 +1,1659 @@
+
+# ============================================================
+# CELL 27K
+# FINAL BOOTSTRAP IMPLEMENTATION AUDIT
+# Version: 27K.1.0
+# ============================================================
+
+from google.colab import drive
+drive.mount('/content/drive')
+
+import os
+import json
+import hashlib
+import traceback
+import re
+from pathlib import Path
+from datetime import datetime, timezone
+
+import numpy as np
+import pandas as pd
+
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
+
+BASE = Path("/content/drive/MyDrive/NHANES_Research")
+
+CHECKPOINT_DIR = BASE / "09_Checkpoints"
+
+INFERENCE_DIR = (
+    BASE / "07_Results" / "Temporal_Validation"
+    / "27H_Statistical_Inference"
+)
+
+AUDIT_DIR = (
+    BASE / "07_Results" / "Temporal_Validation"
+    / "27K_Bootstrap_Implementation_Audit"
+)
+
+AUDIT_DIR.mkdir(parents=True, exist_ok=True)
+
+REGISTRY_PATH = (
+    BASE / "06_Uncertainty" / "Survey_Adjusted_Inference"
+    / "Temporal_Statistical_Inference_Registry.json"
+)
+
+N_EXPECTED_BOOTSTRAP = 2000
+TOL = 1e-8
+
+AUDIT_VERSION = "27K.1.0"
+
+checks = []
+artifact_records = []
+stratum_records = []
+replicate_records = []
+frame_records = []
+inventory_records = []
+
+verified_cycles = set()
+
+print("=" * 80)
+print("CELL 27K — FINAL BOOTSTRAP IMPLEMENTATION AUDIT")
+print("=" * 80)
+
+# ============================================================
+# 2. HELPER FUNCTIONS
+# ============================================================
+
+def sha256_file(path):
+
+    h = hashlib.sha256()
+
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+
+    return h.hexdigest()
+
+
+def load_json(path):
+
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def resolve_path(path):
+
+    p = Path(str(path))
+
+    if p.is_absolute():
+        return p
+
+    return BASE / p
+
+
+def add_check(category, check, status, details="",
+              cycle="Global", critical=True):
+
+    if status not in ["PASS", "FAIL", "UNVERIFIED"]:
+        raise ValueError("Invalid audit status")
+
+    checks.append({
+        "Category": category,
+        "Cycle": cycle,
+        "Check": check,
+        "Status": status,
+        "Critical": bool(critical),
+        "Details": str(details)
+    })
+
+    print(f"[{status}] {cycle} | {check}")
+
+
+def check_condition(category, check, condition,
+                    details="", cycle="Global",
+                    critical=True):
+
+    add_check(
+        category,
+        check,
+        "PASS" if bool(condition) else "FAIL",
+        details,
+        cycle,
+        critical
+    )
+
+
+def load_checkpoint(cell):
+
+    path = CHECKPOINT_DIR / f"Cell_{cell}_Checkpoint.json"
+
+    if not path.exists():
+        raise FileNotFoundError(path)
+
+    return load_json(path)
+
+
+def normalize_cycle(name):
+
+    name = str(name).lower()
+
+    if (
+        "historical" in name
+        or "2017" in name
+        or "assessment" in name
+    ):
+        return "Historical"
+
+    if "temporal" in name or "2021" in name:
+        return "Temporal"
+
+    return "Unknown"
+
+
+def read_table(path):
+
+    suffix = path.suffix.lower()
+
+    if suffix == ".csv":
+        return pd.read_csv(path)
+
+    if suffix == ".parquet":
+        return pd.read_parquet(path)
+
+    if suffix == ".xlsx":
+        return pd.read_excel(path)
+
+    raise ValueError(f"Unsupported table format: {suffix}")
+
+
+def find_column(df, candidates):
+
+    lookup = {
+        str(c).strip().lower(): c
+        for c in df.columns
+    }
+
+    for candidate in candidates:
+
+        if candidate.lower() in lookup:
+            return lookup[candidate.lower()]
+
+    return None
+
+
+def standardize_design(df):
+
+    stratum_col = find_column(
+        df,
+        [
+            "Survey_Stratum",
+            "SDMVSTRA",
+            "Stratum",
+            "Stratum_ID"
+        ]
+    )
+
+    psu_col = find_column(
+        df,
+        [
+            "Survey_PSU",
+            "SDMVPSU",
+            "PSU",
+            "PSU_ID"
+        ]
+    )
+
+    if stratum_col is None or psu_col is None:
+
+        raise ValueError(
+            "Could not identify stratum and PSU columns. "
+            f"Available columns: {list(df.columns)}"
+        )
+
+    result = df.copy()
+
+    result["Audit_Stratum"] = pd.to_numeric(
+        result[stratum_col],
+        errors="coerce"
+    )
+
+    result["Audit_PSU"] = pd.to_numeric(
+        result[psu_col],
+        errors="coerce"
+    )
+
+    return result
+
+
+def design_keys(df):
+
+    return set(
+        map(
+            tuple,
+            df[
+                ["Audit_Stratum", "Audit_PSU"]
+            ].dropna().drop_duplicates().to_numpy()
+        )
+    )
+
+
+# ============================================================
+# 3. CHECK PREVIOUS STAGES
+# ============================================================
+
+print("\nSTEP 1 — Previous checkpoints")
+
+checkpoints = {}
+
+for cell in ["26", "27A", "27B", "27H", "27I", "27J"]:
+
+    try:
+
+        checkpoints[cell] = load_checkpoint(cell)
+
+        add_check(
+            "Prerequisites",
+            f"Cell {cell} checkpoint exists",
+            "PASS"
+        )
+
+    except Exception as e:
+
+        add_check(
+            "Prerequisites",
+            f"Cell {cell} checkpoint exists",
+            "UNVERIFIED",
+            str(e),
+            critical=(cell in ["26", "27H"])
+        )
+
+c26 = checkpoints.get("26", {})
+c27h = checkpoints.get("27H", {})
+
+check_condition(
+    "Protocol",
+    "Final protocol locked",
+    c26.get("Final_Protocol_Locked") is True
+)
+
+# ============================================================
+# 4. FROZEN ARTIFACT INTEGRITY
+# ============================================================
+
+print("\nSTEP 2 — Frozen artifact integrity")
+
+manifest_path = (
+    BASE / "06_Uncertainty" / "Final_Research_Protocol"
+    / "Frozen_Artifact_Manifest.json"
+)
+
+if manifest_path.exists():
+
+    manifest = load_json(manifest_path)
+
+    expected_manifest_hash = c26.get("Manifest_SHA256")
+
+    if expected_manifest_hash:
+
+        check_condition(
+            "Integrity",
+            "Frozen manifest SHA256",
+            sha256_file(manifest_path) == expected_manifest_hash
+        )
+
+    else:
+
+        add_check(
+            "Integrity",
+            "Frozen manifest SHA256",
+            "UNVERIFIED",
+            "Expected manifest hash not found."
+        )
+
+    artifacts = manifest.get("Artifacts", [])
+
+    check_condition(
+        "Integrity",
+        "Frozen artifact manifest is nonempty",
+        len(artifacts) > 0,
+        f"Artifacts: {len(artifacts)}"
+    )
+
+    for artifact in artifacts:
+
+        raw_path = artifact.get("Path")
+        expected_hash = artifact.get("SHA256")
+
+        if not raw_path or not expected_hash:
+
+            add_check(
+                "Integrity",
+                "Manifest artifact metadata",
+                "UNVERIFIED",
+                str(artifact)
+            )
+
+            continue
+
+        path = resolve_path(raw_path)
+
+        exists = path.exists()
+
+        actual_hash = (
+            sha256_file(path)
+            if exists else None
+        )
+
+        match = (
+            exists
+            and actual_hash == expected_hash
+        )
+
+        artifact_records.append({
+            "Source": "Frozen_Manifest",
+            "Path": str(path),
+            "Exists": exists,
+            "Expected_SHA256": expected_hash,
+            "Actual_SHA256": actual_hash,
+            "Hash_Match": match
+        })
+
+        check_condition(
+            "Integrity",
+            f"Frozen artifact: {path.name}",
+            match
+        )
+
+else:
+
+    add_check(
+        "Integrity",
+        "Frozen manifest exists",
+        "UNVERIFIED",
+        str(manifest_path)
+    )
+
+# ============================================================
+# 5. DISCOVER ACTUAL BOOTSTRAP ARTIFACTS
+# ============================================================
+
+print("\nSTEP 3 — Bootstrap artifact discovery")
+
+registry = {}
+
+if REGISTRY_PATH.exists():
+
+    registry = load_json(REGISTRY_PATH)
+
+    add_check(
+        "Registry",
+        "Inference registry exists",
+        "PASS"
+    )
+
+else:
+
+    add_check(
+        "Registry",
+        "Inference registry exists",
+        "UNVERIFIED",
+        str(REGISTRY_PATH)
+    )
+
+registered_paths = set()
+
+for artifact in registry.get("Output_Artifacts", []):
+
+    raw_path = artifact.get("Path")
+
+    if not raw_path:
+        continue
+
+    path = resolve_path(raw_path)
+
+    registered_paths.add(path)
+
+    expected_hash = artifact.get("SHA256")
+
+    exists = path.exists()
+
+    actual_hash = (
+        sha256_file(path)
+        if exists and path.is_file()
+        else None
+    )
+
+    match = (
+        actual_hash == expected_hash
+        if expected_hash and actual_hash
+        else None
+    )
+
+    artifact_records.append({
+        "Source": "Inference_Registry",
+        "Path": str(path),
+        "Exists": exists,
+        "Expected_SHA256": expected_hash,
+        "Actual_SHA256": actual_hash,
+        "Hash_Match": match
+    })
+
+    if expected_hash:
+
+        check_condition(
+            "Registry_Integrity",
+            f"Registered artifact: {path.name}",
+            exists and match is True
+        )
+
+# Search actual files recursively, including checkpoint folders.
+
+discovered_paths = set()
+
+if INFERENCE_DIR.exists():
+
+    discovered_paths.update(
+        p for p in INFERENCE_DIR.rglob("*")
+        if p.is_file()
+    )
+
+all_paths = sorted(
+    discovered_paths.union(registered_paths),
+    key=lambda p: str(p)
+)
+
+for path in all_paths:
+
+    inventory_records.append({
+        "Path": str(path),
+        "Filename": path.name,
+        "Extension": path.suffix,
+        "Exists": path.exists(),
+        "Registered": path in registered_paths,
+        "Size_Bytes": (
+            path.stat().st_size
+            if path.exists() and path.is_file()
+            else None
+        )
+    })
+
+print(f"\nDiscovered files: {len(all_paths)}")
+
+factor_candidates = [
+    p for p in all_paths
+    if p.exists()
+    and p.suffix.lower() == ".npy"
+    and "factor" in p.name.lower()
+    and "psu" in p.name.lower()
+]
+
+frame_candidates = [
+    p for p in all_paths
+    if p.exists()
+    and p.suffix.lower() in [".csv", ".parquet"]
+    and "psu" in p.name.lower()
+    and "frame" in p.name.lower()
+]
+
+metric_candidates = [
+    p for p in all_paths
+    if p.exists()
+    and p.suffix.lower() == ".npy"
+    and "bootstrap" in p.name.lower()
+    and "metric" in p.name.lower()
+]
+
+print("\nPSU factor files:")
+
+for p in factor_candidates:
+    print("  ", p)
+
+print("\nPSU frame files:")
+
+for p in frame_candidates:
+    print("  ", p)
+
+print("\nBootstrap metric files:")
+
+for p in metric_candidates:
+    print("  ", p)
+
+# ============================================================
+# 6. LOAD INDEPENDENT SURVEY DESIGN SOURCES
+# ============================================================
+
+print("\nSTEP 4 — Independent survey design sources")
+
+historical_source = (
+    BASE / "02_Processed_Data" / "Merged_Cycles"
+    / "NHANES_2017_2020_Merged.parquet"
+)
+
+temporal_source = (
+    BASE / "02_Processed_Data" / "Temporal_Validation"
+    / "Temporal_Full_Survey_Design.parquet"
+)
+
+reference_frames = {}
+
+for cycle, source in [
+    ("Historical", historical_source),
+    ("Temporal", temporal_source)
+]:
+
+    try:
+
+        df = standardize_design(read_table(source))
+
+        valid = df.dropna(
+            subset=["Audit_Stratum", "Audit_PSU"]
+        )
+
+        reference = valid[
+            ["Audit_Stratum", "Audit_PSU"]
+        ].drop_duplicates()
+
+        reference_frames[cycle] = reference
+
+        counts = reference.groupby(
+            "Audit_Stratum"
+        )["Audit_PSU"].nunique()
+
+        frame_records.append({
+            "Cycle": cycle,
+            "Source": "Independent_Full_Survey_Design",
+            "Path": str(source),
+            "Participants": len(valid),
+            "Strata": len(counts),
+            "PSUs": len(reference),
+            "Singleton_Strata": int((counts == 1).sum())
+        })
+
+        check_condition(
+            "Survey_Design",
+            "No singleton strata in full survey design",
+            (counts >= 2).all(),
+            f"Strata={len(counts)}, PSUs={len(reference)}",
+            cycle
+        )
+
+    except Exception as e:
+
+        add_check(
+            "Survey_Design",
+            "Independent full survey design available",
+            "UNVERIFIED",
+            str(e),
+            cycle
+        )
+
+# ============================================================
+# 7. VERIFY RAO-WU PSU FACTORS
+# ============================================================
+
+print("\nSTEP 5 — Rao-Wu factor verification")
+
+# For stratum h with n_h PSUs:
+#
+# Draw n_h - 1 PSUs with replacement.
+#
+# m_hi = number of times PSU i is selected.
+#
+# g_hi = [n_h / (n_h - 1)] * m_hi
+#
+# Required identities:
+#
+# m_hi is a nonnegative integer.
+# sum_i(m_hi) = n_h - 1.
+# sum_i(g_hi) = n_h.
+#
+# These checks establish structural consistency,
+# not the complete provenance of the random draws.
+
+def audit_cycle(cycle):
+
+    print("\n" + "-" * 70)
+    print(f"AUDITING {cycle.upper()} BOOTSTRAP")
+    print("-" * 70)
+
+    factors = [
+        p for p in factor_candidates
+        if normalize_cycle(p.name) == cycle
+    ]
+
+    frames = [
+        p for p in frame_candidates
+        if normalize_cycle(p.name) == cycle
+    ]
+
+    # Avoid silently choosing between ambiguous files.
+
+    if len(factors) != 1 or len(frames) != 1:
+
+        add_check(
+            "Bootstrap_Artifacts",
+            "Unique factor and frame files identified",
+            "UNVERIFIED",
+            f"Factors={list(map(str, factors))}; "
+            f"Frames={list(map(str, frames))}",
+            cycle
+        )
+
+        return
+
+    factor_path = factors[0]
+    frame_path = frames[0]
+
+    frame = standardize_design(
+        read_table(frame_path)
+    ).reset_index(drop=True)
+
+    factor_matrix = np.load(
+        factor_path,
+        allow_pickle=False
+    )
+
+    check_condition(
+        "Bootstrap_Artifacts",
+        "Factor matrix is two-dimensional",
+        factor_matrix.ndim == 2,
+        f"Shape={factor_matrix.shape}",
+        cycle
+    )
+
+    if factor_matrix.ndim != 2:
+        return
+
+    n_psu = len(frame)
+
+    # Accept either documented array orientation,
+    # but record any transposition.
+
+    transposed = False
+
+    if factor_matrix.shape == (
+        N_EXPECTED_BOOTSTRAP, n_psu
+    ):
+
+        pass
+
+    elif factor_matrix.shape == (
+        n_psu, N_EXPECTED_BOOTSTRAP
+    ):
+
+        factor_matrix = factor_matrix.T
+        transposed = True
+
+    else:
+
+        add_check(
+            "Bootstrap_Artifacts",
+            "Factor matrix dimensions",
+            "FAIL",
+            f"Shape={factor_matrix.shape}; "
+            f"Expected replicates={N_EXPECTED_BOOTSTRAP}; "
+            f"PSUs={n_psu}",
+            cycle
+        )
+
+        return
+
+    factor_matrix = factor_matrix.astype(
+        np.float64,
+        copy=False
+    )
+
+    check_condition(
+        "Bootstrap_Artifacts",
+        "Expected number of bootstrap replicates",
+        factor_matrix.shape[0] == N_EXPECTED_BOOTSTRAP,
+        f"Replicates={factor_matrix.shape[0]}",
+        cycle
+    )
+
+    check_condition(
+        "Bootstrap_Artifacts",
+        "Factor matrix matches frame length",
+        factor_matrix.shape[1] == n_psu,
+        f"Transposed={transposed}",
+        cycle
+    )
+
+    valid_frame = (
+        frame[
+            ["Audit_Stratum", "Audit_PSU"]
+        ].notna().all().all()
+    )
+
+    unique_frame = not frame.duplicated(
+        ["Audit_Stratum", "Audit_PSU"]
+    ).any()
+
+    check_condition(
+        "Survey_Design",
+        "Frame contains valid design identifiers",
+        valid_frame,
+        cycle=cycle
+    )
+
+    check_condition(
+        "Survey_Design",
+        "Frame contains unique stratum-PSU pairs",
+        unique_frame,
+        cycle=cycle
+    )
+
+    if not valid_frame or not unique_frame:
+        return
+
+    if cycle in reference_frames:
+
+        observed_keys = design_keys(frame)
+
+        expected_keys = design_keys(
+            reference_frames[cycle]
+        )
+
+        missing = expected_keys - observed_keys
+        unexpected = observed_keys - expected_keys
+
+        check_condition(
+            "Survey_Design",
+            "Exact full-cycle PSU support",
+            observed_keys == expected_keys,
+            f"Missing={sorted(missing)}; "
+            f"Unexpected={sorted(unexpected)}",
+            cycle
+        )
+
+    else:
+
+        add_check(
+            "Survey_Design",
+            "Exact full-cycle PSU support",
+            "UNVERIFIED",
+            "Independent design source unavailable.",
+            cycle
+        )
+
+    finite = np.isfinite(factor_matrix).all()
+
+    nonnegative = (
+        factor_matrix >= -TOL
+    ).all()
+
+    check_condition(
+        "Rao_Wu",
+        "All factors are finite",
+        finite,
+        cycle=cycle
+    )
+
+    check_condition(
+        "Rao_Wu",
+        "All factors are nonnegative",
+        nonnegative,
+        cycle=cycle
+    )
+
+    if not finite or not nonnegative:
+        return
+
+    replicate_valid = np.ones(
+        factor_matrix.shape[0],
+        dtype=bool
+    )
+
+    all_strata_valid = True
+
+    for stratum, group in frame.groupby(
+        "Audit_Stratum",
+        sort=False
+    ):
+
+        idx = group.index.to_numpy()
+
+        nh = len(idx)
+
+        if nh < 2:
+
+            add_check(
+                "Rao_Wu",
+                f"Stratum {stratum} has at least two PSUs",
+                "FAIL",
+                f"n_h={nh}",
+                cycle
+            )
+
+            all_strata_valid = False
+            replicate_valid[:] = False
+
+            continue
+
+        gh = factor_matrix[:, idx]
+
+        rescaling = nh / (nh - 1)
+
+        reconstructed_counts = gh / rescaling
+
+        rounded_counts = np.rint(
+            reconstructed_counts
+        )
+
+        integer_ok = np.all(
+            np.isclose(
+                reconstructed_counts,
+                rounded_counts,
+                atol=TOL,
+                rtol=0
+            ),
+            axis=1
+        )
+
+        count_sum_ok = np.isclose(
+            rounded_counts.sum(axis=1),
+            nh - 1,
+            atol=TOL,
+            rtol=0
+        )
+
+        factor_sum_ok = np.isclose(
+            gh.sum(axis=1),
+            nh,
+            atol=TOL,
+            rtol=0
+        )
+
+        range_ok = np.all(
+            (rounded_counts >= 0)
+            & (rounded_counts <= nh - 1),
+            axis=1
+        )
+
+        stratum_valid = (
+            integer_ok
+            & count_sum_ok
+            & factor_sum_ok
+            & range_ok
+        )
+
+        replicate_valid &= stratum_valid
+
+        stratum_pass = bool(stratum_valid.all())
+
+        all_strata_valid &= stratum_pass
+
+        stratum_records.append({
+            "Cycle": cycle,
+            "Stratum": stratum,
+            "Number_of_PSUs": nh,
+            "Expected_Draws": nh - 1,
+            "Rao_Wu_Rescaling": rescaling,
+            "Replicates": len(gh),
+            "Valid_Replicates": int(
+                stratum_valid.sum()
+            ),
+            "Invalid_Replicates": int(
+                (~stratum_valid).sum()
+            ),
+            "Max_Integer_Error": float(
+                np.max(
+                    np.abs(
+                        reconstructed_counts
+                        - rounded_counts
+                    )
+                )
+            ),
+            "Max_Factor_Sum_Error": float(
+                np.max(
+                    np.abs(
+                        gh.sum(axis=1) - nh
+                    )
+                )
+            ),
+            "Mean_Factor": float(gh.mean()),
+            "Status": (
+                "PASS" if stratum_pass else "FAIL"
+            )
+        })
+
+        check_condition(
+            "Rao_Wu",
+            f"Stratum {stratum}: rescaling and draw identities",
+            stratum_pass,
+            f"n_h={nh}; "
+            f"valid={stratum_valid.sum()}/{len(gh)}",
+            cycle
+        )
+
+    for b, valid in enumerate(replicate_valid):
+
+        replicate_records.append({
+            "Cycle": cycle,
+            "Replicate": b + 1,
+            "All_Strata_Valid": bool(valid)
+        })
+
+    check_condition(
+        "Rao_Wu",
+        "All bootstrap replicates satisfy structural identities",
+        all_strata_valid and replicate_valid.all(),
+        f"Valid={replicate_valid.sum()}/"
+        f"{len(replicate_valid)}",
+        cycle
+    )
+
+    # Distributional diagnostics:
+    # E(g_hi) = 1
+    # Var(g_hi) = 1 for this Rao-Wu construction.
+    #
+    # These are diagnostics, not deterministic requirements.
+
+    psu_means = factor_matrix.mean(axis=0)
+
+    psu_variances = factor_matrix.var(
+        axis=0,
+        ddof=1
+    )
+
+    max_mean_deviation = float(
+        np.max(np.abs(psu_means - 1))
+    )
+
+    print(
+        "Maximum deviation of mean PSU factor from 1:",
+        round(max_mean_deviation, 6)
+    )
+
+    print(
+        "Mean empirical PSU factor variance:",
+        round(float(psu_variances.mean()), 6)
+    )
+
+    diagnostics = frame.copy()
+
+    diagnostics["Mean_Factor"] = psu_means
+
+    diagnostics["Variance_Factor"] = psu_variances
+
+    diagnostics["Zero_Factor_Frequency"] = (
+        factor_matrix == 0
+    ).mean(axis=0)
+
+    diagnostics["Max_Factor"] = (
+        factor_matrix.max(axis=0)
+    )
+
+    diagnostics.to_csv(
+        AUDIT_DIR / f"{cycle}_PSU_Factor_Diagnostics.csv",
+        index=False
+    )
+
+    unique_replicates = np.unique(
+        factor_matrix,
+        axis=0
+    ).shape[0]
+
+    check_condition(
+        "Bootstrap_Diagnostics",
+        "More than one distinct bootstrap replicate",
+        unique_replicates > 1,
+        f"Distinct replicates={unique_replicates}",
+        cycle
+    )
+
+    frame_records.append({
+        "Cycle": cycle,
+        "Source": "Saved_Bootstrap_PSU_Frame",
+        "Path": str(frame_path),
+        "Factor_Path": str(factor_path),
+        "Frame_SHA256": sha256_file(frame_path),
+        "Factor_SHA256": sha256_file(factor_path),
+        "Strata": frame["Audit_Stratum"].nunique(),
+        "PSUs": n_psu,
+        "Replicates": factor_matrix.shape[0],
+        "Distinct_Replicates": unique_replicates,
+        "Valid_Replicates": int(
+            replicate_valid.sum()
+        ),
+        "Max_Mean_Factor_Deviation": max_mean_deviation
+    })
+
+    if (
+        all_strata_valid
+        and replicate_valid.all()
+        and unique_replicates > 1
+    ):
+
+        verified_cycles.add(cycle)
+
+
+for cycle in ["Historical", "Temporal"]:
+
+    try:
+
+        audit_cycle(cycle)
+
+    except Exception as e:
+
+        add_check(
+            "Bootstrap_Execution",
+            "Cycle audit completed",
+            "UNVERIFIED",
+            traceback.format_exc(),
+            cycle
+        )
+
+# ============================================================
+# 8. VERIFY SAVED BOOTSTRAP METRIC ARRAYS
+# ============================================================
+
+print("\nSTEP 6 — Saved bootstrap metric arrays")
+
+metric_records = []
+
+for cycle in ["Historical", "Temporal"]:
+
+    candidates = [
+        p for p in metric_candidates
+        if normalize_cycle(p.name) == cycle
+    ]
+
+    if len(candidates) != 1:
+
+        add_check(
+            "Bootstrap_Metrics",
+            "Unique saved bootstrap metric matrix",
+            "UNVERIFIED",
+            str(list(map(str, candidates))),
+            cycle
+        )
+
+        continue
+
+    path = candidates[0]
+
+    try:
+
+        arr = np.load(
+            path,
+            allow_pickle=False
+        )
+
+        if arr.ndim != 2:
+
+            add_check(
+                "Bootstrap_Metrics",
+                "Metric matrix is two-dimensional",
+                "FAIL",
+                f"Shape={arr.shape}",
+                cycle
+            )
+
+            continue
+
+        if arr.shape[0] == N_EXPECTED_BOOTSTRAP:
+
+            pass
+
+        elif arr.shape[1] == N_EXPECTED_BOOTSTRAP:
+
+            arr = arr.T
+
+        else:
+
+            add_check(
+                "Bootstrap_Metrics",
+                "Expected bootstrap replicate dimension",
+                "FAIL",
+                f"Shape={arr.shape}",
+                cycle
+            )
+
+            continue
+
+        check_condition(
+            "Bootstrap_Metrics",
+            "Expected bootstrap replicate dimension",
+            arr.shape[0] == N_EXPECTED_BOOTSTRAP,
+            f"Shape={arr.shape}",
+            cycle
+        )
+
+        check_condition(
+            "Bootstrap_Metrics",
+            "No infinite metric values",
+            not np.isinf(arr).any(),
+            cycle=cycle
+        )
+
+        index_candidates = [
+            p for p in all_paths
+            if p.exists()
+            and p.suffix.lower() == ".csv"
+            and "metric" in p.name.lower()
+            and "index" in p.name.lower()
+            and normalize_cycle(p.name) == cycle
+        ]
+
+        metric_index = None
+
+        if len(index_candidates) == 1:
+
+            metric_index = pd.read_csv(
+                index_candidates[0]
+            )
+
+            index_matches = (
+                len(metric_index) == arr.shape[1]
+            )
+
+            check_condition(
+                "Bootstrap_Metrics",
+                "Metric index matches array dimensions",
+                index_matches,
+                f"Index rows={len(metric_index)}; "
+                f"Metrics={arr.shape[1]}",
+                cycle
+            )
+
+            if not index_matches:
+                metric_index = None
+
+        else:
+
+            add_check(
+                "Bootstrap_Metrics",
+                "Unique metric index identified",
+                "UNVERIFIED",
+                str(list(map(str, index_candidates))),
+                cycle
+            )
+
+        for j in range(arr.shape[1]):
+
+            values = arr[:, j]
+
+            finite_values = values[
+                np.isfinite(values)
+            ]
+
+            valid_fraction = (
+                len(finite_values) / len(values)
+            )
+
+            record = {
+                "Cycle": cycle,
+                "Metric_Column": j,
+                "Replicates": len(values),
+                "Valid_Replicates": len(finite_values),
+                "Valid_Fraction": valid_fraction,
+                "Meets_95pct_Validity": (
+                    valid_fraction >= 0.95
+                ),
+                "Bootstrap_Mean": (
+                    float(np.mean(finite_values))
+                    if len(finite_values) else np.nan
+                ),
+                "Bootstrap_SD": (
+                    float(np.std(finite_values, ddof=1))
+                    if len(finite_values) > 1 else np.nan
+                ),
+                "Recomputed_CI_Lower": (
+                    float(np.quantile(finite_values, 0.025))
+                    if valid_fraction >= 0.95 else np.nan
+                ),
+                "Recomputed_CI_Upper": (
+                    float(np.quantile(finite_values, 0.975))
+                    if valid_fraction >= 0.95 else np.nan
+                )
+            }
+
+            if metric_index is not None:
+
+                for key, value in (
+                    metric_index.iloc[j].to_dict().items()
+                ):
+
+                    record[f"Index_{key}"] = value
+
+            metric_records.append(record)
+
+        print(
+            f"{cycle}: {arr.shape[1]} metric columns audited."
+        )
+
+    except Exception as e:
+
+        add_check(
+            "Bootstrap_Metrics",
+            "Metric matrix audit completed",
+            "UNVERIFIED",
+            str(e),
+            cycle
+        )
+
+# ============================================================
+# 9. EXPLICIT LIMITATIONS
+# ============================================================
+
+print("\nSTEP 7 — Remaining implementation checks")
+
+# These checks cannot be established merely by inspecting
+# the shape and algebraic structure of saved factor arrays.
+#
+# Do not mark them as PASS without direct reproduction.
+
+remaining_checks = [
+    (
+        "Exact random-number generation and seed provenance",
+        "Requires comparison against the original Cell 27H "
+        "random-number generation code and saved seed settings."
+    ),
+    (
+        "PSU factor column ordering",
+        "Requires verification that the original implementation "
+        "used the saved frame row order when generating and "
+        "applying factor columns."
+    ),
+    (
+        "Participant-level replicate weight construction",
+        "Requires reproduction of original survey weight "
+        "multiplied by the corresponding PSU factor."
+    ),
+    (
+        "Shared replicate weights for paired model comparisons",
+        "Requires independent reproduction of paired metrics "
+        "using identical replicate weights."
+    ),
+    (
+        "Published confidence interval reproduction",
+        "Percentile intervals were recomputed from saved metric "
+        "arrays but not yet matched to individual report rows."
+    ),
+    (
+        "Primary contrast p-values and Holm adjustment",
+        "Requires independent reconstruction of paired contrasts "
+        "and comparison with the original inference report."
+    ),
+    (
+        "Independent metric reproduction from participant data",
+        "Requires recomputing selected bootstrap metrics "
+        "using saved predictions and replicate weights."
+    )
+]
+
+for check, details in remaining_checks:
+
+    add_check(
+        "Implementation_Provenance",
+        check,
+        "UNVERIFIED",
+        details
+    )
+
+# ============================================================
+# 10. FINAL AUDIT STATUS
+# ============================================================
+
+print("\nSTEP 8 — Final audit status")
+
+checks_df = pd.DataFrame(checks)
+
+critical_checks = checks_df[
+    checks_df["Critical"]
+]
+
+critical_failures = int(
+    (critical_checks["Status"] == "FAIL").sum()
+)
+
+critical_unverified = int(
+    (critical_checks["Status"] == "UNVERIFIED").sum()
+)
+
+n_pass = int(
+    (checks_df["Status"] == "PASS").sum()
+)
+
+n_fail = int(
+    (checks_df["Status"] == "FAIL").sum()
+)
+
+n_unverified = int(
+    (checks_df["Status"] == "UNVERIFIED").sum()
+)
+
+structural_verified = (
+    verified_cycles == {"Historical", "Temporal"}
+    and critical_failures == 0
+    and not (
+        (
+            critical_checks["Status"] == "UNVERIFIED"
+        )
+        & (
+            critical_checks["Category"].isin([
+                "Prerequisites",
+                "Protocol",
+                "Integrity",
+                "Survey_Design",
+                "Bootstrap_Artifacts",
+                "Bootstrap_Execution"
+            ])
+        )
+    ).any()
+)
+
+full_implementation_verified = (
+    structural_verified
+    and critical_failures == 0
+    and critical_unverified == 0
+)
+
+if critical_failures > 0:
+
+    decision = "CRITICAL_FAILURE_DETECTED"
+
+elif full_implementation_verified:
+
+    decision = "FULL_IMPLEMENTATION_VERIFIED"
+
+elif structural_verified:
+
+    decision = (
+        "RAO_WU_FACTOR_STRUCTURE_VERIFIED_"
+        "IMPLEMENTATION_PROVENANCE_PENDING"
+    )
+
+else:
+
+    decision = "AUDIT_INCOMPLETE"
+
+summary = {
+    "Audit_Version": AUDIT_VERSION,
+    "Timestamp_UTC": datetime.now(
+        timezone.utc
+    ).isoformat(),
+    "Total_Checks": len(checks_df),
+    "Passed_Checks": n_pass,
+    "Failed_Checks": n_fail,
+    "Unverified_Checks": n_unverified,
+    "Critical_Failures": critical_failures,
+    "Critical_Unverified": critical_unverified,
+    "Historical_Factor_Structure_Checked": (
+        "Historical" in verified_cycles
+    ),
+    "Temporal_Factor_Structure_Checked": (
+        "Temporal" in verified_cycles
+    ),
+    "Rao_Wu_Factor_Structure_Verified": bool(
+        structural_verified
+    ),
+    "Full_Bootstrap_Implementation_Verified": bool(
+        full_implementation_verified
+    ),
+    "Bootstrap_Rerun_Performed": False,
+    "Model_Retraining_Performed": False,
+    "Previous_Results_Modified": False,
+    "Final_Decision": decision,
+    "Journal_Submission_Ready": False
+}
+
+# ============================================================
+# 11. EXPORT EXCEL REPORT
+# ============================================================
+
+report_path = (
+    AUDIT_DIR /
+    "27K_Final_Bootstrap_Implementation_Audit.xlsx"
+)
+
+tables = {
+    "Executive_Summary": pd.DataFrame([
+        {"Item": k, "Value": v}
+        for k, v in summary.items()
+    ]),
+    "All_Audit_Checks": checks_df,
+    "Failed_Checks": checks_df[
+        checks_df["Status"] == "FAIL"
+    ],
+    "Unverified_Checks": checks_df[
+        checks_df["Status"] == "UNVERIFIED"
+    ],
+    "Artifact_Integrity": pd.DataFrame(
+        artifact_records
+    ),
+    "File_Inventory": pd.DataFrame(
+        inventory_records
+    ),
+    "Survey_Design_Frames": pd.DataFrame(
+        frame_records
+    ),
+    "Rao_Wu_Stratum_Checks": pd.DataFrame(
+        stratum_records
+    ),
+    "Replicate_Validation": pd.DataFrame(
+        replicate_records
+    ),
+    "Bootstrap_Metric_Audit": pd.DataFrame(
+        metric_records
+    )
+}
+
+with pd.ExcelWriter(
+    report_path,
+    engine="openpyxl"
+) as writer:
+
+    for sheet_name, df in tables.items():
+
+        if df.empty and len(df.columns) == 0:
+
+            df = pd.DataFrame({
+                "Message": ["No records available"]
+            })
+
+        df.to_excel(
+            writer,
+            sheet_name=sheet_name[:31],
+            index=False
+        )
+
+    from openpyxl.styles import (
+        Font,
+        PatternFill,
+        Alignment
+    )
+
+    for ws in writer.book.worksheets:
+
+        ws.freeze_panes = "A2"
+
+        ws.auto_filter.ref = ws.dimensions
+
+        for cell in ws[1]:
+
+            cell.font = Font(
+                bold=True,
+                color="FFFFFF"
+            )
+
+            cell.fill = PatternFill(
+                "solid",
+                fgColor="17365D"
+            )
+
+            cell.alignment = Alignment(
+                vertical="center",
+                wrap_text=True
+            )
+
+        for column in ws.columns:
+
+            values = [
+                len(str(cell.value))
+                for cell in list(column)[:250]
+                if cell.value is not None
+            ]
+
+            width = min(
+                max(max(values, default=10) + 3, 12),
+                65
+            )
+
+            ws.column_dimensions[
+                column[0].column_letter
+            ].width = width
+
+        headers = {
+            cell.value: cell.column
+            for cell in ws[1]
+        }
+
+        if "Status" in headers:
+
+            status_col = headers["Status"]
+
+            for row in range(2, ws.max_row + 1):
+
+                cell = ws.cell(row, status_col)
+
+                colors = {
+                    "PASS": "E2F0D9",
+                    "FAIL": "FCE4D6",
+                    "UNVERIFIED": "FFF2CC"
+                }
+
+                if cell.value in colors:
+
+                    cell.fill = PatternFill(
+                        "solid",
+                        fgColor=colors[cell.value]
+                    )
+
+# ============================================================
+# 12. SAVE AUDIT REGISTRY AND CHECKPOINT
+# ============================================================
+
+summary["Report_Path"] = str(
+    report_path.relative_to(BASE)
+)
+
+summary["Report_SHA256"] = sha256_file(
+    report_path
+)
+
+registry_output = (
+    AUDIT_DIR /
+    "Bootstrap_Implementation_Audit_Registry.json"
+)
+
+with open(
+    registry_output,
+    "w",
+    encoding="utf-8"
+) as f:
+
+    json.dump(
+        summary,
+        f,
+        indent=4,
+        default=str
+    )
+
+checkpoint_path = (
+    CHECKPOINT_DIR /
+    "Cell_27K_Checkpoint.json"
+)
+
+checkpoint = {
+    **summary,
+    "Audit_Registry_Path": str(
+        registry_output.relative_to(BASE)
+    ),
+    "Audit_Registry_SHA256": sha256_file(
+        registry_output
+    ),
+    "Cell27K_Completed": True
+}
+
+with open(
+    checkpoint_path,
+    "w",
+    encoding="utf-8"
+) as f:
+
+    json.dump(
+        checkpoint,
+        f,
+        indent=4,
+        default=str
+    )
+
+# ============================================================
+# 13. PRINT FINAL RESULTS
+# ============================================================
+
+print("\n" + "=" * 80)
+print("CELL 27K — AUDIT SUMMARY")
+print("=" * 80)
+
+for key, value in summary.items():
+
+    print(f"{key}: {value}")
+
+print("\n" + "=" * 80)
+print("CRITICAL FAILURES")
+print("=" * 80)
+
+failed = checks_df[
+    (checks_df["Status"] == "FAIL")
+    & checks_df["Critical"]
+]
+
+if failed.empty:
+
+    print("No critical failures detected.")
+
+else:
+
+    print(
+        failed[
+            ["Cycle", "Category", "Check", "Details"]
+        ].to_string(index=False)
+    )
+
+print("\n" + "=" * 80)
+print("REMAINING UNVERIFIED CHECKS")
+print("=" * 80)
+
+unverified = checks_df[
+    checks_df["Status"] == "UNVERIFIED"
+]
+
+if unverified.empty:
+
+    print("None.")
+
+else:
+
+    print(
+        unverified[
+            ["Cycle", "Category", "Check", "Details"]
+        ].to_string(index=False)
+    )
+
+print("\nReport saved to:")
+print(report_path)
+
+print("\nCheckpoint saved to:")
+print(checkpoint_path)
+
+print("\nFINAL DECISION:")
+print(decision)
+
+print("=" * 80)
+print("CELL 27K COMPLETED")
+print("=" * 80)

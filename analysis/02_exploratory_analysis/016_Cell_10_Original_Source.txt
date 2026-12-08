@@ -1,0 +1,1132 @@
+# ============================================================
+# Cell 10: Missing Data and Selection Bias Analysis
+# ============================================================
+
+import pandas as pd
+import numpy as np
+import json
+import matplotlib.pyplot as plt
+
+from pathlib import Path
+from datetime import datetime
+from IPython.display import display
+
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import (
+    StandardScaler,
+    OneHotEncoder
+)
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import (
+    StratifiedKFold,
+    cross_validate
+)
+
+# ------------------------------------------------------------
+# 1. Project directories
+# ------------------------------------------------------------
+
+BASE_DIR = Path('/content/drive/MyDrive/NHANES_Research')
+
+INPUT_DIR = (
+    BASE_DIR / '02_Processed_Data' / 'Analytical_Cohorts'
+)
+
+HARMONIZATION_DIR = (
+    BASE_DIR / '07_Results' / 'Data_Harmonization'
+)
+
+REPORT_DIR = (
+    BASE_DIR / '07_Results' / 'Missing_Data_Analysis'
+)
+
+FIGURE_DIR = (
+    BASE_DIR / '08_Figures' / 'Missing_Data_Analysis'
+)
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+for directory in [
+    REPORT_DIR,
+    FIGURE_DIR,
+    CHECKPOINT_DIR
+]:
+    directory.mkdir(parents=True, exist_ok=True)
+
+RANDOM_SEED = 42
+
+# ------------------------------------------------------------
+# 2. Load datasets and feature specifications
+# ------------------------------------------------------------
+
+df = pd.read_parquet(
+    INPUT_DIR /
+    'All_Adults_With_Outcome_Status.parquet'
+)
+
+with open(
+    HARMONIZATION_DIR / 'Feature_Sets.json'
+) as f:
+    feature_sets = json.load(f)
+
+master = pd.read_csv(
+    HARMONIZATION_DIR / 'Master_Dictionary.csv'
+)
+
+features = feature_sets['Set_C']
+
+assert len(df) == 22760
+assert len(features) == 40
+
+# Reserve temporal test data.
+# No test-outcome analysis or model fitting.
+
+analysis_df = df.loc[
+    df['Study_Partition'] != 'Temporal_Test'
+].copy()
+
+assert len(analysis_df) == 14951
+
+analysis_df['Outcome_Available'] = (
+    analysis_df['Valid_UACR'].astype(int)
+)
+
+print("Participants available for analysis:",
+      len(analysis_df))
+
+# ------------------------------------------------------------
+# 3. Identify variable types
+# ------------------------------------------------------------
+
+type_map = (
+    master[
+        ['Harmonized_Name', 'Data_Type']
+    ]
+    .drop_duplicates()
+    .set_index('Harmonized_Name')['Data_Type']
+    .to_dict()
+)
+
+categorical_features = [
+
+    feature for feature in features
+
+    if type_map.get(feature) in [
+        'Categorical',
+        'Binary',
+        'Ordinal'
+    ]
+
+]
+
+continuous_features = [
+
+    feature for feature in features
+
+    if feature not in categorical_features
+
+]
+
+print("Categorical features:",
+      len(categorical_features))
+
+print("Continuous features:",
+      len(continuous_features))
+
+# ------------------------------------------------------------
+# 4. Missingness analysis
+# ------------------------------------------------------------
+
+missingness_records = []
+
+for cycle, group in analysis_df.groupby(
+    'NHANES_Cycle'
+):
+
+    populations = {
+
+        'All_Adults': group,
+
+        'Included': group.loc[
+            group['Valid_UACR']
+        ],
+
+        'Excluded': group.loc[
+            ~group['Valid_UACR']
+        ]
+
+    }
+
+    for population, subset in populations.items():
+
+        for feature in features:
+
+            missingness_records.append({
+
+                'Cycle': cycle,
+                'Population': population,
+                'Variable': feature,
+                'N': len(subset),
+
+                'Missing_N':
+                    int(subset[feature].isna().sum()),
+
+                'Missing_Pct':
+                    100 * subset[feature].isna().mean()
+
+            })
+
+missingness_df = pd.DataFrame(
+    missingness_records
+)
+
+# ------------------------------------------------------------
+# 5. Participant-level missingness
+# ------------------------------------------------------------
+
+participant_missingness_records = []
+
+for cycle, group in analysis_df.groupby(
+    'NHANES_Cycle'
+):
+
+    for set_name, selected_features in feature_sets.items():
+
+        for status, subset in group.groupby(
+            'Outcome_Available'
+        ):
+
+            missing_count = (
+                subset[selected_features]
+                .isna()
+                .sum(axis=1)
+            )
+
+            participant_missingness_records.append({
+
+                'Cycle': cycle,
+
+                'Outcome_Available': status,
+
+                'Feature_Set': set_name,
+
+                'Participants': len(subset),
+
+                'Complete_Cases':
+                    int(missing_count.eq(0).sum()),
+
+                'Complete_Cases_Pct':
+                    100 * missing_count.eq(0).mean(),
+
+                'Mean_Missing_Features':
+                    missing_count.mean(),
+
+                'Median_Missing_Features':
+                    missing_count.median(),
+
+                'Maximum_Missing_Features':
+                    missing_count.max()
+
+            })
+
+participant_missingness_df = pd.DataFrame(
+    participant_missingness_records
+)
+
+# ------------------------------------------------------------
+# 6. Standardized mean difference functions
+# ------------------------------------------------------------
+
+def continuous_smd(x1, x0):
+
+    x1 = x1.dropna()
+    x0 = x0.dropna()
+
+    if len(x1) < 2 or len(x0) < 2:
+        return np.nan
+
+    denominator = np.sqrt(
+        (x1.var(ddof=1) + x0.var(ddof=1)) / 2
+    )
+
+    difference = x1.mean() - x0.mean()
+
+    if denominator == 0:
+        return 0.0 if difference == 0 else np.nan
+
+    return difference / denominator
+
+
+def binary_smd(p1, p0):
+
+    denominator = np.sqrt(
+
+        (
+            p1 * (1 - p1)
+            + p0 * (1 - p0)
+        ) / 2
+
+    )
+
+    if denominator == 0:
+        return 0.0 if p1 == p0 else np.nan
+
+    return (p1 - p0) / denominator
+
+# ------------------------------------------------------------
+# 7. Selection bias assessment
+# ------------------------------------------------------------
+
+selection_features = list(dict.fromkeys(
+
+    features + [
+        'Race_Ethnicity',
+        'Interview_Exam_Status'
+    ]
+
+))
+
+selection_records = []
+
+for cycle, group in analysis_df.groupby(
+    'NHANES_Cycle'
+):
+
+    included = group.loc[
+        group['Valid_UACR']
+    ]
+
+    excluded = group.loc[
+        ~group['Valid_UACR']
+    ]
+
+    for feature in selection_features:
+
+        x1 = included[feature]
+        x0 = excluded[feature]
+
+        is_categorical = (
+
+            feature in categorical_features
+
+            or feature in [
+                'Race_Ethnicity',
+                'Interview_Exam_Status'
+            ]
+
+        )
+
+        # ----------------------------------------------------
+        # Continuous variables
+        # ----------------------------------------------------
+
+        if not is_categorical:
+
+            smd = continuous_smd(x1, x0)
+
+            selection_records.append({
+
+                'Cycle': cycle,
+                'Variable': feature,
+                'Comparison': 'Continuous',
+
+                'Included_Valid_N': x1.notna().sum(),
+                'Excluded_Valid_N': x0.notna().sum(),
+
+                'Included_Value': x1.mean(),
+                'Excluded_Value': x0.mean(),
+
+                'Included_SD': x1.std(),
+                'Excluded_SD': x0.std(),
+
+                'SMD': smd,
+                'Absolute_SMD': abs(smd)
+
+            })
+
+        # ----------------------------------------------------
+        # Categorical variables: category-specific SMD
+        # ----------------------------------------------------
+
+        else:
+
+            categories = sorted(
+
+                pd.concat([x1, x0])
+                .dropna()
+                .unique()
+
+            )
+
+            valid1 = x1.dropna()
+            valid0 = x0.dropna()
+
+            for category in categories:
+
+                p1 = (
+                    valid1.eq(category).mean()
+                    if len(valid1) else np.nan
+                )
+
+                p0 = (
+                    valid0.eq(category).mean()
+                    if len(valid0) else np.nan
+                )
+
+                smd = binary_smd(p1, p0)
+
+                selection_records.append({
+
+                    'Cycle': cycle,
+                    'Variable': feature,
+
+                    'Comparison':
+                        f'Category_{category}',
+
+                    'Included_Valid_N': len(valid1),
+                    'Excluded_Valid_N': len(valid0),
+
+                    'Included_Value': p1,
+                    'Excluded_Value': p0,
+
+                    'Included_SD': np.nan,
+                    'Excluded_SD': np.nan,
+
+                    'SMD': smd,
+                    'Absolute_SMD': abs(smd)
+
+                })
+
+        # ----------------------------------------------------
+        # Compare missingness itself
+        # ----------------------------------------------------
+
+        p1_missing = x1.isna().mean()
+        p0_missing = x0.isna().mean()
+
+        missing_smd = binary_smd(
+            p1_missing,
+            p0_missing
+        )
+
+        selection_records.append({
+
+            'Cycle': cycle,
+            'Variable': feature,
+            'Comparison': 'Missingness',
+
+            'Included_Valid_N': len(x1),
+            'Excluded_Valid_N': len(x0),
+
+            'Included_Value': p1_missing,
+            'Excluded_Value': p0_missing,
+
+            'Included_SD': np.nan,
+            'Excluded_SD': np.nan,
+
+            'SMD': missing_smd,
+            'Absolute_SMD': abs(missing_smd)
+
+        })
+
+selection_df = pd.DataFrame(
+    selection_records
+)
+
+selection_df['Imbalance_Level'] = pd.cut(
+
+    selection_df['Absolute_SMD'],
+
+    bins=[-np.inf, 0.1, 0.2, 0.5, np.inf],
+
+    labels=[
+        'Negligible',
+        'Small',
+        'Moderate',
+        'Large'
+    ],
+
+    right=False
+
+)
+
+# Separate actual value differences from missingness.
+
+value_balance_df = selection_df.loc[
+    selection_df['Comparison'] != 'Missingness'
+].copy()
+
+missingness_balance_df = selection_df.loc[
+    selection_df['Comparison'] == 'Missingness'
+].copy()
+
+# ------------------------------------------------------------
+# 8. Summarize maximum imbalance by variable
+# ------------------------------------------------------------
+
+balance_summary_df = (
+
+    value_balance_df
+    .groupby(['Cycle', 'Variable'])
+
+    .agg(
+        Maximum_Absolute_SMD=(
+            'Absolute_SMD', 'max'
+        )
+    )
+
+    .reset_index()
+
+    .sort_values(
+        ['Cycle', 'Maximum_Absolute_SMD'],
+        ascending=[True, False]
+    )
+
+)
+
+# ------------------------------------------------------------
+# 9. Missingness patterns
+# ------------------------------------------------------------
+
+pattern_records = []
+correlation_tables = {}
+
+for cycle, group in analysis_df.groupby(
+    'NHANES_Cycle'
+):
+
+    for population, subset in {
+
+        'All_Adults': group,
+
+        'Included': group.loc[
+            group['Valid_UACR']
+        ],
+
+        'Excluded': group.loc[
+            ~group['Valid_UACR']
+        ]
+
+    }.items():
+
+        missing_matrix = (
+            subset[features].isna().astype(int)
+        )
+
+        pattern_counts = (
+
+            missing_matrix
+            .value_counts()
+            .head(20)
+
+        )
+
+        for pattern, count in pattern_counts.items():
+
+            missing_variables = [
+
+                feature
+
+                for feature, indicator in zip(
+                    features, pattern
+                )
+
+                if indicator == 1
+
+            ]
+
+            pattern_records.append({
+
+                'Cycle': cycle,
+                'Population': population,
+
+                'Missing_Variables':
+                    ', '.join(missing_variables)
+                    if missing_variables
+                    else 'Complete case',
+
+                'Number_of_Missing_Variables':
+                    len(missing_variables),
+
+                'Frequency': int(count),
+
+                'Percentage':
+                    100 * count / len(subset)
+
+            })
+
+    # Pearson correlation of binary missingness
+    # indicators is equivalent to the phi coefficient.
+
+    missing_matrix = (
+        group[features].isna().astype(int)
+    )
+
+    correlation = missing_matrix.corr()
+
+    correlation_tables[cycle] = correlation
+
+    correlation.to_csv(
+
+        REPORT_DIR /
+        f'Missingness_Correlation_{cycle}.csv'
+
+    )
+
+pattern_df = pd.DataFrame(pattern_records)
+
+# ------------------------------------------------------------
+# 10. Predict outcome availability
+# ------------------------------------------------------------
+#
+# This is NOT the albuminuria prediction model.
+#
+# Target:
+# 1 = UACR available
+# 0 = UACR missing
+#
+# Use interview-based characteristics to avoid
+# predicting urine availability from other tests
+# performed during the same examination.
+# ------------------------------------------------------------
+
+selection_model_features = [
+
+    'Age',
+    'Sex',
+    'Education',
+    'Poverty_Income_Ratio',
+    'Race_Ethnicity',
+    'Diabetes_Status',
+    'Hypertension_History',
+    'Heart_Failure',
+    'Coronary_Heart_Disease',
+    'Angina',
+    'Heart_Attack',
+    'Stroke',
+    'Health_Insurance',
+    'Routine_Healthcare',
+    'Smoking_Status'
+
+]
+
+selection_numeric = [
+    'Age',
+    'Poverty_Income_Ratio'
+]
+
+selection_categorical = [
+
+    feature for feature in selection_model_features
+
+    if feature not in selection_numeric
+
+]
+
+numeric_pipeline = Pipeline([
+
+    ('imputer', SimpleImputer(
+        strategy='median',
+        add_indicator=True
+    )),
+
+    ('scaler', StandardScaler())
+
+])
+
+categorical_pipeline = Pipeline([
+
+    ('imputer', SimpleImputer(
+        strategy='constant',
+        fill_value=-999
+    )),
+
+    ('encoder', OneHotEncoder(
+        handle_unknown='ignore'
+    ))
+
+])
+
+preprocessor = ColumnTransformer([
+
+    ('numeric',
+     numeric_pipeline,
+     selection_numeric),
+
+    ('categorical',
+     categorical_pipeline,
+     selection_categorical)
+
+])
+
+selection_pipeline = Pipeline([
+
+    ('preprocessing', preprocessor),
+
+    ('model', LogisticRegression(
+        max_iter=2000,
+        random_state=RANDOM_SEED
+    ))
+
+])
+
+selection_model_records = []
+cv_fold_records = []
+
+for cycle, group in analysis_df.groupby(
+    'NHANES_Cycle'
+):
+
+    X = group[selection_model_features]
+
+    y = group['Outcome_Available']
+
+    cv = StratifiedKFold(
+
+        n_splits=5,
+        shuffle=True,
+        random_state=RANDOM_SEED
+
+    )
+
+    # Evaluate missing outcome as the minority class.
+
+    y_missing = 1 - y
+
+    results = cross_validate(
+
+        selection_pipeline,
+
+        X,
+        y_missing,
+
+        cv=cv,
+
+        scoring={
+            'AUROC': 'roc_auc',
+            'AUPRC': 'average_precision',
+            'Brier': 'neg_brier_score'
+        },
+
+        n_jobs=-1,
+        error_score='raise'
+
+    )
+
+    selection_model_records.append({
+
+        'Cycle': cycle,
+
+        'Participants': len(group),
+
+        'Missing_Outcome_N':
+            int(y_missing.sum()),
+
+        'Missing_Outcome_Prevalence':
+            y_missing.mean(),
+
+        'Mean_CV_AUROC':
+            results['test_AUROC'].mean(),
+
+        'SD_CV_AUROC':
+            results['test_AUROC'].std(ddof=1),
+
+        'Mean_CV_AUPRC':
+            results['test_AUPRC'].mean(),
+
+        'SD_CV_AUPRC':
+            results['test_AUPRC'].std(ddof=1),
+
+        'Mean_CV_Brier':
+            -results['test_Brier'].mean()
+
+    })
+
+    for fold in range(5):
+
+        cv_fold_records.append({
+
+            'Cycle': cycle,
+            'Fold': fold + 1,
+
+            'AUROC':
+                results['test_AUROC'][fold],
+
+            'AUPRC':
+                results['test_AUPRC'][fold],
+
+            'Brier':
+                -results['test_Brier'][fold]
+
+        })
+
+selection_model_df = pd.DataFrame(
+    selection_model_records
+)
+
+cv_fold_df = pd.DataFrame(cv_fold_records)
+
+# ------------------------------------------------------------
+# 11. Generate missingness heatmap
+# ------------------------------------------------------------
+
+heatmap_data = missingness_df.loc[
+
+    missingness_df['Population'] == 'Included'
+
+].pivot(
+
+    index='Variable',
+    columns='Cycle',
+    values='Missing_Pct'
+
+)
+
+heatmap_data = heatmap_data.loc[
+    features
+]
+
+fig, ax = plt.subplots(figsize=(7, 12))
+
+image = ax.imshow(
+    heatmap_data.values,
+    cmap='YlOrRd',
+    aspect='auto',
+    vmin=0
+)
+
+ax.set_xticks(
+    range(len(heatmap_data.columns))
+)
+
+ax.set_xticklabels(
+    heatmap_data.columns
+)
+
+ax.set_yticks(
+    range(len(heatmap_data.index))
+)
+
+ax.set_yticklabels(
+    heatmap_data.index,
+    fontsize=9
+)
+
+for i in range(heatmap_data.shape[0]):
+
+    for j in range(heatmap_data.shape[1]):
+
+        value = heatmap_data.iloc[i, j]
+
+        ax.text(
+            j, i,
+            f'{value:.1f}%',
+            ha='center',
+            va='center',
+            fontsize=8
+        )
+
+fig.colorbar(
+    image,
+    ax=ax,
+    label='Missing values (%)'
+)
+
+ax.set_title(
+    'Predictor Missingness in Analytical Cohorts'
+)
+
+plt.tight_layout()
+
+plt.savefig(
+
+    FIGURE_DIR / '01_Predictor_Missingness.png',
+
+    dpi=300,
+    bbox_inches='tight'
+
+)
+
+plt.savefig(
+
+    FIGURE_DIR / '01_Predictor_Missingness.pdf',
+
+    bbox_inches='tight'
+
+)
+
+plt.show()
+plt.close(fig)
+
+# ------------------------------------------------------------
+# 12. Generate SMD balance plots
+# ------------------------------------------------------------
+
+for cycle, group in balance_summary_df.groupby(
+    'Cycle'
+):
+
+    plot_df = (
+
+        group.dropna(
+            subset=['Maximum_Absolute_SMD']
+        )
+
+        .sort_values(
+            'Maximum_Absolute_SMD'
+        )
+
+    )
+
+    fig, ax = plt.subplots(figsize=(9, 12))
+
+    ax.scatter(
+
+        plot_df['Maximum_Absolute_SMD'],
+
+        plot_df['Variable'],
+
+        color='steelblue',
+        s=35
+
+    )
+
+    ax.axvline(
+        0.1,
+        color='orange',
+        linestyle='--',
+        label='SMD = 0.1'
+    )
+
+    ax.axvline(
+        0.2,
+        color='red',
+        linestyle='--',
+        label='SMD = 0.2'
+    )
+
+    ax.set_xlabel(
+        'Maximum Absolute Standardized Mean Difference'
+    )
+
+    ax.set_title(
+        f'Selection Imbalance: {cycle}'
+    )
+
+    ax.legend()
+
+    ax.grid(
+        axis='x',
+        alpha=0.25
+    )
+
+    plt.tight_layout()
+
+    for extension in ['png', 'pdf']:
+
+        plt.savefig(
+
+            FIGURE_DIR /
+            f'02_Selection_Balance_{cycle}.{extension}',
+
+            dpi=300,
+            bbox_inches='tight'
+
+        )
+
+    plt.show()
+    plt.close(fig)
+
+# ------------------------------------------------------------
+# 13. Save reports
+# ------------------------------------------------------------
+
+reports = {
+
+    'Predictor_Missingness':
+        missingness_df,
+
+    'Participant_Missingness':
+        participant_missingness_df,
+
+    'Selection_Balance':
+        selection_df,
+
+    'Value_Balance_Summary':
+        balance_summary_df,
+
+    'Missingness_Balance':
+        missingness_balance_df,
+
+    'Missingness_Patterns':
+        pattern_df,
+
+    'Selection_Model':
+        selection_model_df,
+
+    'Selection_Model_CV':
+        cv_fold_df
+
+}
+
+report_path = (
+
+    REPORT_DIR /
+    '10_Missing_Data_and_Selection_Bias.xlsx'
+
+)
+
+with pd.ExcelWriter(
+
+    report_path,
+    engine='openpyxl'
+
+) as writer:
+
+    for name, table in reports.items():
+
+        table.to_excel(
+            writer,
+            sheet_name=name,
+            index=False
+        )
+
+        table.to_csv(
+
+            REPORT_DIR / f'{name}.csv',
+
+            index=False
+
+        )
+
+    for cycle, table in correlation_tables.items():
+
+        table.to_excel(
+
+            writer,
+
+            sheet_name=f'Correlation_{cycle}'
+
+        )
+
+# ------------------------------------------------------------
+# 14. Save checkpoint
+# ------------------------------------------------------------
+
+checkpoint = {
+
+    'Stage':
+        'Cell_10_Missing_Data_and_Selection_Bias',
+
+    'Status':
+        'Completed_Pending_Interpretation',
+
+    'Execution_Date':
+        datetime.now().isoformat(),
+
+    'Total_Adults':
+        len(df),
+
+    'Adults_Analyzed':
+        len(analysis_df),
+
+    'Cycles_Analyzed':
+        analysis_df['NHANES_Cycle'].nunique(),
+
+    'Candidate_Predictors':
+        len(features),
+
+    'Selection_Model_Predictors':
+        len(selection_model_features),
+
+    'Missingness_Records':
+        len(missingness_df),
+
+    'Selection_Balance_Records':
+        len(selection_df),
+
+    'Cross_Validation_Folds':
+        5,
+
+    'Temporal_Test_Used_For_Modeling':
+        False,
+
+    'Survey_Weighting_Applied':
+        False,
+
+    'Outcome_Imputation_Performed':
+        False,
+
+    'Main_Dataset_Imputed':
+        False,
+
+    'Main_Dataset_Modified':
+        False,
+
+    'Selection_Model_Imputation_Within_CV':
+        True,
+
+    'Missingness_Mechanism_Confirmed':
+        False
+
+}
+
+with open(
+
+    CHECKPOINT_DIR / 'Cell_10_Checkpoint.json',
+
+    'w'
+
+) as f:
+
+    json.dump(checkpoint, f, indent=4)
+
+# ------------------------------------------------------------
+# 15. Display results
+# ------------------------------------------------------------
+
+print("\n" + "=" * 70)
+print("MISSING DATA AND SELECTION BIAS SUMMARY")
+print("=" * 70)
+
+for key, value in checkpoint.items():
+
+    print(f"{key}: {value}")
+
+print("\nSELECTION MODEL PERFORMANCE")
+
+display(selection_model_df.round(4))
+
+print("\nCOMPLETE CASE ANALYSIS")
+
+display(participant_missingness_df.round(3))
+
+print("\nTOP VARIABLES WITH SELECTION IMBALANCE")
+
+display(
+
+    balance_summary_df
+    .groupby('Cycle')
+    .head(10)
+    .round(4)
+
+)
+
+print("\nTOP MISSINGNESS PATTERNS")
+
+display(
+
+    pattern_df
+    .groupby(['Cycle', 'Population'])
+    .head(5)
+    .round(3)
+
+)
+
+print(f"\n[OK] Report saved to:\n{report_path}")
+
+print(f"\n[OK] Figures saved to:\n{FIGURE_DIR}")
+
+print("\nCell 10 completed.")

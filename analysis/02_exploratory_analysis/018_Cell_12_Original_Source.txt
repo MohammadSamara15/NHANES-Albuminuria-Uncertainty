@@ -1,0 +1,1464 @@
+# ============================================================
+# Cell 12: Temporal Distribution Shift Analysis
+# ============================================================
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import json
+
+from pathlib import Path
+from datetime import datetime
+from IPython.display import display
+
+from scipy.stats import (
+    ks_2samp,
+    wasserstein_distance,
+    chi2_contingency
+)
+
+from scipy.spatial.distance import jensenshannon
+from statsmodels.stats.multitest import multipletests
+
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import (
+    StandardScaler,
+    OneHotEncoder
+)
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import (
+    StratifiedKFold,
+    cross_validate
+)
+
+# ------------------------------------------------------------
+# 1. Project directories
+# ------------------------------------------------------------
+
+BASE_DIR = Path('/content/drive/MyDrive/NHANES_Research')
+
+INPUT_DIR = (
+    BASE_DIR / '02_Processed_Data' / 'Analytical_Cohorts'
+)
+
+HARMONIZATION_DIR = (
+    BASE_DIR / '07_Results' / 'Data_Harmonization'
+)
+
+REPORT_DIR = (
+    BASE_DIR / '07_Results' / 'Temporal_Shift'
+)
+
+FIGURE_DIR = (
+    BASE_DIR / '08_Figures' / 'Temporal_Shift'
+)
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+for directory in [
+    REPORT_DIR,
+    FIGURE_DIR,
+    CHECKPOINT_DIR
+]:
+    directory.mkdir(parents=True, exist_ok=True)
+
+RANDOM_SEED = 42
+
+# ------------------------------------------------------------
+# 2. Load development and validation data
+# ------------------------------------------------------------
+
+development = pd.read_parquet(
+    INPUT_DIR / 'Development.parquet'
+)
+
+validation = pd.read_parquet(
+    INPUT_DIR / 'Validation_Calibration.parquet'
+)
+
+assert len(development) == 5347
+assert len(validation) == 8319
+
+assert development['NHANES_Cycle'].eq(
+    '2015-2016'
+).all()
+
+assert validation['NHANES_Cycle'].eq(
+    '2017-2020'
+).all()
+
+with open(
+    HARMONIZATION_DIR / 'Feature_Sets.json'
+) as f:
+    feature_sets = json.load(f)
+
+master = pd.read_csv(
+    HARMONIZATION_DIR / 'Master_Dictionary.csv'
+)
+
+features = feature_sets['Set_C']
+
+assert len(features) == 40
+
+# ------------------------------------------------------------
+# 3. Identify variable types
+# ------------------------------------------------------------
+
+type_map = (
+    master[['Harmonized_Name', 'Data_Type']]
+    .drop_duplicates()
+    .set_index('Harmonized_Name')['Data_Type']
+    .astype(str)
+    .str.strip()
+    .str.lower()
+    .to_dict()
+)
+
+categorical_features = [
+
+    feature for feature in features
+
+    if type_map.get(feature) in [
+        'categorical',
+        'binary',
+        'ordinal',
+        'nominal'
+    ]
+
+]
+
+continuous_features = [
+
+    feature for feature in features
+
+    if feature not in categorical_features
+
+]
+
+assert len(continuous_features) == 28
+assert len(categorical_features) == 12
+
+# ------------------------------------------------------------
+# 4. Define reduced feature sets
+# ------------------------------------------------------------
+# Sensitivity analysis only.
+# Original feature sets remain unchanged.
+
+redundant_features = {
+    'Waist_Circumference',
+    'Hematocrit'
+}
+
+reduced_feature_sets = {
+
+    name: [
+
+        feature for feature in selected
+
+        if feature not in redundant_features
+
+    ]
+
+    for name, selected in feature_sets.items()
+
+}
+
+with open(
+    REPORT_DIR / 'Reduced_Feature_Sets.json',
+    'w'
+) as f:
+
+    json.dump(
+        reduced_feature_sets,
+        f,
+        indent=4
+    )
+
+# ------------------------------------------------------------
+# 5. Helper functions
+# ------------------------------------------------------------
+
+def normalize_counts(counts, epsilon=1e-6):
+
+    counts = np.asarray(counts, dtype=float)
+
+    if counts.sum() <= 0:
+        return None
+
+    proportions = counts / counts.sum()
+
+    proportions = np.maximum(
+        proportions,
+        epsilon
+    )
+
+    return proportions / proportions.sum()
+
+
+def distribution_metrics(counts0, counts1):
+
+    p = normalize_counts(counts0)
+    q = normalize_counts(counts1)
+
+    if p is None or q is None:
+        return np.nan, np.nan
+
+    psi = np.sum(
+        (q - p) * np.log(q / p)
+    )
+
+    # scipy returns Jensen-Shannon distance.
+    # Squaring produces Jensen-Shannon divergence.
+
+    js_divergence = (
+        jensenshannon(p, q, base=2) ** 2
+    )
+
+    return psi, js_divergence
+
+
+def continuous_smd(x0, x1):
+
+    denominator = np.sqrt(
+
+        (
+            x0.var(ddof=1)
+            + x1.var(ddof=1)
+        ) / 2
+
+    )
+
+    if denominator <= 0:
+        return np.nan
+
+    return (
+        x1.mean() - x0.mean()
+    ) / denominator
+
+
+def psi_category(value):
+
+    if pd.isna(value):
+        return 'Unavailable'
+
+    if value < 0.10:
+        return 'Low'
+
+    if value < 0.25:
+        return 'Moderate'
+
+    return 'High'
+
+# ------------------------------------------------------------
+# 6. Continuous predictor distribution shift
+# ------------------------------------------------------------
+
+continuous_records = []
+bin_records = []
+
+for feature in continuous_features:
+
+    x0 = development[feature].dropna()
+    x1 = validation[feature].dropna()
+
+    if len(x0) < 2 or len(x1) < 2:
+        continue
+
+    ks_stat, ks_p = ks_2samp(
+        x0,
+        x1,
+        alternative='two-sided'
+    )
+
+    wd = wasserstein_distance(x0, x1)
+
+    reference_sd = x0.std(ddof=1)
+
+    normalized_wd = (
+
+        wd / reference_sd
+
+        if reference_sd > 0
+        else np.nan
+
+    )
+
+    # Define bins using development data only.
+
+    quantiles = np.unique(
+
+        np.quantile(
+            x0,
+            np.linspace(0, 1, 11)
+        )
+
+    )
+
+    # Preserve useful bins for discrete-valued
+    # continuous measurements.
+
+    internal_edges = quantiles[1:-1]
+
+    edges = np.concatenate([
+
+        [-np.inf],
+        internal_edges,
+        [np.inf]
+
+    ])
+
+    counts0, _ = np.histogram(
+        x0,
+        bins=edges
+    )
+
+    counts1, _ = np.histogram(
+        x1,
+        bins=edges
+    )
+
+    psi, js = distribution_metrics(
+        counts0,
+        counts1
+    )
+
+    for i in range(len(counts0)):
+
+        bin_records.append({
+
+            'Variable': feature,
+            'Bin': i + 1,
+            'Lower_Bound': edges[i],
+            'Upper_Bound': edges[i + 1],
+            'Development_N': counts0[i],
+            'Validation_N': counts1[i]
+
+        })
+
+    continuous_records.append({
+
+        'Variable': feature,
+
+        'Development_Valid_N': len(x0),
+
+        'Validation_Valid_N': len(x1),
+
+        'Development_Mean': x0.mean(),
+
+        'Validation_Mean': x1.mean(),
+
+        'Development_Median': x0.median(),
+
+        'Validation_Median': x1.median(),
+
+        'SMD': continuous_smd(x0, x1),
+
+        'KS_Statistic': ks_stat,
+
+        'KS_P_Value': ks_p,
+
+        'Wasserstein_Distance': wd,
+
+        'Normalized_Wasserstein': normalized_wd,
+
+        'PSI': psi,
+
+        'JS_Divergence': js,
+
+        'PSI_Category': psi_category(psi),
+
+        'Effective_Bins': len(counts0)
+
+    })
+
+continuous_shift_df = pd.DataFrame(
+    continuous_records
+)
+
+continuous_shift_df['KS_FDR_P'] = multipletests(
+
+    continuous_shift_df['KS_P_Value'],
+
+    method='fdr_bh'
+
+)[1]
+
+continuous_shift_df = (
+    continuous_shift_df
+    .sort_values('PSI', ascending=False)
+)
+
+bin_df = pd.DataFrame(bin_records)
+
+# ------------------------------------------------------------
+# 7. Categorical predictor distribution shift
+# ------------------------------------------------------------
+
+categorical_records = []
+category_records = []
+
+for feature in categorical_features:
+
+    x0 = development[feature].dropna()
+    x1 = validation[feature].dropna()
+
+    categories = sorted(
+
+        set(x0.unique())
+        | set(x1.unique())
+
+    )
+
+    counts0 = (
+
+        x0.value_counts()
+        .reindex(categories, fill_value=0)
+        .to_numpy()
+
+    )
+
+    counts1 = (
+
+        x1.value_counts()
+        .reindex(categories, fill_value=0)
+        .to_numpy()
+
+    )
+
+    psi, js = distribution_metrics(
+        counts0,
+        counts1
+    )
+
+    table = np.vstack([
+        counts0,
+        counts1
+    ])
+
+    chi2, p_value, dof, expected = (
+        chi2_contingency(
+            table,
+            correction=False
+        )
+    )
+
+    n = table.sum()
+
+    cramers_v = np.sqrt(
+
+        chi2 /
+
+        (
+            n * min(
+                table.shape[0] - 1,
+                table.shape[1] - 1
+            )
+        )
+
+    )
+
+    sparse = bool(
+
+        (expected < 1).any()
+
+        or (expected < 5).mean() > 0.20
+
+    )
+
+    categorical_records.append({
+
+        'Variable': feature,
+
+        'Development_Valid_N': len(x0),
+
+        'Validation_Valid_N': len(x1),
+
+        'Categories': len(categories),
+
+        'ChiSquare': chi2,
+
+        'P_Value': p_value,
+
+        'Cramers_V': cramers_v,
+
+        'PSI': psi,
+
+        'JS_Divergence': js,
+
+        'PSI_Category': psi_category(psi),
+
+        'Sparse_Expected_Cells': sparse
+
+    })
+
+    for category, n0, n1 in zip(
+
+        categories,
+        counts0,
+        counts1
+
+    ):
+
+        category_records.append({
+
+            'Variable': feature,
+
+            'Category': category,
+
+            'Development_N': n0,
+
+            'Validation_N': n1,
+
+            'Development_Pct':
+                100 * n0 / len(x0),
+
+            'Validation_Pct':
+                100 * n1 / len(x1)
+
+        })
+
+categorical_shift_df = pd.DataFrame(
+    categorical_records
+)
+
+categorical_shift_df['FDR_Adjusted_P'] = np.nan
+
+eligible = (
+    ~categorical_shift_df['Sparse_Expected_Cells']
+)
+
+if eligible.any():
+
+    categorical_shift_df.loc[
+        eligible,
+        'FDR_Adjusted_P'
+    ] = multipletests(
+
+        categorical_shift_df.loc[
+            eligible,
+            'P_Value'
+        ],
+
+        method='fdr_bh'
+
+    )[1]
+
+categorical_shift_df = (
+    categorical_shift_df
+    .sort_values('PSI', ascending=False)
+)
+
+category_shift_df = pd.DataFrame(
+    category_records
+)
+
+# ------------------------------------------------------------
+# 8. Missingness shift
+# ------------------------------------------------------------
+
+missingness_records = []
+
+for feature in features:
+
+    p0 = development[feature].isna().mean()
+    p1 = validation[feature].isna().mean()
+
+    missingness_records.append({
+
+        'Variable': feature,
+
+        'Development_Missing_Pct':
+            100 * p0,
+
+        'Validation_Missing_Pct':
+            100 * p1,
+
+        'Difference_Percentage_Points':
+            100 * (p1 - p0),
+
+        'Absolute_Difference':
+            100 * abs(p1 - p0)
+
+    })
+
+missingness_shift_df = (
+
+    pd.DataFrame(missingness_records)
+
+    .sort_values(
+        'Absolute_Difference',
+        ascending=False
+    )
+
+)
+
+# ------------------------------------------------------------
+# 9. Combined shift summary
+# ------------------------------------------------------------
+
+combined_shift_df = pd.concat([
+
+    continuous_shift_df.assign(
+        Variable_Type='Continuous'
+    ),
+
+    categorical_shift_df.assign(
+        Variable_Type='Categorical'
+    )
+
+], ignore_index=True)
+
+combined_shift_df = combined_shift_df[[
+
+    'Variable',
+
+    'Variable_Type',
+
+    'PSI',
+
+    'JS_Divergence',
+
+    'PSI_Category'
+
+]].sort_values(
+
+    'PSI',
+
+    ascending=False
+
+)
+
+# ------------------------------------------------------------
+# 10. Observed outcome prevalence shift
+# ------------------------------------------------------------
+# A prevalence difference alone does not establish
+# the formal label-shift assumption.
+
+prevalence0 = development['Albuminuria'].mean()
+prevalence1 = validation['Albuminuria'].mean()
+
+outcome_shift_df = pd.DataFrame([{
+
+    'Development_N': len(development),
+
+    'Validation_N': len(validation),
+
+    'Development_Prevalence': prevalence0,
+
+    'Validation_Prevalence': prevalence1,
+
+    'Difference_Percentage_Points':
+        100 * (prevalence1 - prevalence0),
+
+    'Prevalence_Ratio':
+        prevalence1 / prevalence0
+
+}])
+
+# ------------------------------------------------------------
+# 11. Prepare adversarial validation dataset
+# ------------------------------------------------------------
+# Target is survey period, NOT albuminuria.
+
+adv_df = pd.concat([
+
+    development[features].assign(
+        Survey_Period=0
+    ),
+
+    validation[features].assign(
+        Survey_Period=1
+    )
+
+], ignore_index=True)
+
+y = adv_df['Survey_Period']
+
+cv = StratifiedKFold(
+
+    n_splits=5,
+
+    shuffle=True,
+
+    random_state=RANDOM_SEED
+
+)
+
+# Identical CV splits for all feature sets.
+
+cv_splits = list(
+    cv.split(adv_df, y)
+)
+
+# ------------------------------------------------------------
+# 12. Adversarial validation
+# ------------------------------------------------------------
+
+adversarial_records = []
+adversarial_fold_records = []
+
+for set_name, selected_features in feature_sets.items():
+
+    print(f"\nProcessing {set_name}...")
+
+    X = adv_df[selected_features]
+
+    numeric_columns = [
+
+        f for f in selected_features
+
+        if f in continuous_features
+
+    ]
+
+    categorical_columns = [
+
+        f for f in selected_features
+
+        if f in categorical_features
+
+    ]
+
+    numeric_pipeline = Pipeline([
+
+        ('imputer', SimpleImputer(
+            strategy='median'
+        )),
+
+        ('scaler', StandardScaler())
+
+    ])
+
+    categorical_pipeline = Pipeline([
+
+        ('imputer', SimpleImputer(
+            strategy='constant',
+            fill_value=-999
+        )),
+
+        ('encoder', OneHotEncoder(
+            handle_unknown='ignore'
+        ))
+
+    ])
+
+    preprocessor = ColumnTransformer([
+
+        ('numeric',
+         numeric_pipeline,
+         numeric_columns),
+
+        ('categorical',
+         categorical_pipeline,
+         categorical_columns)
+
+    ])
+
+    models = {
+
+        'Logistic_Regression':
+            LogisticRegression(
+                max_iter=2000,
+                random_state=RANDOM_SEED
+            ),
+
+        'Random_Forest':
+            RandomForestClassifier(
+                n_estimators=300,
+                max_depth=8,
+                min_samples_leaf=10,
+                random_state=RANDOM_SEED,
+                n_jobs=1
+            )
+
+    }
+
+    for model_name, model in models.items():
+
+        pipeline = Pipeline([
+
+            ('preprocessor', preprocessor),
+
+            ('classifier', model)
+
+        ])
+
+        results = cross_validate(
+
+            pipeline,
+
+            X,
+
+            y,
+
+            cv=cv_splits,
+
+            scoring={
+
+                'AUROC': 'roc_auc',
+
+                'AUPRC': 'average_precision',
+
+                'Balanced_Accuracy':
+                    'balanced_accuracy'
+
+            },
+
+            n_jobs=-1,
+
+            error_score='raise'
+
+        )
+
+        adversarial_records.append({
+
+            'Feature_Set': set_name,
+
+            'Predictors': len(selected_features),
+
+            'Model': model_name,
+
+            'Participants': len(X),
+
+            'Mean_AUROC':
+                results['test_AUROC'].mean(),
+
+            'SD_AUROC':
+                results['test_AUROC'].std(ddof=1),
+
+            'Mean_AUPRC':
+                results['test_AUPRC'].mean(),
+
+            'Mean_Balanced_Accuracy':
+                results[
+                    'test_Balanced_Accuracy'
+                ].mean()
+
+        })
+
+        for fold in range(5):
+
+            adversarial_fold_records.append({
+
+                'Feature_Set': set_name,
+
+                'Model': model_name,
+
+                'Fold': fold + 1,
+
+                'AUROC':
+                    results['test_AUROC'][fold],
+
+                'AUPRC':
+                    results['test_AUPRC'][fold],
+
+                'Balanced_Accuracy':
+                    results[
+                        'test_Balanced_Accuracy'
+                    ][fold]
+
+            })
+
+adversarial_df = pd.DataFrame(
+    adversarial_records
+)
+
+adversarial_folds_df = pd.DataFrame(
+    adversarial_fold_records
+)
+
+# ------------------------------------------------------------
+# 13. Missingness-only adversarial validation
+# ------------------------------------------------------------
+# Assess whether changes in data availability
+# alone distinguish the survey periods.
+
+missing_only_records = []
+
+for set_name, selected_features in feature_sets.items():
+
+    X_missing = (
+
+        adv_df[selected_features]
+
+        .isna()
+
+        .astype(int)
+
+    )
+
+    model = LogisticRegression(
+
+        max_iter=2000,
+
+        random_state=RANDOM_SEED
+
+    )
+
+    results = cross_validate(
+
+        model,
+
+        X_missing,
+
+        y,
+
+        cv=cv_splits,
+
+        scoring='roc_auc',
+
+        n_jobs=-1,
+
+        error_score='raise'
+
+    )
+
+    missing_only_records.append({
+
+        'Feature_Set': set_name,
+
+        'Predictors': len(selected_features),
+
+        'Mean_AUROC':
+            results['test_score'].mean(),
+
+        'SD_AUROC':
+            results['test_score'].std(ddof=1)
+
+    })
+
+missing_only_df = pd.DataFrame(
+    missing_only_records
+)
+
+# ------------------------------------------------------------
+# 14. Figure: PSI ranking
+# ------------------------------------------------------------
+
+plot_df = (
+
+    combined_shift_df
+
+    .dropna(subset=['PSI'])
+
+    .head(20)
+
+    .sort_values('PSI')
+
+)
+
+fig, ax = plt.subplots(figsize=(10, 9))
+
+ax.barh(
+    plot_df['Variable'],
+    plot_df['PSI'],
+    color='steelblue'
+)
+
+ax.axvline(
+    0.10,
+    color='orange',
+    linestyle='--',
+    label='PSI = 0.10'
+)
+
+ax.axvline(
+    0.25,
+    color='red',
+    linestyle='--',
+    label='PSI = 0.25'
+)
+
+ax.set_xlabel('Population Stability Index')
+
+ax.set_title(
+    'Temporal Predictor Distribution Shift'
+)
+
+ax.legend()
+ax.grid(axis='x', alpha=0.2)
+
+plt.tight_layout()
+
+for extension in ['png', 'pdf']:
+
+    fig.savefig(
+
+        FIGURE_DIR /
+        f'01_PSI_Ranking.{extension}',
+
+        dpi=300,
+
+        bbox_inches='tight'
+
+    )
+
+plt.show()
+plt.close(fig)
+
+# ------------------------------------------------------------
+# 15. Figure: adversarial validation
+# ------------------------------------------------------------
+
+pivot = adversarial_df.pivot(
+
+    index='Feature_Set',
+
+    columns='Model',
+
+    values='Mean_AUROC'
+
+)
+
+fig, ax = plt.subplots(figsize=(9, 6))
+
+pivot.plot(
+    kind='bar',
+    ax=ax,
+    rot=0
+)
+
+ax.axhline(
+    0.5,
+    color='black',
+    linestyle='--',
+    label='Random discrimination'
+)
+
+ax.set_ylim(0, 1)
+ax.set_ylabel('Cross-validated AUROC')
+
+ax.set_title(
+    'Adversarial Validation Across Feature Sets'
+)
+
+ax.legend()
+ax.grid(axis='y', alpha=0.2)
+
+plt.tight_layout()
+
+for extension in ['png', 'pdf']:
+
+    fig.savefig(
+
+        FIGURE_DIR /
+        f'02_Adversarial_Validation.{extension}',
+
+        dpi=300,
+
+        bbox_inches='tight'
+
+    )
+
+plt.show()
+plt.close(fig)
+
+# ------------------------------------------------------------
+# 16. Figure: missingness shift
+# ------------------------------------------------------------
+
+plot_df = (
+
+    missingness_shift_df
+
+    .head(15)
+
+    .sort_values('Difference_Percentage_Points')
+
+)
+
+fig, ax = plt.subplots(figsize=(9, 7))
+
+ax.barh(
+
+    plot_df['Variable'],
+
+    plot_df['Difference_Percentage_Points'],
+
+    color='steelblue'
+
+)
+
+ax.axvline(0, color='black')
+
+ax.set_xlabel(
+    'Missingness difference (percentage points)'
+)
+
+ax.set_title(
+    'Temporal Changes in Predictor Availability'
+)
+
+plt.tight_layout()
+
+for extension in ['png', 'pdf']:
+
+    fig.savefig(
+
+        FIGURE_DIR /
+        f'03_Missingness_Shift.{extension}',
+
+        dpi=300,
+
+        bbox_inches='tight'
+
+    )
+
+plt.show()
+plt.close(fig)
+
+# ------------------------------------------------------------
+# 17. Distribution plots for highest-shift
+#     continuous predictors
+# ------------------------------------------------------------
+
+top_shift_features = (
+
+    continuous_shift_df
+
+    .head(6)['Variable']
+
+    .tolist()
+
+)
+
+for feature in top_shift_features:
+
+    x0 = development[feature].dropna()
+    x1 = validation[feature].dropna()
+
+    # Display limits based on development data only.
+    # No truncation is applied to the actual analyses.
+
+    lower = x0.quantile(0.01)
+    upper = x0.quantile(0.99)
+
+    if upper <= lower:
+        continue
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+
+    for values, label in [
+
+        (x0, '2015-2016'),
+
+        (x1, '2017-2020')
+
+    ]:
+
+        sorted_values = np.sort(
+            values.to_numpy()
+        )
+
+        ecdf = (
+
+            np.arange(
+                1,
+                len(sorted_values) + 1
+            )
+
+            / len(sorted_values)
+
+        )
+
+        ax.step(
+
+            sorted_values,
+
+            ecdf,
+
+            where='post',
+
+            label=label
+
+        )
+
+    ax.set_xlim(lower, upper)
+
+    ax.set_xlabel(feature)
+
+    ax.set_ylabel(
+        'Empirical cumulative probability'
+    )
+
+    ax.set_title(
+        f'Temporal Distribution: {feature}'
+    )
+
+    ax.legend()
+    ax.grid(alpha=0.2)
+
+    plt.tight_layout()
+
+    for extension in ['png', 'pdf']:
+
+        fig.savefig(
+
+            FIGURE_DIR /
+            f'04_ECDF_{feature}.{extension}',
+
+            dpi=300,
+
+            bbox_inches='tight'
+
+        )
+
+    plt.show()
+    plt.close(fig)
+
+# ------------------------------------------------------------
+# 18. Save feature set comparison
+# ------------------------------------------------------------
+
+feature_comparison_df = pd.DataFrame([
+
+    {
+
+        'Feature_Set': name,
+
+        'Full_Predictors':
+            len(feature_sets[name]),
+
+        'Reduced_Predictors':
+            len(reduced_feature_sets[name]),
+
+        'Removed_From_Reduced':
+
+            ', '.join(sorted(
+
+                set(feature_sets[name])
+
+                - set(reduced_feature_sets[name])
+
+            ))
+
+    }
+
+    for name in feature_sets
+
+])
+
+# ------------------------------------------------------------
+# 19. Save reports
+# ------------------------------------------------------------
+
+reports = {
+
+    'Combined_Shift':
+        combined_shift_df,
+
+    'Continuous_Shift':
+        continuous_shift_df,
+
+    'Categorical_Shift':
+        categorical_shift_df,
+
+    'PSI_Bins':
+        bin_df,
+
+    'Category_Distributions':
+        category_shift_df,
+
+    'Missingness_Shift':
+        missingness_shift_df,
+
+    'Outcome_Prevalence_Shift':
+        outcome_shift_df,
+
+    'Adversarial_Validation':
+        adversarial_df,
+
+    'Adversarial_CV_Folds':
+        adversarial_folds_df,
+
+    'Missingness_Only_Model':
+        missing_only_df,
+
+    'Feature_Set_Comparison':
+        feature_comparison_df
+
+}
+
+report_path = (
+
+    REPORT_DIR /
+
+    '12_Temporal_Distribution_Shift.xlsx'
+
+)
+
+with pd.ExcelWriter(
+
+    report_path,
+
+    engine='openpyxl'
+
+) as writer:
+
+    for name, table in reports.items():
+
+        table.to_excel(
+
+            writer,
+
+            sheet_name=name,
+
+            index=False
+
+        )
+
+        table.to_csv(
+
+            REPORT_DIR / f'{name}.csv',
+
+            index=False
+
+        )
+
+# ------------------------------------------------------------
+# 20. Save checkpoint
+# ------------------------------------------------------------
+
+checkpoint = {
+
+    'Stage':
+        'Cell_12_Temporal_Distribution_Shift',
+
+    'Status':
+        'Completed_Pending_Interpretation',
+
+    'Execution_Date':
+        datetime.now().isoformat(),
+
+    'Development_N':
+        len(development),
+
+    'Validation_N':
+        len(validation),
+
+    'Predictors_Analyzed':
+        len(features),
+
+    'Continuous_Predictors':
+        len(continuous_features),
+
+    'Categorical_Predictors':
+        len(categorical_features),
+
+    'High_PSI_Predictors':
+
+        int(
+            combined_shift_df['PSI'].ge(0.25).sum()
+        ),
+
+    'Moderate_PSI_Predictors':
+
+        int(
+
+            (
+                combined_shift_df['PSI'].ge(0.10)
+
+                & combined_shift_df['PSI'].lt(0.25)
+            ).sum()
+
+        ),
+
+    'Adversarial_Model_Configurations':
+        len(adversarial_df),
+
+    'CV_Folds': 5,
+
+    'Temporal_Test_Loaded':
+        False,
+
+    'Main_Prediction_Model_Trained':
+        False,
+
+    'Survey_Weighting_Applied':
+        False,
+
+    'Laboratory_Corrections_Applied':
+        False,
+
+    'Main_Dataset_Modified':
+        False,
+
+    'Original_Feature_Sets_Modified':
+        False,
+
+    'Final_Semantic_Approval':
+        False
+
+}
+
+with open(
+
+    CHECKPOINT_DIR /
+    'Cell_12_Checkpoint.json',
+
+    'w'
+
+) as f:
+
+    json.dump(checkpoint, f, indent=4)
+
+# ------------------------------------------------------------
+# 21. Display results
+# ------------------------------------------------------------
+
+print("\n" + "=" * 70)
+print("TEMPORAL DISTRIBUTION SHIFT SUMMARY")
+print("=" * 70)
+
+for key, value in checkpoint.items():
+
+    print(f"{key}: {value}")
+
+print("\nTOP PREDICTOR SHIFTS")
+
+display(
+    combined_shift_df.head(15).round(4)
+)
+
+print("\nCONTINUOUS DISTRIBUTION SHIFT")
+
+display(
+    continuous_shift_df.head(10).round(4)
+)
+
+print("\nMISSINGNESS SHIFT")
+
+display(
+    missingness_shift_df.head(10).round(4)
+)
+
+print("\nADVERSARIAL VALIDATION")
+
+display(
+    adversarial_df.round(4)
+)
+
+print("\nMISSINGNESS-ONLY ADVERSARIAL VALIDATION")
+
+display(
+    missing_only_df.round(4)
+)
+
+print("\nOBSERVED OUTCOME PREVALENCE SHIFT")
+
+display(
+    outcome_shift_df.round(4)
+)
+
+print("\nFEATURE SET COMPARISON")
+
+display(feature_comparison_df)
+
+print(f"\n[OK] Report saved to:\n{report_path}")
+
+print(f"\n[OK] Figures saved to:\n{FIGURE_DIR}")
+
+print("\nCell 12 completed.")

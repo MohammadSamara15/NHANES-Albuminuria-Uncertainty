@@ -1,0 +1,1930 @@
+# ============================================================
+# Cell 14: Machine Learning Development
+# and Hyperparameter Optimization
+# ============================================================
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import json
+import joblib
+import time
+import hashlib
+import sklearn
+import xgboost
+import lightgbm
+
+from pathlib import Path
+from datetime import datetime
+from IPython.display import display
+
+from scipy.stats import loguniform, randint, uniform
+
+from sklearn.base import clone
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import (
+    StandardScaler,
+    OneHotEncoder
+)
+from sklearn.impute import SimpleImputer
+
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestClassifier
+from xgboost import XGBClassifier
+from lightgbm import LGBMClassifier
+
+from sklearn.model_selection import (
+    StratifiedKFold,
+    RandomizedSearchCV
+)
+
+from sklearn.metrics import (
+    roc_auc_score,
+    average_precision_score,
+    brier_score_loss,
+    log_loss,
+    roc_curve,
+    precision_recall_curve
+)
+
+# ------------------------------------------------------------
+# 1. Project directories
+# ------------------------------------------------------------
+
+BASE_DIR = Path('/content/drive/MyDrive/NHANES_Research')
+
+PARTITION_DIR = (
+    BASE_DIR / '02_Processed_Data' / 'Modeling_Partitions'
+)
+
+HARMONIZATION_DIR = (
+    BASE_DIR / '07_Results' / 'Data_Harmonization'
+)
+
+PROTOCOL_DIR = (
+    BASE_DIR / '07_Results' / 'Modeling_Protocol'
+)
+
+MODEL_DIR = (
+    BASE_DIR / '04_Models' / 'Optimized_Models'
+)
+
+REPORT_DIR = (
+    BASE_DIR / '07_Results' / 'Model_Development'
+)
+
+FIGURE_DIR = (
+    BASE_DIR / '08_Figures' / 'Model_Development'
+)
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+PREDICTION_DIR = REPORT_DIR / 'Validation_Predictions'
+
+SEARCH_DIR = REPORT_DIR / 'Hyperparameter_Search'
+
+for directory in [
+    MODEL_DIR,
+    REPORT_DIR,
+    FIGURE_DIR,
+    CHECKPOINT_DIR,
+    PREDICTION_DIR,
+    SEARCH_DIR
+]:
+    directory.mkdir(parents=True, exist_ok=True)
+
+RANDOM_SEED = 42
+TARGET = 'Albuminuria'
+
+N_FOLDS = 5
+N_ITER = 30
+N_JOBS = 2
+
+RESUME = True
+
+# ------------------------------------------------------------
+# 2. Load development and model validation data only
+# ------------------------------------------------------------
+
+development = pd.read_parquet(
+    PARTITION_DIR / 'Development.parquet'
+)
+
+validation = pd.read_parquet(
+    PARTITION_DIR / 'Model_Validation.parquet'
+)
+
+assert len(development) == 5347
+assert len(validation) == 3327
+
+assert development[TARGET].notna().all()
+assert validation[TARGET].notna().all()
+
+assert set(development[TARGET].unique()) == {0, 1}
+assert set(validation[TARGET].unique()) == {0, 1}
+
+assert development['NHANES_Cycle'].eq(
+    '2015-2016'
+).all()
+
+assert validation['NHANES_Cycle'].eq(
+    '2017-2020'
+).all()
+
+assert development['Participant_ID'].is_unique
+assert validation['Participant_ID'].is_unique
+
+assert not (
+    set(development['Participant_ID'])
+    & set(validation['Participant_ID'])
+)
+
+y_train = development[TARGET].astype(int)
+y_val = validation[TARGET].astype(int)
+
+print("Development N:", len(development))
+print("Development positives:", y_train.sum())
+
+print("Validation N:", len(validation))
+print("Validation positives:", y_val.sum())
+
+# ------------------------------------------------------------
+# 3. Load candidate feature sets
+# ------------------------------------------------------------
+
+with open(
+    PROTOCOL_DIR / 'Candidate_Modeling_Feature_Sets.json'
+) as f:
+    feature_sets = json.load(f)
+
+master = pd.read_csv(
+    HARMONIZATION_DIR / 'Master_Dictionary.csv'
+)
+
+assert len(feature_sets) == 4
+
+expected_counts = {
+    'Set_A': 16,
+    'Set_B': 26,
+    'Set_C': 40,
+    'Set_C_Shift_Reduced': 33
+}
+
+for name, features in feature_sets.items():
+
+    assert len(features) == expected_counts[name]
+
+    assert len(features) == len(set(features))
+
+    assert set(features).issubset(development.columns)
+
+    assert set(features).issubset(validation.columns)
+
+    print(name, len(features))
+
+# ------------------------------------------------------------
+# 4. Data leakage audit
+# ------------------------------------------------------------
+
+forbidden = {
+    'Albuminuria',
+    'UACR',
+    'Valid_UACR',
+    'Urinary_Albumin',
+    'Urinary_Creatinine',
+    'Participant_ID',
+    'NHANES_Cycle',
+    'Survey_Stratum',
+    'Survey_PSU',
+    'MEC_Weight',
+    'Phlebotomy_Weight',
+    'Interview_Exam_Status',
+    'Modeling_Partition'
+}
+
+for name, features in feature_sets.items():
+
+    overlap = set(features) & forbidden
+
+    assert not overlap, (
+        f"Potential leakage in {name}: {overlap}"
+    )
+
+print("\n[OK] Feature leakage name audit passed.")
+
+# ------------------------------------------------------------
+# 5. Identify variable types
+# ------------------------------------------------------------
+
+type_map = (
+    master[['Harmonized_Name', 'Data_Type']]
+    .drop_duplicates()
+    .set_index('Harmonized_Name')['Data_Type']
+    .astype(str)
+    .str.strip()
+    .str.lower()
+    .to_dict()
+)
+
+categorical_types = {
+    'categorical',
+    'binary',
+    'ordinal',
+    'nominal'
+}
+
+all_features = feature_sets['Set_C']
+
+assert all(f in type_map for f in all_features)
+
+categorical_features = [
+    f for f in all_features
+    if type_map[f] in categorical_types
+]
+
+continuous_features = [
+    f for f in all_features
+    if f not in categorical_features
+]
+
+assert len(categorical_features) == 12
+assert len(continuous_features) == 28
+
+# ------------------------------------------------------------
+# 6. Define preprocessing function
+# ------------------------------------------------------------
+
+def build_preprocessor(selected_features, scale=False):
+
+    numeric_columns = [
+        f for f in selected_features
+        if f in continuous_features
+    ]
+
+    categorical_columns = [
+        f for f in selected_features
+        if f in categorical_features
+    ]
+
+    numeric_steps = [
+
+        ('imputer', SimpleImputer(
+            strategy='median'
+        ))
+
+    ]
+
+    if scale:
+
+        numeric_steps.append(
+            ('scaler', StandardScaler())
+        )
+
+    numeric_pipeline = Pipeline(numeric_steps)
+
+    categorical_pipeline = Pipeline([
+
+        ('imputer', SimpleImputer(
+            strategy='constant',
+            fill_value=-999
+        )),
+
+        ('encoder', OneHotEncoder(
+            handle_unknown='ignore',
+            sparse_output=False
+        ))
+
+    ])
+
+    return ColumnTransformer(
+
+        transformers=[
+
+            (
+                'numeric',
+                numeric_pipeline,
+                numeric_columns
+            ),
+
+            (
+                'categorical',
+                categorical_pipeline,
+                categorical_columns
+            )
+
+        ],
+
+        remainder='drop'
+
+    )
+
+# ------------------------------------------------------------
+# 7. Define models and hyperparameter spaces
+# ------------------------------------------------------------
+
+def get_model_configurations():
+
+    return {
+
+        # ----------------------------------------------------
+        # Logistic Regression L2
+        # ----------------------------------------------------
+
+        'Logistic_L2': {
+
+            'estimator': LogisticRegression(
+
+                penalty='l2',
+                solver='lbfgs',
+                max_iter=5000,
+                random_state=RANDOM_SEED
+
+            ),
+
+            'parameters': {
+
+                'model__C':
+                    loguniform(1e-4, 100)
+
+            },
+
+            'scale': True
+
+        },
+
+        # ----------------------------------------------------
+        # Elastic Net Logistic Regression
+        # ----------------------------------------------------
+
+        'Logistic_ElasticNet': {
+
+            'estimator': LogisticRegression(
+
+                penalty='elasticnet',
+                solver='saga',
+                max_iter=10000,
+                random_state=RANDOM_SEED
+
+            ),
+
+            'parameters': {
+
+                'model__C':
+                    loguniform(1e-4, 100),
+
+                'model__l1_ratio':
+                    uniform(0.05, 0.90)
+
+            },
+
+            'scale': True
+
+        },
+
+        # ----------------------------------------------------
+        # Random Forest
+        # ----------------------------------------------------
+
+        'Random_Forest': {
+
+            'estimator': RandomForestClassifier(
+
+                random_state=RANDOM_SEED,
+                n_jobs=1
+
+            ),
+
+            'parameters': {
+
+                'model__n_estimators':
+                    randint(200, 601),
+
+                'model__max_depth':
+                    [4, 6, 8, 12, 16, None],
+
+                'model__min_samples_split':
+                    randint(2, 21),
+
+                'model__min_samples_leaf':
+                    randint(2, 21),
+
+                'model__max_features':
+                    ['sqrt', 'log2', 0.5, 0.8]
+
+            },
+
+            'scale': False
+
+        },
+
+        # ----------------------------------------------------
+        # XGBoost
+        # ----------------------------------------------------
+
+        'XGBoost': {
+
+            'estimator': XGBClassifier(
+
+                objective='binary:logistic',
+                eval_metric='logloss',
+                tree_method='hist',
+                random_state=RANDOM_SEED,
+                n_jobs=1,
+                verbosity=0
+
+            ),
+
+            'parameters': {
+
+                'model__n_estimators':
+                    randint(100, 501),
+
+                'model__max_depth':
+                    randint(2, 7),
+
+                'model__learning_rate':
+                    loguniform(0.01, 0.20),
+
+                'model__subsample':
+                    uniform(0.6, 0.4),
+
+                'model__colsample_bytree':
+                    uniform(0.6, 0.4),
+
+                'model__min_child_weight':
+                    randint(1, 15),
+
+                'model__reg_alpha':
+                    loguniform(1e-4, 10),
+
+                'model__reg_lambda':
+                    loguniform(0.01, 20),
+
+                'model__gamma':
+                    uniform(0, 2)
+
+            },
+
+            'scale': False
+
+        },
+
+        # ----------------------------------------------------
+        # LightGBM
+        # ----------------------------------------------------
+
+        'LightGBM': {
+
+            'estimator': LGBMClassifier(
+
+                objective='binary',
+                random_state=RANDOM_SEED,
+                n_jobs=1,
+                verbosity=-1,
+                subsample_freq=1
+
+            ),
+
+            'parameters': {
+
+                'model__n_estimators':
+                    randint(100, 501),
+
+                'model__num_leaves':
+                    randint(8, 32),
+
+                'model__max_depth':
+                    [3, 4, 5, 6, 8, -1],
+
+                'model__learning_rate':
+                    loguniform(0.01, 0.20),
+
+                'model__min_child_samples':
+                    randint(10, 61),
+
+                'model__subsample':
+                    uniform(0.6, 0.4),
+
+                'model__colsample_bytree':
+                    uniform(0.6, 0.4),
+
+                'model__reg_alpha':
+                    loguniform(1e-4, 10),
+
+                'model__reg_lambda':
+                    loguniform(0.01, 20)
+
+            },
+
+            'scale': False
+
+        }
+
+    }
+
+model_configs = get_model_configurations()
+
+# ------------------------------------------------------------
+# 8. Create identical CV folds for all configurations
+# ------------------------------------------------------------
+
+cv = StratifiedKFold(
+
+    n_splits=N_FOLDS,
+
+    shuffle=True,
+
+    random_state=RANDOM_SEED
+
+)
+
+cv_splits = list(
+    cv.split(development, y_train)
+)
+
+fold_records = []
+
+for fold, (train_idx, test_idx) in enumerate(
+    cv_splits, start=1
+):
+
+    fold_records.append({
+
+        'Fold': fold,
+
+        'Training_N': len(train_idx),
+
+        'Validation_N': len(test_idx),
+
+        'Training_Positive':
+            int(y_train.iloc[train_idx].sum()),
+
+        'Validation_Positive':
+            int(y_train.iloc[test_idx].sum())
+
+    })
+
+fold_summary_df = pd.DataFrame(fold_records)
+
+fold_summary_df.to_csv(
+    REPORT_DIR / 'CV_Fold_Summary.csv',
+    index=False
+)
+
+fold_assignments = []
+
+for fold, (_, test_idx) in enumerate(
+    cv_splits, start=1
+):
+
+    for participant in development.iloc[
+        test_idx
+    ]['Participant_ID']:
+
+        fold_assignments.append({
+
+            'Participant_ID': participant,
+
+            'CV_Fold': fold
+
+        })
+
+pd.DataFrame(fold_assignments).to_csv(
+
+    REPORT_DIR / 'CV_Fold_Assignments.csv',
+
+    index=False
+
+)
+
+# ------------------------------------------------------------
+# 9. Training signature for safe resumption
+# ------------------------------------------------------------
+
+def dataframe_hash(data):
+
+    hashed = pd.util.hash_pandas_object(
+
+        data,
+
+        index=True
+
+    ).to_numpy()
+
+    return hashlib.sha256(
+        hashed.tobytes()
+    ).hexdigest()
+
+
+signature_columns = [
+    'Participant_ID',
+    TARGET
+] + all_features
+
+training_signature = {
+
+    'Development_Hash': dataframe_hash(
+        development[signature_columns]
+    ),
+
+    'Validation_Hash': dataframe_hash(
+        validation[signature_columns]
+    ),
+
+    'Random_Seed': RANDOM_SEED,
+
+    'N_Folds': N_FOLDS,
+
+    'N_Iterations': N_ITER,
+
+    'Feature_Sets': feature_sets,
+
+    'Categorical_Features': categorical_features,
+
+    'Continuous_Features': continuous_features,
+
+    'Search_Space_Version': 'Cell14_v1',
+
+    'Scikit_Learn_Version': sklearn.__version__,
+
+    'XGBoost_Version': xgboost.__version__,
+
+    'LightGBM_Version': lightgbm.__version__
+
+}
+
+signature = hashlib.sha256(
+
+    json.dumps(
+        training_signature,
+        sort_keys=True
+    ).encode()
+
+).hexdigest()
+
+with open(
+    REPORT_DIR / 'Training_Signature.json',
+    'w'
+) as f:
+
+    json.dump(
+        training_signature,
+        f,
+        indent=4
+    )
+
+# ------------------------------------------------------------
+# 10. Define evaluation metrics
+# ------------------------------------------------------------
+
+def probability_metrics(y_true, probabilities):
+
+    probabilities = np.asarray(
+        probabilities
+    )
+
+    assert np.isfinite(probabilities).all()
+
+    assert (
+        (probabilities >= 0)
+        & (probabilities <= 1)
+    ).all()
+
+    return {
+
+        'AUROC':
+            float(roc_auc_score(
+                y_true, probabilities
+            )),
+
+        'AUPRC':
+            float(average_precision_score(
+                y_true, probabilities
+            )),
+
+        'Brier_Score':
+            float(brier_score_loss(
+                y_true, probabilities
+            )),
+
+        'Log_Loss':
+            float(log_loss(
+                y_true,
+                probabilities,
+                labels=[0, 1]
+            ))
+
+    }
+
+
+scoring = {
+
+    'AUROC': 'roc_auc',
+
+    'AUPRC': 'average_precision',
+
+    'Neg_Brier': 'neg_brier_score',
+
+    'Neg_Log_Loss': 'neg_log_loss'
+
+}
+
+# ------------------------------------------------------------
+# 11. Helper functions for safe saving
+# ------------------------------------------------------------
+
+def save_json_atomic(data, path):
+
+    temp_path = path.with_suffix('.tmp')
+
+    with open(temp_path, 'w') as f:
+
+        json.dump(
+            data,
+            f,
+            indent=4,
+            default=str
+        )
+
+    temp_path.replace(path)
+
+
+def save_model_atomic(model, path):
+
+    temp_path = path.with_suffix('.tmp')
+
+    joblib.dump(
+        model,
+        temp_path,
+        compress=3
+    )
+
+    temp_path.replace(path)
+
+# ------------------------------------------------------------
+# 12. Train all 20 configurations
+# ------------------------------------------------------------
+
+results_records = []
+
+total_configurations = (
+    len(feature_sets) * len(model_configs)
+)
+
+counter = 0
+
+for set_name, selected_features in feature_sets.items():
+
+    X_train = development[selected_features]
+
+    X_val = validation[selected_features]
+
+    for model_name, config in model_configs.items():
+
+        counter += 1
+
+        run_id = f'{set_name}__{model_name}'
+
+        model_path = MODEL_DIR / f'{run_id}.joblib'
+
+        metadata_path = MODEL_DIR / f'{run_id}.json'
+
+        prediction_path = (
+            PREDICTION_DIR / f'{run_id}.parquet'
+        )
+
+        search_path = (
+            SEARCH_DIR / f'{run_id}.csv'
+        )
+
+        print("\n" + "=" * 70)
+
+        print(
+            f"[{counter}/{total_configurations}] {run_id}"
+        )
+
+        print("=" * 70)
+
+        # ----------------------------------------------------
+        # Resume previously completed configurations
+        # ----------------------------------------------------
+
+        if RESUME and all(
+
+            path.exists()
+
+            for path in [
+
+                model_path,
+                metadata_path,
+                prediction_path,
+                search_path
+
+            ]
+
+        ):
+
+            with open(metadata_path) as f:
+
+                saved = json.load(f)
+
+            if (
+
+                saved.get('Status') == 'Completed'
+
+                and saved.get('Signature') == signature
+
+            ):
+
+                results_records.append(
+                    saved['Results']
+                )
+
+                print("[SKIPPED] Already completed.")
+
+                continue
+
+        start_time = time.time()
+
+        # ----------------------------------------------------
+        # Create pipeline
+        # ----------------------------------------------------
+
+        pipeline = Pipeline([
+
+            (
+                'preprocessing',
+
+                build_preprocessor(
+
+                    selected_features,
+
+                    scale=config['scale']
+
+                )
+
+            ),
+
+            (
+                'model',
+                clone(config['estimator'])
+            )
+
+        ])
+
+        # ----------------------------------------------------
+        # Hyperparameter search: development only
+        # ----------------------------------------------------
+
+        search = RandomizedSearchCV(
+
+            estimator=pipeline,
+
+            param_distributions=config['parameters'],
+
+            n_iter=N_ITER,
+
+            scoring=scoring,
+
+            refit='AUROC',
+
+            cv=cv_splits,
+
+            random_state=RANDOM_SEED,
+
+            n_jobs=N_JOBS,
+
+            return_train_score=True,
+
+            error_score='raise',
+
+            verbose=1
+
+        )
+
+        search.fit(
+            X_train,
+            y_train
+        )
+
+        best_model = search.best_estimator_
+
+        best_index = search.best_index_
+
+        cv_results = pd.DataFrame(
+            search.cv_results_
+        )
+
+        # ----------------------------------------------------
+        # Evaluate temporal validation cohort
+        # ----------------------------------------------------
+
+        validation_probabilities = (
+
+            best_model.predict_proba(X_val)[:, 1]
+
+        )
+
+        val_metrics = probability_metrics(
+
+            y_val,
+
+            validation_probabilities
+
+        )
+
+        # ----------------------------------------------------
+        # Save individual validation predictions
+        # ----------------------------------------------------
+
+        prediction_df = pd.DataFrame({
+
+            'Participant_ID':
+                validation['Participant_ID'].to_numpy(),
+
+            'NHANES_Cycle':
+                validation['NHANES_Cycle'].to_numpy(),
+
+            'Observed_Outcome':
+                y_val.to_numpy(),
+
+            'Predicted_Probability':
+                validation_probabilities,
+
+            'Feature_Set': set_name,
+
+            'Model': model_name
+
+        })
+
+        prediction_df.to_parquet(
+
+            prediction_path,
+
+            index=False
+
+        )
+
+        # ----------------------------------------------------
+        # Collect performance results
+        # ----------------------------------------------------
+
+        result = {
+
+            'Run_ID': run_id,
+
+            'Feature_Set': set_name,
+
+            'Predictors': len(selected_features),
+
+            'Model': model_name,
+
+            'Development_N': len(X_train),
+
+            'Validation_N': len(X_val),
+
+            'CV_AUROC':
+
+                float(search.best_score_),
+
+            'CV_AUROC_SD':
+
+                float(
+                    cv_results.loc[
+                        best_index,
+                        'std_test_AUROC'
+                    ]
+                ),
+
+            'CV_AUPRC':
+
+                float(
+                    cv_results.loc[
+                        best_index,
+                        'mean_test_AUPRC'
+                    ]
+                ),
+
+            'CV_Brier_Score':
+
+                float(
+                    -cv_results.loc[
+                        best_index,
+                        'mean_test_Neg_Brier'
+                    ]
+                ),
+
+            'CV_Log_Loss':
+
+                float(
+                    -cv_results.loc[
+                        best_index,
+                        'mean_test_Neg_Log_Loss'
+                    ]
+                ),
+
+            'CV_Training_AUROC':
+
+                float(
+                    cv_results.loc[
+                        best_index,
+                        'mean_train_AUROC'
+                    ]
+                ),
+
+            'Validation_AUROC':
+                val_metrics['AUROC'],
+
+            'Validation_AUPRC':
+                val_metrics['AUPRC'],
+
+            'Validation_Brier_Score':
+                val_metrics['Brier_Score'],
+
+            'Validation_Log_Loss':
+                val_metrics['Log_Loss'],
+
+            'AUROC_Change_Validation_Minus_CV':
+
+                val_metrics['AUROC']
+                - float(search.best_score_),
+
+            'Best_Parameters':
+
+                json.dumps(
+                    search.best_params_,
+                    default=str
+                ),
+
+            'Runtime_Minutes':
+
+                (time.time() - start_time) / 60
+
+        }
+
+        # ----------------------------------------------------
+        # Save model and complete search history
+        # ----------------------------------------------------
+
+        save_model_atomic(
+            best_model,
+            model_path
+        )
+
+        cv_results.to_csv(
+
+            search_path,
+
+            index=False
+
+        )
+
+        metadata = {
+
+            'Status': 'Completed',
+
+            'Signature': signature,
+
+            'Completed_At':
+                datetime.now().isoformat(),
+
+            'Selected_Features':
+                selected_features,
+
+            'Results': result
+
+        }
+
+        save_json_atomic(
+            metadata,
+            metadata_path
+        )
+
+        results_records.append(result)
+
+        # Save progress after every completed model
+
+        pd.DataFrame(results_records).to_csv(
+
+            REPORT_DIR / 'Training_Progress.csv',
+
+            index=False
+
+        )
+
+        print(
+            f"CV AUROC: {result['CV_AUROC']:.4f}"
+        )
+
+        print(
+            f"Validation AUROC: "
+            f"{result['Validation_AUROC']:.4f}"
+        )
+
+        print(
+            f"Validation AUPRC: "
+            f"{result['Validation_AUPRC']:.4f}"
+        )
+
+        print(
+            f"Validation Brier: "
+            f"{result['Validation_Brier_Score']:.4f}"
+        )
+
+        print(
+            f"Runtime: "
+            f"{result['Runtime_Minutes']:.2f} minutes"
+        )
+
+        print("[OK] Model and predictions saved.")
+
+# ------------------------------------------------------------
+# 13. Compile final model performance table
+# ------------------------------------------------------------
+
+results_df = pd.DataFrame(results_records)
+
+assert len(results_df) == total_configurations
+
+assert results_df['Run_ID'].is_unique
+
+results_df = results_df.sort_values(
+
+    'Validation_AUROC',
+
+    ascending=False
+
+).reset_index(drop=True)
+
+results_df['Validation_Rank'] = (
+
+    results_df['Validation_AUROC']
+
+    .rank(
+        ascending=False,
+        method='min'
+    )
+
+    .astype(int)
+
+)
+
+# ------------------------------------------------------------
+# 14. Baseline model performance
+# ------------------------------------------------------------
+# Constant probability based on development prevalence.
+
+baseline_probability = float(
+    y_train.mean()
+)
+
+baseline_predictions = np.full(
+
+    len(y_val),
+
+    baseline_probability
+
+)
+
+baseline_metrics = probability_metrics(
+
+    y_val,
+
+    baseline_predictions
+
+)
+
+baseline_df = pd.DataFrame([{
+
+    'Model': 'Development_Prevalence_Baseline',
+
+    'Predicted_Probability':
+        baseline_probability,
+
+    'Validation_Prevalence':
+        float(y_val.mean()),
+
+    **baseline_metrics
+
+}])
+
+# ------------------------------------------------------------
+# 15. Identify best model per feature set
+# ------------------------------------------------------------
+# Provisional ranking using Model Validation AUROC.
+
+best_per_set_df = (
+
+    results_df
+
+    .sort_values(
+
+        [
+            'Validation_AUROC',
+            'Validation_Brier_Score'
+        ],
+
+        ascending=[False, True]
+
+    )
+
+    .groupby(
+        'Feature_Set',
+        sort=False
+    )
+
+    .head(1)
+
+    .reset_index(drop=True)
+
+)
+
+assert len(best_per_set_df) == 4
+
+# ------------------------------------------------------------
+# 16. Compare full and shift-reduced Set C
+# ------------------------------------------------------------
+
+comparison_metrics = [
+
+    'CV_AUROC',
+
+    'Validation_AUROC',
+
+    'Validation_AUPRC',
+
+    'Validation_Brier_Score',
+
+    'Validation_Log_Loss',
+
+    'AUROC_Change_Validation_Minus_CV'
+
+]
+
+full = (
+
+    results_df.loc[
+        results_df['Feature_Set'] == 'Set_C'
+    ]
+
+    .set_index('Model')
+
+)
+
+reduced = (
+
+    results_df.loc[
+
+        results_df['Feature_Set']
+        == 'Set_C_Shift_Reduced'
+
+    ]
+
+    .set_index('Model')
+
+)
+
+comparison_records = []
+
+for model_name in model_configs:
+
+    for metric in comparison_metrics:
+
+        full_value = full.loc[
+            model_name, metric
+        ]
+
+        reduced_value = reduced.loc[
+            model_name, metric
+        ]
+
+        comparison_records.append({
+
+            'Model': model_name,
+
+            'Metric': metric,
+
+            'Full_Set_C': full_value,
+
+            'Shift_Reduced_Set_C': reduced_value,
+
+            'Difference_Reduced_Minus_Full':
+
+                reduced_value - full_value
+
+        })
+
+shift_comparison_df = pd.DataFrame(
+    comparison_records
+)
+
+# ------------------------------------------------------------
+# 17. Collect best hyperparameters
+# ------------------------------------------------------------
+
+parameter_records = []
+
+for _, row in results_df.iterrows():
+
+    params = json.loads(
+        row['Best_Parameters']
+    )
+
+    for parameter, value in params.items():
+
+        parameter_records.append({
+
+            'Run_ID': row['Run_ID'],
+
+            'Feature_Set': row['Feature_Set'],
+
+            'Model': row['Model'],
+
+            'Hyperparameter': parameter,
+
+            'Selected_Value': str(value)
+
+        })
+
+parameters_df = pd.DataFrame(
+    parameter_records
+)
+
+# ------------------------------------------------------------
+# 18. Figure: model validation AUROC
+# ------------------------------------------------------------
+
+pivot = results_df.pivot(
+
+    index='Model',
+
+    columns='Feature_Set',
+
+    values='Validation_AUROC'
+
+)
+
+pivot = pivot.reindex(
+
+    columns=list(feature_sets.keys())
+
+)
+
+fig, ax = plt.subplots(figsize=(12, 7))
+
+pivot.plot(
+
+    kind='bar',
+
+    ax=ax,
+
+    rot=20
+
+)
+
+ax.set_ylabel('Validation AUROC')
+
+ax.set_ylim(0, 1)
+
+ax.axhline(
+
+    0.5,
+
+    linestyle='--',
+
+    color='black',
+
+    alpha=0.6
+
+)
+
+ax.set_title(
+
+    'Temporal Model Validation Across Feature Sets'
+
+)
+
+ax.grid(axis='y', alpha=0.2)
+
+plt.tight_layout()
+
+for extension in ['png', 'pdf']:
+
+    fig.savefig(
+
+        FIGURE_DIR /
+
+        f'01_Validation_AUROC.{extension}',
+
+        dpi=300,
+
+        bbox_inches='tight'
+
+    )
+
+plt.show()
+plt.close(fig)
+
+# ------------------------------------------------------------
+# 19. Figure: CV vs temporal validation
+# ------------------------------------------------------------
+
+fig, ax = plt.subplots(figsize=(9, 8))
+
+for set_name, group in results_df.groupby(
+    'Feature_Set'
+):
+
+    ax.scatter(
+
+        group['CV_AUROC'],
+
+        group['Validation_AUROC'],
+
+        s=75,
+
+        label=set_name,
+
+        alpha=0.8
+
+    )
+
+ax.plot(
+
+    [0.5, 1],
+
+    [0.5, 1],
+
+    linestyle='--',
+
+    color='black',
+
+    label='Equal AUROC'
+
+)
+
+ax.set_xlim(0.5, 1)
+ax.set_ylim(0.5, 1)
+
+ax.set_xlabel(
+    'Development CV AUROC'
+)
+
+ax.set_ylabel(
+    'Temporal Validation AUROC'
+)
+
+ax.set_title(
+    'Development vs Temporal Validation Performance'
+)
+
+ax.legend()
+ax.grid(alpha=0.2)
+
+plt.tight_layout()
+
+for extension in ['png', 'pdf']:
+
+    fig.savefig(
+
+        FIGURE_DIR /
+
+        f'02_CV_vs_Validation.{extension}',
+
+        dpi=300,
+
+        bbox_inches='tight'
+
+    )
+
+plt.show()
+plt.close(fig)
+
+# ------------------------------------------------------------
+# 20. Figure: ROC curves for best model per feature set
+# ------------------------------------------------------------
+
+fig, ax = plt.subplots(figsize=(8, 7))
+
+for _, row in best_per_set_df.iterrows():
+
+    predictions = pd.read_parquet(
+
+        PREDICTION_DIR /
+
+        f"{row['Run_ID']}.parquet"
+
+    )
+
+    fpr, tpr, _ = roc_curve(
+
+        predictions['Observed_Outcome'],
+
+        predictions['Predicted_Probability']
+
+    )
+
+    ax.plot(
+
+        fpr,
+
+        tpr,
+
+        linewidth=2,
+
+        label=(
+
+            f"{row['Feature_Set']} "
+
+            f"({row['Model']}, "
+
+            f"AUC={row['Validation_AUROC']:.3f})"
+
+        )
+
+    )
+
+ax.plot(
+
+    [0, 1],
+
+    [0, 1],
+
+    linestyle='--',
+
+    color='black'
+
+)
+
+ax.set_xlabel('False Positive Rate')
+ax.set_ylabel('True Positive Rate')
+
+ax.set_title(
+    'ROC Curves: Temporal Model Validation'
+)
+
+ax.legend(fontsize=8)
+ax.grid(alpha=0.2)
+
+plt.tight_layout()
+
+for extension in ['png', 'pdf']:
+
+    fig.savefig(
+
+        FIGURE_DIR /
+
+        f'03_Validation_ROC.{extension}',
+
+        dpi=300,
+
+        bbox_inches='tight'
+
+    )
+
+plt.show()
+plt.close(fig)
+
+# ------------------------------------------------------------
+# 21. Figure: Precision-Recall curves
+# ------------------------------------------------------------
+
+fig, ax = plt.subplots(figsize=(8, 7))
+
+for _, row in best_per_set_df.iterrows():
+
+    predictions = pd.read_parquet(
+
+        PREDICTION_DIR /
+
+        f"{row['Run_ID']}.parquet"
+
+    )
+
+    precision, recall, _ = precision_recall_curve(
+
+        predictions['Observed_Outcome'],
+
+        predictions['Predicted_Probability']
+
+    )
+
+    ax.plot(
+
+        recall,
+
+        precision,
+
+        linewidth=2,
+
+        label=(
+
+            f"{row['Feature_Set']} "
+
+            f"(AP={row['Validation_AUPRC']:.3f})"
+
+        )
+
+    )
+
+ax.axhline(
+
+    y_val.mean(),
+
+    linestyle='--',
+
+    color='black',
+
+    label='Prevalence baseline'
+
+)
+
+ax.set_xlabel('Recall')
+ax.set_ylabel('Precision')
+
+ax.set_ylim(0, 1)
+
+ax.set_title(
+    'Precision-Recall Curves: Temporal Validation'
+)
+
+ax.legend()
+ax.grid(alpha=0.2)
+
+plt.tight_layout()
+
+for extension in ['png', 'pdf']:
+
+    fig.savefig(
+
+        FIGURE_DIR /
+
+        f'04_Validation_PR.{extension}',
+
+        dpi=300,
+
+        bbox_inches='tight'
+
+    )
+
+plt.show()
+plt.close(fig)
+
+# ------------------------------------------------------------
+# 22. Save complete reports
+# ------------------------------------------------------------
+
+reports = {
+
+    'All_Model_Results':
+        results_df,
+
+    'Best_Model_Per_Feature_Set':
+        best_per_set_df,
+
+    'Shift_Reduced_Comparison':
+        shift_comparison_df,
+
+    'Best_Hyperparameters':
+        parameters_df,
+
+    'Baseline_Performance':
+        baseline_df,
+
+    'CV_Fold_Summary':
+        fold_summary_df
+
+}
+
+report_path = (
+
+    REPORT_DIR /
+
+    '14_Machine_Learning_Development.xlsx'
+
+)
+
+with pd.ExcelWriter(
+
+    report_path,
+
+    engine='openpyxl'
+
+) as writer:
+
+    for name, table in reports.items():
+
+        table.to_excel(
+
+            writer,
+
+            sheet_name=name,
+
+            index=False
+
+        )
+
+        table.to_csv(
+
+            REPORT_DIR / f'{name}.csv',
+
+            index=False
+
+        )
+
+# ------------------------------------------------------------
+# 23. Save provisional model shortlist
+# ------------------------------------------------------------
+
+shortlist = []
+
+for _, row in best_per_set_df.iterrows():
+
+    shortlist.append({
+
+        'Feature_Set': row['Feature_Set'],
+
+        'Model': row['Model'],
+
+        'Run_ID': row['Run_ID'],
+
+        'Model_File':
+
+            f"{row['Run_ID']}.joblib",
+
+        'Validation_AUROC':
+
+            float(row['Validation_AUROC']),
+
+        'Validation_AUPRC':
+
+            float(row['Validation_AUPRC']),
+
+        'Validation_Brier_Score':
+
+            float(row['Validation_Brier_Score'])
+
+    })
+
+save_json_atomic(
+
+    shortlist,
+
+    REPORT_DIR / 'Provisional_Model_Shortlist.json'
+
+)
+
+# ------------------------------------------------------------
+# 24. Save checkpoint
+# ------------------------------------------------------------
+
+checkpoint = {
+
+    'Stage': 'Cell_14_Machine_Learning_Development',
+
+    'Status': 'Completed_Pending_Model_Review',
+
+    'Execution_Date':
+        datetime.now().isoformat(),
+
+    'Development_N':
+        len(development),
+
+    'Validation_N':
+        len(validation),
+
+    'Feature_Sets':
+        len(feature_sets),
+
+    'Algorithms':
+        len(model_configs),
+
+    'Completed_Model_Configurations':
+        len(results_df),
+
+    'CV_Folds':
+        N_FOLDS,
+
+    'Search_Iterations_Per_Model':
+        N_ITER,
+
+    'Total_CV_Fits':
+
+        len(results_df) * N_ITER * N_FOLDS,
+
+    'Best_Validation_Model':
+
+        results_df.iloc[0]['Run_ID'],
+
+    'Best_Validation_AUROC':
+
+        float(
+            results_df.iloc[0]['Validation_AUROC']
+        ),
+
+    'Probability_Calibration_Loaded':
+        False,
+
+    'Conformal_Calibration_Loaded':
+        False,
+
+    'Temporal_Test_Loaded':
+        False,
+
+    'Probability_Calibration_Performed':
+        False,
+
+    'Threshold_Selection_Performed':
+        False,
+
+    'Survey_Weighting_Applied':
+        False,
+
+    'Laboratory_Corrections_Applied':
+        False,
+
+    'SMOTE_Applied':
+        False,
+
+    'Final_Model_Selection_Completed':
+        False,
+
+    'Training_Signature':
+        signature
+
+}
+
+save_json_atomic(
+
+    checkpoint,
+
+    CHECKPOINT_DIR / 'Cell_14_Checkpoint.json'
+
+)
+
+# ------------------------------------------------------------
+# 25. Display results
+# ------------------------------------------------------------
+
+print("\n" + "=" * 70)
+
+print("MACHINE LEARNING DEVELOPMENT SUMMARY")
+
+print("=" * 70)
+
+for key, value in checkpoint.items():
+
+    print(f"{key}: {value}")
+
+display_columns = [
+
+    'Feature_Set',
+
+    'Model',
+
+    'CV_AUROC',
+
+    'CV_AUROC_SD',
+
+    'Validation_AUROC',
+
+    'Validation_AUPRC',
+
+    'Validation_Brier_Score',
+
+    'AUROC_Change_Validation_Minus_CV'
+
+]
+
+print("\nALL MODEL RESULTS")
+
+display(
+
+    results_df[display_columns].round(4)
+
+)
+
+print("\nBEST MODEL PER FEATURE SET")
+
+display(
+
+    best_per_set_df[display_columns].round(4)
+
+)
+
+print("\nBASELINE PERFORMANCE")
+
+display(baseline_df.round(4))
+
+print("\nSHIFT-REDUCED COMPARISON")
+
+display(shift_comparison_df.round(4))
+
+print(f"\n[OK] Models saved to:\n{MODEL_DIR}")
+
+print(f"\n[OK] Report saved to:\n{report_path}")
+
+print(f"\n[OK] Figures saved to:\n{FIGURE_DIR}")
+
+print("\nCell 14 completed successfully.")

@@ -1,0 +1,834 @@
+# ============================================================
+# Cell 7B: Master Variable Dictionary
+# ============================================================
+
+import pandas as pd
+import numpy as np
+import json
+
+from pathlib import Path
+from datetime import datetime
+
+# ------------------------------------------------------------
+# 1. Project directories
+# ------------------------------------------------------------
+
+BASE_DIR = Path('/content/drive/MyDrive/NHANES_Research')
+
+HARMONIZATION_DIR = (
+    BASE_DIR / '07_Results' / 'Data_Harmonization'
+)
+
+INTEGRATION_DIR = (
+    BASE_DIR / '07_Results' / 'Data_Integration'
+)
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+CYCLES = ['2015-2016', '2017-2020', '2021-2023']
+
+# ------------------------------------------------------------
+# 2. Load documentation and source mapping
+# ------------------------------------------------------------
+
+official_dictionary = pd.read_csv(
+    HARMONIZATION_DIR / 'Corrected_Dictionary.csv'
+)
+
+analytic_notes = pd.read_csv(
+    HARMONIZATION_DIR / 'Official_Analytic_Notes.csv'
+)
+
+variable_sources = pd.read_csv(
+    INTEGRATION_DIR / 'Variable_Sources.csv'
+)
+
+print("Official dictionary:", official_dictionary.shape)
+print("Analytic notes:", analytic_notes.shape)
+print("Variable sources:", variable_sources.shape)
+
+# ------------------------------------------------------------
+# 3. Define candidate feature specifications
+# ------------------------------------------------------------
+
+specifications = []
+
+def add_feature(
+    name,
+    original,
+    component,
+    group,
+    dtype,
+    unit,
+    rule,
+    decision='Proposed_Primary',
+    justification=''
+):
+
+    specifications.append({
+
+        'Harmonized_Name': name,
+        'Original_Variable': original,
+        'Component': component,
+        'Feature_Group': group,
+        'Data_Type': dtype,
+        'Unit': unit,
+        'Recoding_Rule': rule,
+        'Inclusion_Decision': decision,
+        'Justification': justification
+
+    })
+
+# ------------------------------------------------------------
+# 4. Feature Set A: Non-laboratory predictors
+# ------------------------------------------------------------
+
+add_feature(
+    'Age', 'RIDAGEYR', 'DEMO', 'A',
+    'Continuous', 'years',
+    'Retain age >=20; preserve top coding'
+)
+
+add_feature(
+    'Sex', 'RIAGENDR', 'DEMO', 'A',
+    'Categorical', 'category',
+    '1=Male; 2=Female; otherwise missing'
+)
+
+add_feature(
+    'Education', 'DMDEDUC2', 'DEMO', 'A',
+    'Ordinal', 'category',
+    'Retain 1-5; otherwise missing'
+)
+
+add_feature(
+    'Poverty_Income_Ratio', 'INDFMPIR', 'DEMO', 'A',
+    'Continuous', 'ratio',
+    'Retain 0-5; preserve top coding'
+)
+
+add_feature(
+    'BMI', 'BMXBMI', 'BMX', 'A',
+    'Continuous', 'kg/m2',
+    'Retain finite positive values'
+)
+
+add_feature(
+    'Waist_Circumference', 'BMXWAIST', 'BMX', 'A',
+    'Continuous', 'cm',
+    'Retain finite positive values'
+)
+
+add_feature(
+    'Diabetes_Status', 'DIQ010', 'DIQ', 'A',
+    'Categorical', 'category',
+    '1=Yes; 2=No; 3=Borderline; otherwise missing'
+)
+
+add_feature(
+    'Hypertension_History', 'BPQ020', 'BPQ', 'A',
+    'Binary', 'category',
+    '1=Yes; 2=No; otherwise missing'
+)
+
+medical_history = {
+
+    'Heart_Failure': 'MCQ160B',
+    'Coronary_Heart_Disease': 'MCQ160C',
+    'Angina': 'MCQ160D',
+    'Heart_Attack': 'MCQ160E',
+    'Stroke': 'MCQ160F'
+
+}
+
+for name, original in medical_history.items():
+
+    add_feature(
+        name, original, 'MCQ', 'A',
+        'Binary', 'category',
+        '1=Yes; 2=No; otherwise missing'
+    )
+
+add_feature(
+    'Health_Insurance', 'HIQ011', 'HIQ', 'A',
+    'Binary', 'category',
+    '1=Yes; 2=No; otherwise missing'
+)
+
+add_feature(
+    'Routine_Healthcare', 'HUQ030', 'HUQ', 'A',
+    'Categorical', 'category',
+    '1=One place; 2=No place; 3=Multiple places'
+)
+
+add_feature(
+    'Smoking_Status', ['SMQ020', 'SMQ040'], 'SMQ', 'A',
+    'Categorical', 'category',
+    'SMQ020=2: Never; '
+    'SMQ020=1 and SMQ040 in [1,2]: Current; '
+    'SMQ020=1 and SMQ040=3: Former; '
+    'otherwise missing'
+)
+
+# ------------------------------------------------------------
+# 5. Feature Set B: Routine laboratory predictors
+# ------------------------------------------------------------
+
+routine_labs = [
+
+    ('WBC', 'LBXWBCSI', 'CBC', '1000 cells/uL'),
+    ('RBC', 'LBXRBCSI', 'CBC', 'million cells/uL'),
+    ('Hemoglobin', 'LBXHGB', 'CBC', 'g/dL'),
+    ('Hematocrit', 'LBXHCT', 'CBC', '%'),
+    ('MCV', 'LBXMCVSI', 'CBC', 'fL'),
+    ('Platelet_Count', 'LBXPLTSI', 'CBC', '1000 cells/uL'),
+    ('RDW', 'LBXRDW', 'CBC', '%'),
+    ('HbA1c', 'LBXGH', 'GHB', '%'),
+    ('HDL', 'LBDHDD', 'HDL', 'mg/dL'),
+    ('Total_Cholesterol', 'LBXTC', 'TCHOL', 'mg/dL')
+
+]
+
+for name, original, component, unit in routine_labs:
+
+    add_feature(
+        name, original, component, 'B',
+        'Continuous', unit,
+        'Retain finite nonnegative values; '
+        'review assay comparability'
+    )
+
+# ------------------------------------------------------------
+# 6. Feature Set C: Extended laboratory predictors
+# ------------------------------------------------------------
+
+extended_labs = [
+
+    ('Serum_Creatinine', 'LBXSCR', 'mg/dL'),
+    ('BUN', 'LBXSBU', 'mg/dL'),
+    ('Serum_Albumin', 'LBXSAL', 'g/dL'),
+    ('Uric_Acid', 'LBXSUA', 'mg/dL'),
+    ('Sodium', 'LBXSNASI', 'mmol/L'),
+    ('Potassium', 'LBXSKSI', 'mmol/L'),
+    ('Chloride', 'LBXSCLSI', 'mmol/L'),
+    ('Calcium', 'LBXSCA', 'mg/dL'),
+    ('Phosphorus', 'LBXSPH', 'mg/dL'),
+    ('Total_Protein', 'LBXSTP', 'g/dL'),
+    ('ALT', 'LBXSATSI', 'U/L'),
+    ('AST', 'LBXSASSI', 'U/L'),
+    ('ALP', 'LBXSAPSI', 'IU/L')
+
+]
+
+for name, original, unit in extended_labs:
+
+    add_feature(
+        name, original, 'BIOPRO', 'C',
+        'Continuous', unit,
+        'Retain finite nonnegative values; '
+        'review assay comparability'
+    )
+
+add_feature(
+    'hsCRP', 'LBXHSCRP', 'HSCRP', 'C',
+    'Continuous', 'mg/L',
+    'Retain finite nonnegative values; '
+    'preserve official below-detection-limit values'
+)
+
+# ------------------------------------------------------------
+# 7. Additional and sensitivity-analysis variables
+# ------------------------------------------------------------
+
+add_feature(
+    'Race_Ethnicity', 'RIDRETH3', 'DEMO',
+    'Additional', 'Categorical', 'category',
+    'Retain 1,2,3,4,6,7',
+    'Subgroup_and_Sensitivity',
+    'Fairness assessment and sensitivity analysis'
+)
+
+add_feature(
+    'Weight', 'BMXWT', 'BMX',
+    'Additional', 'Continuous', 'kg',
+    'Retain finite positive values',
+    'Sensitivity',
+    'Potential redundancy with BMI'
+)
+
+add_feature(
+    'Height', 'BMXHT', 'BMX',
+    'Additional', 'Continuous', 'cm',
+    'Retain finite positive values',
+    'Sensitivity',
+    'Potential redundancy with BMI'
+)
+
+add_feature(
+    'Sedentary_Minutes', 'PAD680', 'PAQ',
+    'Additional', 'Continuous', 'minutes/day',
+    '7777 and 9999 to missing; retain 0-1440',
+    'Sensitivity',
+    'Questionnaire measurement limitations'
+)
+
+add_feature(
+    'BP_Medication',
+
+    {
+        '2015-2016': ['BPQ020', 'BPQ040A', 'BPQ050A'],
+        '2017-2020': ['BPQ020', 'BPQ040A', 'BPQ050A'],
+        '2021-2023': ['BPQ020', 'BPQ150']
+    },
+
+    'BPQ', 'Additional', 'Binary', 'category',
+    'Cycle-specific skip-pattern recoding required',
+    'Pending_Review',
+    'Questionnaire routing changed'
+)
+
+add_feature(
+    'Systolic_BP',
+
+    {
+        '2015-2016': ['BPXSY1', 'BPXSY2', 'BPXSY3'],
+        '2017-2020': ['BPXOSY1', 'BPXOSY2', 'BPXOSY3'],
+        '2021-2023': ['BPXOSY1', 'BPXOSY2', 'BPXOSY3']
+    },
+
+    'BP', 'Additional', 'Continuous', 'mmHg',
+    'Average valid readings after protocol review',
+    'Sensitivity',
+    'Auscultatory versus oscillometric measurement'
+)
+
+add_feature(
+    'Diastolic_BP',
+
+    {
+        '2015-2016': ['BPXDI1', 'BPXDI2', 'BPXDI3'],
+        '2017-2020': ['BPXODI1', 'BPXODI2', 'BPXODI3'],
+        '2021-2023': ['BPXODI1', 'BPXODI2', 'BPXODI3']
+    },
+
+    'BP', 'Additional', 'Continuous', 'mmHg',
+    'Average valid readings after protocol review',
+    'Sensitivity',
+    'Auscultatory versus oscillometric measurement'
+)
+
+# ------------------------------------------------------------
+# 8. Outcome and leakage-related variables
+# ------------------------------------------------------------
+
+add_feature(
+    'UACR', 'URDACT', 'ALB_CR',
+    'Outcome', 'Continuous', 'mg/g',
+    'Valid finite nonnegative values',
+    'Outcome_Only',
+    'Albuminuria threshold >=30 mg/g'
+)
+
+add_feature(
+    'Urinary_Albumin', 'URXUMA', 'ALB_CR',
+    'Outcome_Component', 'Continuous', 'ug/mL',
+    'Preserve for outcome verification',
+    'Excluded_From_Predictors',
+    'Direct outcome component; data leakage'
+)
+
+add_feature(
+    'Urinary_Creatinine', 'URXUCR', 'ALB_CR',
+    'Outcome_Component', 'Continuous', 'mg/dL',
+    'Preserve for outcome verification',
+    'Excluded_From_Predictors',
+    'Direct outcome component; data leakage'
+)
+
+# ------------------------------------------------------------
+# 9. Survey design and administrative variables
+# ------------------------------------------------------------
+
+for name, original in [
+
+    ('Participant_ID', 'SEQN'),
+    ('Survey_Stratum', 'SDMVSTRA'),
+    ('Survey_PSU', 'SDMVPSU'),
+    ('Interview_Exam_Status', 'RIDSTATR')
+
+]:
+
+    add_feature(
+        name, original, 'DEMO',
+        'Administrative', 'Administrative', '',
+        'Preserve original values',
+        'Not_A_Predictor'
+    )
+
+add_feature(
+    'MEC_Weight',
+
+    {
+        '2015-2016': 'WTMEC2YR',
+        '2017-2020': 'WTMECPRP',
+        '2021-2023': 'WTMEC2YR'
+    },
+
+    'DEMO', 'Survey_Weight', 'Continuous', '',
+    'Preserve original cycle-specific weights',
+    'Not_A_Predictor'
+)
+
+add_feature(
+    'Phlebotomy_Weight',
+
+    {
+        '2015-2016': 'WTMEC2YR',
+        '2017-2020': 'WTMECPRP',
+        '2021-2023': 'WTPH2YR'
+    },
+
+    'Blood_Weight', 'Survey_Weight',
+    'Continuous', '',
+    'Preserve original cycle-specific weights',
+    'Not_A_Predictor'
+)
+
+# ------------------------------------------------------------
+# 10. Resolve dataset names across cycles
+# ------------------------------------------------------------
+
+def get_dataset(component, cycle):
+
+    if component == 'BP':
+
+        return {
+            '2015-2016': 'BPX_I',
+            '2017-2020': 'P_BPXO',
+            '2021-2023': 'BPXO_L'
+        }[cycle]
+
+    if component == 'Blood_Weight':
+
+        return {
+            '2015-2016': 'DEMO_I',
+            '2017-2020': 'P_DEMO',
+            '2021-2023': 'BIOPRO_L'
+        }[cycle]
+
+    if cycle == '2015-2016':
+        return f'{component}_I'
+
+    if cycle == '2017-2020':
+        return f'P_{component}'
+
+    return f'{component}_L'
+
+# ------------------------------------------------------------
+# 11. Match specifications to official documentation
+# ------------------------------------------------------------
+
+master_records = []
+
+for spec in specifications:
+
+    for cycle in CYCLES:
+
+        original = spec['Original_Variable']
+
+        if isinstance(original, dict):
+            original = original[cycle]
+
+        if isinstance(original, str):
+            original = [original]
+
+        dataset = get_dataset(
+            spec['Component'], cycle
+        )
+
+        for variable in original:
+
+            docs = official_dictionary.loc[
+
+                (official_dictionary['Cycle'] == cycle)
+                & (official_dictionary['Dataset'] == dataset)
+                & (official_dictionary['Variable'] == variable)
+
+            ]
+
+            sources = variable_sources.loc[
+
+                (variable_sources['Cycle'] == cycle)
+                & (variable_sources['Source_Dataset'] == dataset)
+                & (variable_sources['Original_Variable'] == variable)
+
+            ]
+
+            doc_count = len(docs)
+
+            doc = (
+                docs.iloc[0].to_dict()
+                if doc_count == 1 else {}
+            )
+
+            merged_name = (
+
+                sources.iloc[0]['Merged_Variable']
+                if len(sources) == 1 else None
+
+            )
+
+            # SEQN is the shared merge key.
+
+            if variable == 'SEQN':
+                merged_name = 'SEQN'
+
+            master_records.append({
+
+                'Cycle': cycle,
+                'Harmonized_Name': spec['Harmonized_Name'],
+                'Original_Variable': variable,
+                'Merged_Variable': merged_name,
+                'Source_Dataset': dataset,
+                'Feature_Group': spec['Feature_Group'],
+                'Data_Type': spec['Data_Type'],
+                'Unit': spec['Unit'],
+                'Recoding_Rule': spec['Recoding_Rule'],
+
+                'Inclusion_Decision':
+                    spec['Inclusion_Decision'],
+
+                'Justification':
+                    spec['Justification'],
+
+                'Official_Label':
+                    doc.get('SAS_Label', ''),
+
+                'Official_Question':
+                    doc.get('English_Text', ''),
+
+                'Official_Target':
+                    doc.get('Target', ''),
+
+                'Official_Coding_Table':
+                    doc.get('Coding_Table', ''),
+
+                'Source_URL':
+                    doc.get('Source_URL', ''),
+
+                'Documentation_Matches':
+                    doc_count,
+
+                'Source_Matches':
+                    len(sources),
+
+                'Documentation_Found':
+                    doc_count == 1,
+
+                'Merged_Variable_Found':
+                    merged_name is not None,
+
+                'Semantic_Review_Status':
+                    'Pending_Final_Approval'
+
+            })
+
+master_df = pd.DataFrame(master_records)
+
+# ------------------------------------------------------------
+# 12. Check unresolved mappings
+# ------------------------------------------------------------
+
+unresolved_df = master_df.loc[
+
+    (~master_df['Documentation_Found'])
+    | (~master_df['Merged_Variable_Found'])
+
+].copy()
+
+# ------------------------------------------------------------
+# 13. Construct feature sets
+# ------------------------------------------------------------
+
+feature_a = [
+
+    s['Harmonized_Name']
+    for s in specifications
+    if s['Feature_Group'] == 'A'
+
+]
+
+feature_b = feature_a + [
+
+    s['Harmonized_Name']
+    for s in specifications
+    if s['Feature_Group'] == 'B'
+
+]
+
+feature_c = feature_b + [
+
+    s['Harmonized_Name']
+    for s in specifications
+    if s['Feature_Group'] == 'C'
+
+]
+
+feature_sets = {
+
+    'Set_A': feature_a,
+    'Set_B': feature_b,
+    'Set_C': feature_c
+
+}
+
+feature_set_df = pd.DataFrame([
+
+    {
+        'Feature_Set': name,
+        'Feature': feature
+    }
+
+    for name, features in feature_sets.items()
+    for feature in features
+
+])
+
+# ------------------------------------------------------------
+# 14. Data leakage check
+# ------------------------------------------------------------
+
+forbidden_features = {
+
+    'UACR',
+    'Urinary_Albumin',
+    'Urinary_Creatinine',
+    'Participant_ID',
+    'Survey_Stratum',
+    'Survey_PSU',
+    'MEC_Weight',
+    'Phlebotomy_Weight',
+    'Interview_Exam_Status'
+
+}
+
+for name, features in feature_sets.items():
+
+    leakage = set(features) & forbidden_features
+
+    assert not leakage, (
+        f'Data leakage in {name}: {leakage}'
+    )
+
+# ------------------------------------------------------------
+# 15. Extract relevant analytic notes for final review
+# ------------------------------------------------------------
+
+relevant_datasets = set(master_df['Source_Dataset'])
+
+relevant_notes_df = analytic_notes.loc[
+
+    analytic_notes['Dataset'].isin(relevant_datasets)
+
+].copy()
+
+# Flag sections potentially relevant to comparability.
+
+pattern = (
+    r'comparab|method change|adjust|calibrat|'
+    r'regression equation|correction|bias|'
+    r'detection limit|phlebotomy|nonresponse'
+)
+
+relevant_notes_df['Review_Flag'] = (
+
+    relevant_notes_df['Documentation']
+    .fillna('')
+    .str.contains(
+        pattern,
+        case=False,
+        regex=True
+    )
+
+)
+
+# ------------------------------------------------------------
+# 16. Summary tables
+# ------------------------------------------------------------
+
+feature_summary_df = pd.DataFrame([
+
+    {
+        'Feature_Set': name,
+        'Number_of_Features': len(features)
+    }
+
+    for name, features in feature_sets.items()
+
+])
+
+mapping_summary_df = (
+
+    master_df.groupby('Cycle')
+
+    .agg(
+        Mapping_Rows=('Original_Variable', 'size'),
+        Documentation_Found=('Documentation_Found', 'sum'),
+        Merged_Variable_Found=('Merged_Variable_Found', 'sum')
+    )
+
+    .reset_index()
+
+)
+
+# ------------------------------------------------------------
+# 17. Save reports
+# ------------------------------------------------------------
+
+reports = {
+
+    'Master_Dictionary': master_df,
+    'Feature_Sets': feature_set_df,
+    'Feature_Summary': feature_summary_df,
+    'Mapping_Summary': mapping_summary_df,
+    'Unresolved_Mappings': unresolved_df,
+    'Relevant_Analytic_Notes': relevant_notes_df
+
+}
+
+report_path = (
+    HARMONIZATION_DIR /
+    '07_Master_Variable_Dictionary.xlsx'
+)
+
+with pd.ExcelWriter(
+    report_path,
+    engine='openpyxl'
+) as writer:
+
+    for name, df in reports.items():
+
+        df.to_csv(
+            HARMONIZATION_DIR / f'{name}.csv',
+            index=False
+        )
+
+        excel_df = df.copy()
+
+        for col in excel_df.select_dtypes(
+            include='object'
+        ).columns:
+
+            excel_df[col] = excel_df[col].map(
+
+                lambda x: x[:32000]
+                if isinstance(x, str)
+                else x
+
+            )
+
+        excel_df.to_excel(
+            writer,
+            sheet_name=name,
+            index=False
+        )
+
+# Save feature sets for future modeling cells.
+
+with open(
+    HARMONIZATION_DIR / 'Feature_Sets.json',
+    'w'
+) as f:
+
+    json.dump(feature_sets, f, indent=4)
+
+# ------------------------------------------------------------
+# 18. Save checkpoint
+# ------------------------------------------------------------
+
+checkpoint = {
+
+    'Stage': 'Cell_7B_Master_Variable_Dictionary',
+
+    'Status': (
+        'Mapping_Completed_Pending_Semantic_Approval'
+        if unresolved_df.empty
+        else 'Requires_Mapping_Review'
+    ),
+
+    'Execution_Date': datetime.now().isoformat(),
+
+    'Harmonized_Variables': len(specifications),
+
+    'Mapping_Rows': len(master_df),
+
+    'Feature_Set_A': len(feature_a),
+
+    'Feature_Set_B': len(feature_b),
+
+    'Feature_Set_C': len(feature_c),
+
+    'Unresolved_Mappings': len(unresolved_df),
+
+    'Data_Leakage_Check': 'Passed',
+
+    'Semantic_Harmonization_Approved': False,
+
+    'Final_Feature_Set_Approved': False,
+
+    'Participant_Data_Modified': False
+
+}
+
+with open(
+    CHECKPOINT_DIR / 'Cell_7B_Checkpoint.json',
+    'w'
+) as f:
+
+    json.dump(checkpoint, f, indent=4)
+
+# ------------------------------------------------------------
+# 19. Display results
+# ------------------------------------------------------------
+
+print("\n" + "=" * 70)
+print("MASTER VARIABLE DICTIONARY SUMMARY")
+print("=" * 70)
+
+for key, value in checkpoint.items():
+
+    print(f"{key}: {value}")
+
+print("\nFEATURE SET SUMMARY")
+
+display(feature_summary_df)
+
+print("\nMAPPING SUMMARY")
+
+display(mapping_summary_df)
+
+print("\nUNRESOLVED MAPPINGS")
+
+display(unresolved_df)
+
+print("\nMASTER DICTIONARY PREVIEW")
+
+display(
+
+    master_df[
+        [
+            'Cycle',
+            'Harmonized_Name',
+            'Original_Variable',
+            'Merged_Variable',
+            'Source_Dataset',
+            'Feature_Group',
+            'Official_Label'
+        ]
+    ].head(30)
+
+)
+
+print(f"\n[OK] Report saved to:\n{report_path}")
+
+print("\nCell 7B completed.")

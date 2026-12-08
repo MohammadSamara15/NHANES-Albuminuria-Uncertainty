@@ -1,0 +1,3114 @@
+
+# ============================================================
+# Cell 22: Clinical Decision Curve Analysis
+# Conventional, Survey-Weighted and Uncertainty-Aware DCA
+# ============================================================
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+import json
+import hashlib
+
+from pathlib import Path
+from datetime import datetime
+from IPython.display import display
+from scipy.integrate import trapezoid
+
+# ------------------------------------------------------------
+# 1. Project directories
+# ------------------------------------------------------------
+
+BASE_DIR = Path(
+    '/content/drive/MyDrive/NHANES_Research'
+)
+
+SOURCE_DIR = (
+    BASE_DIR / '07_Results' / 'Selective_Prediction'
+)
+
+MATCHED_DIR = SOURCE_DIR / 'Matched_Analysis'
+
+REPORT_DIR = (
+    BASE_DIR / '07_Results' / 'Decision_Curve_Analysis'
+)
+
+FIGURE_DIR = (
+    BASE_DIR / '08_Figures' / 'Decision_Curve_Analysis'
+)
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+for directory in [
+    REPORT_DIR,
+    FIGURE_DIR,
+    CHECKPOINT_DIR
+]:
+    directory.mkdir(parents=True, exist_ok=True)
+
+MODEL_IDS = ['M1', 'M2', 'M3', 'M4', 'M5', 'M6']
+
+PRIMARY_MODELS = ['M2', 'M4']
+
+SCENARIOS = [
+    'Original',
+    'Unweighted_Calibration',
+    'Weighted_Calibration'
+]
+
+PRIMARY_SCENARIO = 'Unweighted_Calibration'
+
+PRIMARY_EVALUATION = 'Survey_Weighted'
+
+PRIMARY_ALPHA = 0.10
+
+THRESHOLDS = np.round(
+    np.arange(0.05, 0.301, 0.01), 4
+)
+
+SENSITIVITY_THRESHOLDS = np.round(
+    np.arange(0.01, 0.501, 0.01), 4
+)
+
+KEY_THRESHOLDS = [
+    0.05, 0.10, 0.15,
+    0.20, 0.25, 0.30
+]
+
+TOLERANCE = 1e-10
+
+# ------------------------------------------------------------
+# 2. Utility functions
+# ------------------------------------------------------------
+
+def file_hash(path):
+
+    digest = hashlib.sha256()
+
+    with open(path, 'rb') as f:
+
+        for block in iter(
+            lambda: f.read(1024 * 1024), b''
+        ):
+            digest.update(block)
+
+    return digest.hexdigest()
+
+
+def save_json(data, path):
+
+    temp = path.with_suffix('.tmp')
+
+    with open(temp, 'w') as f:
+
+        json.dump(
+            data,
+            f,
+            indent=4,
+            default=str,
+            allow_nan=False
+        )
+
+    temp.replace(path)
+
+
+def safe_ratio(a, b):
+
+    return float(a / b) if b > 0 else np.nan
+
+
+def save_figure(fig, name):
+
+    fig.tight_layout()
+
+    for extension in ['png', 'pdf']:
+
+        fig.savefig(
+            FIGURE_DIR / f'{name}.{extension}',
+            dpi=300,
+            bbox_inches='tight'
+        )
+
+    plt.show()
+    plt.close(fig)
+
+
+def load_json(path):
+
+    with open(path) as f:
+        return json.load(f)
+
+
+# ------------------------------------------------------------
+# 3. Verify previous checkpoints
+# ------------------------------------------------------------
+
+checkpoint21 = load_json(
+    CHECKPOINT_DIR / 'Cell_21_Checkpoint.json'
+)
+
+checkpoint21b = load_json(
+    CHECKPOINT_DIR / 'Cell_21B_Checkpoint.json'
+)
+
+required_checks = [
+    'All_Unit_Tests_Passed',
+    'All_Integrity_Checks_Passed',
+    'All_Cell21_Comparisons_Passed',
+    'All_Feasible_Matching_Checks_Passed',
+    'All_Screening_Identity_Checks_Passed',
+    'Referral_Equivalence_Audit_Passed'
+]
+
+for check in required_checks:
+
+    assert checkpoint21b[check], check
+
+for checkpoint in [
+    checkpoint21,
+    checkpoint21b
+]:
+
+    for key in [
+        'Base_Models_Retrained',
+        'Calibrators_Refitted',
+        'Conformal_Thresholds_Refitted',
+        'Temporal_Test_Loaded',
+        'Temporal_Test_Access_Allowed'
+    ]:
+
+        assert not checkpoint[key], key
+
+prediction_path = (
+    SOURCE_DIR
+    / 'Selective_Predictions'
+    / 'Cell21_Selective_Predictions.parquet'
+)
+
+source_report_path = (
+    SOURCE_DIR
+    / '21_Selective_Prediction.xlsx'
+)
+
+matched_report_path = (
+    MATCHED_DIR
+    / '21B_Matched_Selective_Prediction.xlsx'
+)
+
+assert file_hash(prediction_path) == (
+    checkpoint21['Selective_Predictions_SHA256']
+)
+
+assert file_hash(source_report_path) == (
+    checkpoint21['Report_SHA256']
+)
+
+assert file_hash(matched_report_path) == (
+    checkpoint21b['Report_SHA256']
+)
+
+print('[OK] Previous checkpoints verified.')
+
+# ------------------------------------------------------------
+# 4. Load calibration-set predictions
+# ------------------------------------------------------------
+
+data = pd.read_parquet(
+    prediction_path
+).reset_index(drop=True)
+
+conformal_results = pd.read_excel(
+    source_report_path,
+    sheet_name='Conformal_Selective_Results'
+)
+
+assert len(data) == 2496
+
+assert data['Participant_ID'].is_unique
+
+assert data['Albuminuria'].notna().all()
+
+y = data['Albuminuria'].astype(int).to_numpy()
+
+assert set(np.unique(y)) == {0, 1}
+
+assert y.sum() == 350
+
+survey_weights = data[
+    'Partition_Adjusted_Weight'
+].to_numpy(dtype=float)
+
+assert np.isfinite(survey_weights).all()
+
+assert (survey_weights > 0).all()
+
+EVALUATIONS = {
+
+    'Unweighted':
+        np.ones(len(y), dtype=float),
+
+    'Survey_Weighted':
+        survey_weights
+
+}
+
+assert len(conformal_results) == 360
+
+assert not conformal_results.duplicated([
+    'Configuration_ID',
+    'Evaluation'
+]).any()
+
+print('[OK] Participants:', len(data))
+print('[OK] Positive cases:', y.sum())
+
+# ------------------------------------------------------------
+# 5. Weighted screening metrics
+# ------------------------------------------------------------
+
+def referral_metrics(y, referral, weights):
+
+    y = np.asarray(y, dtype=int)
+
+    referral = np.asarray(
+        referral, dtype=float
+    )
+
+    weights = np.asarray(
+        weights, dtype=float
+    )
+
+    assert len(y) == len(referral) == len(weights)
+
+    assert np.isfinite(referral).all()
+
+    assert ((referral >= 0) &
+            (referral <= 1)).all()
+
+    W = weights.sum()
+
+    TP = np.sum(
+        weights * y * referral
+    )
+
+    FP = np.sum(
+        weights * (1-y) * referral
+    )
+
+    FN = np.sum(
+        weights * y * (1-referral)
+    )
+
+    TN = np.sum(
+        weights * (1-y) * (1-referral)
+    )
+
+    np.testing.assert_allclose(
+        TP + FP + FN + TN,
+        W,
+        rtol=1e-10
+    )
+
+    prevalence = safe_ratio(
+        TP + FN, W
+    )
+
+    sensitivity = safe_ratio(
+        TP, TP + FN
+    )
+
+    specificity = safe_ratio(
+        TN, TN + FP
+    )
+
+    return {
+
+        'N': len(y),
+
+        'Total_Weight': W,
+
+        'Prevalence': prevalence,
+
+        'TP_Proportion': TP / W,
+
+        'FP_Proportion': FP / W,
+
+        'FN_Proportion': FN / W,
+
+        'TN_Proportion': TN / W,
+
+        'Sensitivity': sensitivity,
+
+        'Specificity': specificity,
+
+        'Referral_Rate': (TP + FP) / W,
+
+        'Referral_PPV':
+            safe_ratio(TP, TP + FP),
+
+        'NPV':
+            safe_ratio(TN, TN + FN),
+
+        'True_Positive_Referrals_Per_1000':
+            1000 * TP / W,
+
+        'False_Positive_Referrals_Per_1000':
+            1000 * FP / W,
+
+        'Missed_Positive_Cases_Per_1000':
+            1000 * FN / W,
+
+        'Total_Referrals_Per_1000':
+            1000 * (TP + FP) / W,
+
+        'Avoided_Referrals_Per_1000':
+            1000 * (TN + FN) / W
+
+    }
+
+
+# ------------------------------------------------------------
+# 6. Decision curve metrics
+# ------------------------------------------------------------
+
+def decision_metrics(screening, pt):
+
+    assert 0 < pt < 1
+
+    prevalence = screening['Prevalence']
+
+    odds = pt / (1 - pt)
+
+    tp = screening['TP_Proportion']
+
+    fp = screening['FP_Proportion']
+
+    nb = tp - fp * odds
+
+    nb_all = (
+        prevalence
+        - (1 - prevalence) * odds
+    )
+
+    nb_none = 0.0
+
+    best_default = max(
+        nb_all, nb_none
+    )
+
+    standardized_nb = safe_ratio(
+        nb, prevalence
+    )
+
+    net_reduction = (
+        (nb - nb_all) / odds
+    ) * 100
+
+    return {
+
+        'Threshold_Probability': pt,
+
+        'Threshold_Odds': odds,
+
+        'Net_Benefit': nb,
+
+        'Standardized_Net_Benefit':
+            standardized_nb,
+
+        'Net_Benefit_Per_1000':
+            1000 * nb,
+
+        'Refer_All_Net_Benefit':
+            nb_all,
+
+        'Refer_None_Net_Benefit':
+            nb_none,
+
+        'Best_Default_Net_Benefit':
+            best_default,
+
+        'NB_Above_Refer_All':
+            nb - nb_all,
+
+        'NB_Above_Refer_None':
+            nb,
+
+        'NB_Above_Best_Default':
+            nb - best_default,
+
+        'Net_Reduction_Per_100':
+            net_reduction,
+
+        'Net_Reduction_Per_1000':
+            net_reduction * 10,
+
+        'Better_Than_Refer_All':
+            bool(nb > nb_all + TOLERANCE),
+
+        'Better_Than_Refer_None':
+            bool(nb > TOLERANCE),
+
+        'Better_Than_Both_Defaults':
+            bool(nb > best_default + TOLERANCE)
+
+    }
+
+
+# ------------------------------------------------------------
+# 7. Unit tests
+# ------------------------------------------------------------
+
+test_y = np.array([1, 1, 0, 0])
+
+test_w = np.ones(4)
+
+test_referral = np.array([1, 0, 1, 0])
+
+test_metrics = referral_metrics(
+    test_y, test_referral, test_w
+)
+
+test_dca = decision_metrics(
+    test_metrics, 0.20
+)
+
+assert np.isclose(
+    test_dca['Net_Benefit'],
+    0.1875
+)
+
+# Refer all identity
+
+test_all = referral_metrics(
+    test_y, np.ones(4), test_w
+)
+
+test_all_dca = decision_metrics(
+    test_all, 0.20
+)
+
+assert np.isclose(
+    test_all_dca['Net_Benefit'],
+    test_all_dca['Refer_All_Net_Benefit']
+)
+
+assert np.isclose(
+    test_all_dca['Net_Reduction_Per_100'],
+    0
+)
+
+# Refer none identity
+
+test_none = referral_metrics(
+    test_y, np.zeros(4), test_w
+)
+
+assert np.isclose(
+    decision_metrics(
+        test_none, 0.20
+    )['Net_Benefit'],
+    0
+)
+
+# Perfect referral policy
+
+test_perfect = referral_metrics(
+    test_y, test_y, test_w
+)
+
+assert np.isclose(
+    decision_metrics(
+        test_perfect, 0.20
+    )['Net_Benefit'],
+    test_y.mean()
+)
+
+# Weight scale invariance
+
+test_scaled = referral_metrics(
+    test_y,
+    test_referral,
+    test_w * 100
+)
+
+assert np.isclose(
+    decision_metrics(
+        test_scaled, 0.20
+    )['Net_Benefit'],
+    test_dca['Net_Benefit']
+)
+
+print('[OK] All DCA unit tests passed.')
+
+# ------------------------------------------------------------
+# 8. Conventional decision curve analysis
+# ------------------------------------------------------------
+
+conventional_records = []
+
+for model_id in MODEL_IDS:
+
+    for scenario in SCENARIOS:
+
+        probability_column = (
+            f'{model_id}__{scenario}'
+        )
+
+        assert probability_column in data.columns
+
+        p = data[
+            probability_column
+        ].to_numpy(dtype=float)
+
+        assert np.isfinite(p).all()
+
+        assert ((p >= 0) & (p <= 1)).all()
+
+        for evaluation, weights in (
+            EVALUATIONS.items()
+        ):
+
+            for pt in SENSITIVITY_THRESHOLDS:
+
+                referral = (
+                    p >= pt
+                ).astype(float)
+
+                screening = referral_metrics(
+                    y, referral, weights
+                )
+
+                dca = decision_metrics(
+                    screening, pt
+                )
+
+                conventional_records.append({
+
+                    'Model_ID': model_id,
+
+                    'Probability_Scenario':
+                        scenario,
+
+                    'Evaluation': evaluation,
+
+                    'Strategy':
+                        'Probability_Based',
+
+                    'Configuration_ID':
+                        f'{model_id}__{scenario}',
+
+                    'Conformal_Method': 'None',
+
+                    'Alpha': np.nan,
+
+                    'Analysis_Range':
+
+                        'Primary'
+
+                        if 0.05 <= pt <= 0.30
+
+                        else 'Extended',
+
+                    **screening,
+
+                    **dca
+
+                })
+
+conventional_df = pd.DataFrame(
+    conventional_records
+)
+
+assert len(conventional_df) == (
+    6 * 3 * 2 * 50
+)
+
+print(
+    '[OK] Conventional DCA records:',
+    len(conventional_df)
+)
+
+# ------------------------------------------------------------
+# 9. Fixed conformal referral policy DCA
+# ------------------------------------------------------------
+#
+# Refer all positive singleton predictions.
+# Refer all deferred predictions.
+# Do not refer negative singleton predictions.
+#
+# IMPORTANT:
+# The conformal policy remains fixed across
+# clinical preference thresholds.
+#
+# The threshold probability determines the
+# false-positive penalty, not the conformal
+# prediction set.
+# ------------------------------------------------------------
+
+conformal_records = []
+
+policy_audit_records = []
+
+for _, row in conformal_results.iterrows():
+
+    config_id = row['Configuration_ID']
+
+    model_id = row['Model_ID']
+
+    scenario = row['Probability_Scenario']
+
+    evaluation = row['Evaluation']
+
+    method = row['Conformal_Method']
+
+    alpha = float(row['Alpha'])
+
+    weights = EVALUATIONS[evaluation]
+
+    decision_column = (
+        f'{config_id}__Decision'
+    )
+
+    assert decision_column in data.columns
+
+    decisions = data[
+        decision_column
+    ].to_numpy()
+
+    assert set(
+        np.unique(decisions)
+    ).issubset({-1, 0, 1})
+
+    referral = (
+        decisions != 0
+    ).astype(float)
+
+    screening = referral_metrics(
+        y, referral, weights
+    )
+
+    # Reproduce Cell 21 referral metrics.
+
+    np.testing.assert_allclose(
+
+        screening['Referral_Rate'],
+
+        row['Refer_Deferred_Referral_Rate'],
+
+        atol=1e-10
+
+    )
+
+    np.testing.assert_allclose(
+
+        screening['Sensitivity'],
+
+        row[
+            'Refer_Deferred_Screening_Sensitivity'
+        ],
+
+        atol=1e-10
+
+    )
+
+    # Audit whether the referral policy is
+    # equivalent to an upper-tail probability rule.
+
+    p = data[
+        f'{model_id}__{scenario}'
+    ].to_numpy(dtype=float)
+
+    referred = referral == 1
+
+    not_referred = referral == 0
+
+    minimum_referred_probability = (
+
+        float(p[referred].min())
+
+        if referred.any()
+
+        else np.nan
+
+    )
+
+    maximum_nonreferred_probability = (
+
+        float(p[not_referred].max())
+
+        if not_referred.any()
+
+        else np.nan
+
+    )
+
+    monotonic_referral = (
+
+        not referred.any()
+
+        or not not_referred.any()
+
+        or minimum_referred_probability
+        >= maximum_nonreferred_probability
+
+    )
+
+    if referred.any():
+
+        equivalent_threshold = (
+            minimum_referred_probability
+        )
+
+        reconstructed = (
+            p >= equivalent_threshold
+        ).astype(float)
+
+    else:
+
+        equivalent_threshold = np.nan
+
+        reconstructed = np.zeros(len(p))
+
+    exact_equivalence = np.array_equal(
+        referral, reconstructed
+    )
+
+    policy_audit_records.append({
+
+        'Configuration_ID': config_id,
+
+        'Model_ID': model_id,
+
+        'Probability_Scenario': scenario,
+
+        'Evaluation': evaluation,
+
+        'Conformal_Method': method,
+
+        'Alpha': alpha,
+
+        'Referral_Rate':
+            screening['Referral_Rate'],
+
+        'Sensitivity':
+            screening['Sensitivity'],
+
+        'Minimum_Referred_Probability':
+            minimum_referred_probability,
+
+        'Maximum_Nonreferred_Probability':
+            maximum_nonreferred_probability,
+
+        'Monotonic_Referral_Policy':
+            monotonic_referral,
+
+        'Equivalent_Probability_Threshold':
+            equivalent_threshold,
+
+        'Exact_Probability_Rule_Equivalence':
+            exact_equivalence,
+
+        'Reconstruction_Disagreements':
+
+            int(np.sum(
+                referral != reconstructed
+            ))
+
+    })
+
+    for pt in SENSITIVITY_THRESHOLDS:
+
+        dca = decision_metrics(
+            screening, pt
+        )
+
+        conformal_records.append({
+
+            'Model_ID': model_id,
+
+            'Probability_Scenario':
+                scenario,
+
+            'Evaluation': evaluation,
+
+            'Strategy':
+                f'Conformal_{method}',
+
+            'Configuration_ID':
+                config_id,
+
+            'Conformal_Method':
+                method,
+
+            'Alpha': alpha,
+
+            'Analysis_Range':
+
+                'Primary'
+
+                if 0.05 <= pt <= 0.30
+
+                else 'Extended',
+
+            **screening,
+
+            **dca
+
+        })
+
+conformal_df = pd.DataFrame(
+    conformal_records
+)
+
+policy_audit_df = pd.DataFrame(
+    policy_audit_records
+)
+
+assert len(conformal_df) == (
+    360 * 50
+)
+
+print(
+    '[OK] Conformal DCA records:',
+    len(conformal_df)
+)
+
+# ------------------------------------------------------------
+# 10. Reference strategies
+# ------------------------------------------------------------
+
+baseline_records = []
+
+for evaluation, weights in EVALUATIONS.items():
+
+    for strategy, referral in [
+
+        ('Refer_All', np.ones(len(y))),
+
+        ('Refer_None', np.zeros(len(y))),
+
+        ('Perfect_Oracle', y.astype(float))
+
+    ]:
+
+        screening = referral_metrics(
+            y, referral, weights
+        )
+
+        for pt in SENSITIVITY_THRESHOLDS:
+
+            baseline_records.append({
+
+                'Evaluation': evaluation,
+
+                'Strategy': strategy,
+
+                **screening,
+
+                **decision_metrics(
+                    screening, pt
+                )
+
+            })
+
+baseline_df = pd.DataFrame(
+    baseline_records
+)
+
+# Oracle is a theoretical upper bound,
+# not an available clinical strategy.
+
+# ------------------------------------------------------------
+# 11. Combine DCA results
+# ------------------------------------------------------------
+
+all_dca_df = pd.concat(
+
+    [conventional_df, conformal_df],
+
+    ignore_index=True
+
+)
+
+primary_range_df = all_dca_df.loc[
+
+    all_dca_df[
+        'Threshold_Probability'
+    ].between(0.05, 0.30)
+
+].copy()
+
+primary_mask = (
+
+    primary_range_df['Model_ID'].isin(
+        PRIMARY_MODELS
+    )
+
+    & primary_range_df[
+        'Probability_Scenario'
+    ].eq(PRIMARY_SCENARIO)
+
+    & primary_range_df[
+        'Evaluation'
+    ].eq(PRIMARY_EVALUATION)
+
+    & (
+
+        primary_range_df[
+            'Strategy'
+        ].eq('Probability_Based')
+
+        | np.isclose(
+            primary_range_df['Alpha'],
+            PRIMARY_ALPHA
+        )
+
+    )
+
+)
+
+primary_df = primary_range_df.loc[
+    primary_mask
+].copy()
+
+primary_df['Policy_Label'] = (
+
+    primary_df['Model_ID']
+
+    + ' | '
+
+    + primary_df['Strategy']
+
+)
+
+# ------------------------------------------------------------
+# 12. Verify DCA identities
+# ------------------------------------------------------------
+
+np.testing.assert_allclose(
+
+    all_dca_df['TP_Proportion']
+
+    + all_dca_df['FP_Proportion']
+
+    + all_dca_df['FN_Proportion']
+
+    + all_dca_df['TN_Proportion'],
+
+    1.0,
+
+    atol=1e-10
+
+)
+
+np.testing.assert_allclose(
+
+    all_dca_df['Net_Benefit'],
+
+    all_dca_df['TP_Proportion']
+
+    - all_dca_df['FP_Proportion']
+
+    * all_dca_df['Threshold_Odds'],
+
+    atol=1e-10
+
+)
+
+assert (
+
+    all_dca_df['Net_Benefit']
+
+    <= all_dca_df['Prevalence']
+    + TOLERANCE
+
+).all()
+
+# Fixed conformal policies must have
+# identical referral rates across pt.
+
+fixed_policy_audit = (
+
+    conformal_df
+
+    .groupby([
+
+        'Configuration_ID',
+
+        'Evaluation'
+
+    ])
+
+    .agg(
+
+        Referral_Min=(
+            'Referral_Rate', 'min'
+        ),
+
+        Referral_Max=(
+            'Referral_Rate', 'max'
+        ),
+
+        Sensitivity_Min=(
+            'Sensitivity', 'min'
+        ),
+
+        Sensitivity_Max=(
+            'Sensitivity', 'max'
+        )
+
+    )
+
+    .reset_index()
+
+)
+
+np.testing.assert_allclose(
+
+    fixed_policy_audit['Referral_Min'],
+
+    fixed_policy_audit['Referral_Max']
+
+)
+
+np.testing.assert_allclose(
+
+    fixed_policy_audit['Sensitivity_Min'],
+
+    fixed_policy_audit['Sensitivity_Max']
+
+)
+
+# Conventional referral rates must
+# decrease as the threshold increases.
+
+for _, group in conventional_df.groupby([
+
+    'Model_ID',
+
+    'Probability_Scenario',
+
+    'Evaluation'
+
+]):
+
+    group = group.sort_values(
+        'Threshold_Probability'
+    )
+
+    assert (
+
+        np.diff(
+            group['Referral_Rate']
+        ) <= TOLERANCE
+
+    ).all()
+
+print('[OK] DCA identities verified.')
+
+# ------------------------------------------------------------
+# 13. Integrated net benefit
+# ------------------------------------------------------------
+#
+# Uniform integration over pt = 0.05 to 0.30.
+# This is a descriptive summary, not a
+# validated distribution of clinical preferences.
+# ------------------------------------------------------------
+
+integration_records = []
+
+group_columns = [
+
+    'Model_ID',
+
+    'Probability_Scenario',
+
+    'Evaluation',
+
+    'Strategy',
+
+    'Configuration_ID'
+
+]
+
+for keys, group in primary_range_df.groupby(
+    group_columns
+):
+
+    group = group.sort_values(
+        'Threshold_Probability'
+    )
+
+    x = group[
+        'Threshold_Probability'
+    ].to_numpy()
+
+    nb = group[
+        'Net_Benefit'
+    ].to_numpy()
+
+    excess = group[
+        'NB_Above_Best_Default'
+    ].to_numpy()
+
+    span = x[-1] - x[0]
+
+    assert len(group) == 26
+
+    integration_records.append({
+
+        **dict(zip(group_columns, keys)),
+
+        'Conformal_Method':
+            group['Conformal_Method'].iloc[0],
+
+        'Alpha':
+            group['Alpha'].iloc[0],
+
+        'Threshold_Min': x.min(),
+
+        'Threshold_Max': x.max(),
+
+        'Integrated_Net_Benefit':
+            trapezoid(nb, x),
+
+        'Mean_Integrated_Net_Benefit':
+            trapezoid(nb, x) / span,
+
+        'Integrated_Excess_Net_Benefit':
+            trapezoid(excess, x),
+
+        'Mean_Excess_Net_Benefit':
+            trapezoid(excess, x) / span,
+
+        'Mean_Positive_Excess_NB':
+
+            trapezoid(
+                np.maximum(excess, 0), x
+            ) / span,
+
+        'Thresholds_Better_Than_Both':
+
+            int(
+                group[
+                    'Better_Than_Both_Defaults'
+                ].sum()
+            ),
+
+        'Proportion_Thresholds_Better_Than_Both':
+
+            group[
+                'Better_Than_Both_Defaults'
+            ].mean(),
+
+        'Minimum_Net_Benefit':
+            nb.min(),
+
+        'Maximum_Net_Benefit':
+            nb.max()
+
+    })
+
+integrated_df = pd.DataFrame(
+    integration_records
+)
+
+# ------------------------------------------------------------
+# 14. Clinical utility intervals
+# ------------------------------------------------------------
+
+def contiguous_intervals(x, condition):
+
+    x = np.asarray(x)
+
+    condition = np.asarray(
+        condition, dtype=bool
+    )
+
+    intervals = []
+
+    start = None
+
+    for i, valid in enumerate(condition):
+
+        if valid and start is None:
+            start = i
+
+        if start is not None:
+
+            end_interval = (
+
+                not valid
+
+                or i == len(condition) - 1
+
+            )
+
+            if end_interval:
+
+                end = i if valid else i - 1
+
+                intervals.append({
+
+                    'Start': float(x[start]),
+
+                    'End': float(x[end]),
+
+                    'Grid_Points': end-start+1
+
+                })
+
+                start = None
+
+    return intervals
+
+
+interval_records = []
+
+for keys, group in primary_range_df.groupby(
+    group_columns
+):
+
+    group = group.sort_values(
+        'Threshold_Probability'
+    )
+
+    x = group[
+        'Threshold_Probability'
+    ].to_numpy()
+
+    for condition_name in [
+
+        'Better_Than_Refer_All',
+
+        'Better_Than_Refer_None',
+
+        'Better_Than_Both_Defaults'
+
+    ]:
+
+        intervals = contiguous_intervals(
+
+            x,
+
+            group[condition_name].to_numpy()
+
+        )
+
+        for interval in intervals:
+
+            interval_records.append({
+
+                **dict(zip(group_columns, keys)),
+
+                'Conformal_Method':
+                    group['Conformal_Method'].iloc[0],
+
+                'Alpha':
+                    group['Alpha'].iloc[0],
+
+                'Condition': condition_name,
+
+                **interval
+
+            })
+
+intervals_df = pd.DataFrame(
+    interval_records
+)
+
+# ------------------------------------------------------------
+# 15. Conformal versus conventional DCA
+# ------------------------------------------------------------
+#
+# Paired comparison using the same model,
+# probability scenario, evaluation weights
+# and clinical preference threshold.
+# ------------------------------------------------------------
+
+comparison_keys = [
+
+    'Model_ID',
+
+    'Probability_Scenario',
+
+    'Evaluation',
+
+    'Threshold_Probability'
+
+]
+
+comparison_metrics = [
+
+    'Net_Benefit',
+
+    'Standardized_Net_Benefit',
+
+    'Referral_Rate',
+
+    'Sensitivity',
+
+    'Specificity',
+
+    'True_Positive_Referrals_Per_1000',
+
+    'False_Positive_Referrals_Per_1000',
+
+    'Missed_Positive_Cases_Per_1000',
+
+    'Net_Reduction_Per_1000'
+
+]
+
+probability_comparator = conventional_df[
+
+    comparison_keys + comparison_metrics
+
+].copy()
+
+assert not probability_comparator.duplicated(
+    comparison_keys
+).any()
+
+paired_df = conformal_df.merge(
+
+    probability_comparator,
+
+    on=comparison_keys,
+
+    how='left',
+
+    suffixes=(
+        '_Conformal',
+        '_Probability'
+    ),
+
+    validate='many_to_one'
+
+)
+
+assert len(paired_df) == len(conformal_df)
+
+assert paired_df[
+    'Net_Benefit_Probability'
+].notna().all()
+
+for metric in comparison_metrics:
+
+    paired_df[f'Delta_{metric}'] = (
+
+        paired_df[f'{metric}_Conformal']
+
+        - paired_df[f'{metric}_Probability']
+
+    )
+
+paired_df['Delta_NB_Per_1000'] = (
+
+    1000 * paired_df['Delta_Net_Benefit']
+
+)
+
+paired_df['Preferred_Strategy'] = np.select(
+
+    [
+
+        paired_df['Delta_Net_Benefit']
+        > TOLERANCE,
+
+        paired_df['Delta_Net_Benefit']
+        < -TOLERANCE
+
+    ],
+
+    [
+
+        'Conformal',
+
+        'Probability_Based'
+
+    ],
+
+    default='Equivalent'
+
+)
+
+# ------------------------------------------------------------
+# 16. Equivalent-threshold DCA audit
+# ------------------------------------------------------------
+#
+# If a conformal referral rule is exactly
+# reproducible by a probability threshold,
+# both must have identical net benefit at
+# every clinical preference threshold.
+# ------------------------------------------------------------
+
+equivalence_records = []
+
+for _, row in policy_audit_df.iterrows():
+
+    if not row[
+        'Exact_Probability_Rule_Equivalence'
+    ]:
+        continue
+
+    config_id = row['Configuration_ID']
+
+    evaluation = row['Evaluation']
+
+    weights = EVALUATIONS[evaluation]
+
+    p = data[
+
+        f"{row['Model_ID']}__"
+        f"{row['Probability_Scenario']}"
+
+    ].to_numpy(dtype=float)
+
+    threshold = row[
+        'Equivalent_Probability_Threshold'
+    ]
+
+    if pd.isna(threshold):
+
+        referral = np.zeros(len(y))
+
+    else:
+
+        referral = (
+            p >= threshold
+        ).astype(float)
+
+    screening = referral_metrics(
+        y, referral, weights
+    )
+
+    subset = conformal_df.loc[
+
+        conformal_df[
+            'Configuration_ID'
+        ].eq(config_id)
+
+        & conformal_df[
+            'Evaluation'
+        ].eq(evaluation)
+
+    ]
+
+    differences = []
+
+    for _, result in subset.iterrows():
+
+        reconstructed_nb = decision_metrics(
+
+            screening,
+
+            result['Threshold_Probability']
+
+        )['Net_Benefit']
+
+        differences.append(
+
+            abs(
+                reconstructed_nb
+                - result['Net_Benefit']
+            )
+
+        )
+
+    max_difference = max(differences)
+
+    assert max_difference < 1e-10
+
+    equivalence_records.append({
+
+        'Configuration_ID': config_id,
+
+        'Model_ID': row['Model_ID'],
+
+        'Probability_Scenario':
+            row['Probability_Scenario'],
+
+        'Evaluation': evaluation,
+
+        'Conformal_Method':
+            row['Conformal_Method'],
+
+        'Alpha': row['Alpha'],
+
+        'Equivalent_Threshold': threshold,
+
+        'Thresholds_Checked':
+            len(differences),
+
+        'Maximum_NB_Difference':
+            max_difference,
+
+        'Equivalence_Verified': True
+
+    })
+
+equivalence_df = pd.DataFrame(
+    equivalence_records
+)
+
+print(
+    '[OK] Equivalent referral policies:',
+    len(equivalence_df)
+)
+
+# ------------------------------------------------------------
+# 17. Primary clinical results
+# ------------------------------------------------------------
+
+key_results_df = primary_df.loc[
+
+    primary_df[
+        'Threshold_Probability'
+    ].isin(KEY_THRESHOLDS)
+
+].copy()
+
+clinical_impact_df = key_results_df[[
+
+    'Model_ID',
+
+    'Probability_Scenario',
+
+    'Evaluation',
+
+    'Strategy',
+
+    'Conformal_Method',
+
+    'Alpha',
+
+    'Threshold_Probability',
+
+    'Sensitivity',
+
+    'Specificity',
+
+    'Referral_Rate',
+
+    'Referral_PPV',
+
+    'NPV',
+
+    'Total_Referrals_Per_1000',
+
+    'True_Positive_Referrals_Per_1000',
+
+    'False_Positive_Referrals_Per_1000',
+
+    'Missed_Positive_Cases_Per_1000',
+
+    'Net_Benefit_Per_1000',
+
+    'Net_Reduction_Per_1000'
+
+]].copy()
+
+primary_integrated_df = integrated_df.loc[
+
+    integrated_df['Model_ID'].isin(
+        PRIMARY_MODELS
+    )
+
+    & integrated_df[
+        'Probability_Scenario'
+    ].eq(PRIMARY_SCENARIO)
+
+    & integrated_df[
+        'Evaluation'
+    ].eq(PRIMARY_EVALUATION)
+
+    & (
+
+        integrated_df[
+            'Strategy'
+        ].eq('Probability_Based')
+
+        | np.isclose(
+            integrated_df['Alpha'],
+            PRIMARY_ALPHA
+        )
+
+    )
+
+].copy()
+
+primary_paired_df = paired_df.loc[
+
+    paired_df['Model_ID'].isin(
+        PRIMARY_MODELS
+    )
+
+    & paired_df[
+        'Probability_Scenario'
+    ].eq(PRIMARY_SCENARIO)
+
+    & paired_df[
+        'Evaluation'
+    ].eq(PRIMARY_EVALUATION)
+
+    & np.isclose(
+        paired_df['Alpha'],
+        PRIMARY_ALPHA
+    )
+
+    & paired_df[
+        'Threshold_Probability'
+    ].between(0.05, 0.30)
+
+].copy()
+
+# ------------------------------------------------------------
+# 18. Compare primary models M2 and M4
+# ------------------------------------------------------------
+
+primary_probability = primary_df.loc[
+
+    primary_df[
+        'Strategy'
+    ].eq('Probability_Based')
+
+].copy()
+
+model_comparison_df = (
+
+    primary_probability
+
+    .pivot(
+
+        index='Threshold_Probability',
+
+        columns='Model_ID',
+
+        values=[
+
+            'Net_Benefit',
+
+            'Referral_Rate',
+
+            'Sensitivity',
+
+            'Specificity',
+
+            'Net_Reduction_Per_1000'
+
+        ]
+
+    )
+
+)
+
+model_comparison_df.columns = [
+
+    '__'.join(column)
+
+    for column in model_comparison_df.columns
+
+]
+
+model_comparison_df = (
+    model_comparison_df.reset_index()
+)
+
+for metric in [
+
+    'Net_Benefit',
+
+    'Referral_Rate',
+
+    'Sensitivity',
+
+    'Specificity',
+
+    'Net_Reduction_Per_1000'
+
+]:
+
+    model_comparison_df[
+        f'Delta_M4_Minus_M2__{metric}'
+    ] = (
+
+        model_comparison_df[
+            f'{metric}__M4'
+        ]
+
+        - model_comparison_df[
+            f'{metric}__M2'
+        ]
+
+    )
+
+# ------------------------------------------------------------
+# 19. Descriptive clinical dominance
+# ------------------------------------------------------------
+#
+# No selection of a final policy using
+# the maximum observed net benefit.
+#
+# Results are descriptive comparisons
+# between previously specified policies.
+# ------------------------------------------------------------
+
+dominance_records = []
+
+for pt, group in primary_df.groupby(
+    'Threshold_Probability'
+):
+
+    group = group.copy()
+
+    best_nb = group[
+        'Net_Benefit'
+    ].max()
+
+    best_default = group[
+        'Best_Default_Net_Benefit'
+    ].iloc[0]
+
+    for _, row in group.iterrows():
+
+        dominance_records.append({
+
+            'Threshold_Probability': pt,
+
+            'Model_ID': row['Model_ID'],
+
+            'Strategy': row['Strategy'],
+
+            'Alpha': row['Alpha'],
+
+            'Net_Benefit':
+                row['Net_Benefit'],
+
+            'Best_Observed_Model_Policy_NB':
+                best_nb,
+
+            'Difference_From_Best':
+
+                row['Net_Benefit'] - best_nb,
+
+            'Best_Observed_Policy':
+
+                bool(
+
+                    abs(
+                        row['Net_Benefit']
+                        - best_nb
+                    ) <= TOLERANCE
+
+                ),
+
+            'Better_Than_Both_Defaults':
+
+                bool(
+
+                    row['Net_Benefit']
+                    > best_default + TOLERANCE
+
+                )
+
+        })
+
+dominance_df = pd.DataFrame(
+    dominance_records
+)
+
+# ------------------------------------------------------------
+# 20. Weight summary
+# ------------------------------------------------------------
+
+weight_records = []
+
+for evaluation, weights in EVALUATIONS.items():
+
+    weight_records.append({
+
+        'Evaluation': evaluation,
+
+        'Participants': len(y),
+
+        'Positive_Cases': int(y.sum()),
+
+        'Observed_Prevalence':
+
+            np.average(y, weights=weights),
+
+        'Weight_Sum': weights.sum(),
+
+        'Weight_Min': weights.min(),
+
+        'Weight_Max': weights.max(),
+
+        'Kish_Effective_Sample_Size':
+
+            weights.sum()**2
+
+            / np.sum(weights**2)
+
+    })
+
+weight_summary_df = pd.DataFrame(
+    weight_records
+)
+
+# ------------------------------------------------------------
+# 21. Plotting utilities
+# ------------------------------------------------------------
+
+MODEL_COLORS = {
+
+    'M1': '#94a3b8',
+
+    'M2': '#2563eb',
+
+    'M3': '#dc2626',
+
+    'M4': '#0d9488',
+
+    'M5': '#d97706',
+
+    'M6': '#9333ea'
+
+}
+
+STRATEGY_COLORS = {
+
+    'Probability_Based': '#2563eb',
+
+    'Conformal_Marginal': '#9333ea',
+
+    'Conformal_Mondrian': '#0d9488'
+
+}
+
+
+def plot_defaults(ax, evaluation):
+
+    baseline = baseline_df.loc[
+
+        baseline_df['Evaluation'].eq(
+            evaluation
+        )
+
+        & baseline_df[
+            'Threshold_Probability'
+        ].between(0.05, 0.30)
+
+    ]
+
+    for strategy, color, linestyle in [
+
+        ('Refer_All', '#64748b', '--'),
+
+        ('Refer_None', '#111827', ':')
+
+    ]:
+
+        subset = baseline.loc[
+
+            baseline['Strategy'].eq(strategy)
+
+        ].sort_values(
+            'Threshold_Probability'
+        )
+
+        ax.plot(
+
+            subset['Threshold_Probability'],
+
+            subset['Net_Benefit'],
+
+            color=color,
+
+            linestyle=linestyle,
+
+            linewidth=1.7,
+
+            label=strategy.replace('_', ' ')
+
+        )
+
+
+def format_dca_axis(ax, title):
+
+    ax.set_xlabel(
+        'Threshold probability'
+    )
+
+    ax.set_ylabel(
+        'Net benefit'
+    )
+
+    ax.set_xlim(0.05, 0.30)
+
+    ax.set_title(title)
+
+    ax.grid(alpha=0.2)
+
+    ax.legend(fontsize=8)
+
+# ------------------------------------------------------------
+# 22. Figure: all conventional models
+# ------------------------------------------------------------
+
+for evaluation in EVALUATIONS:
+
+    fig, ax = plt.subplots(
+        figsize=(10, 7)
+    )
+
+    plot_defaults(ax, evaluation)
+
+    subset = conventional_df.loc[
+
+        conventional_df[
+            'Probability_Scenario'
+        ].eq(PRIMARY_SCENARIO)
+
+        & conventional_df[
+            'Evaluation'
+        ].eq(evaluation)
+
+        & conventional_df[
+            'Threshold_Probability'
+        ].between(0.05, 0.30)
+
+    ]
+
+    for model_id in MODEL_IDS:
+
+        group = subset.loc[
+
+            subset['Model_ID'].eq(model_id)
+
+        ].sort_values(
+            'Threshold_Probability'
+        )
+
+        ax.plot(
+
+            group['Threshold_Probability'],
+
+            group['Net_Benefit'],
+
+            color=MODEL_COLORS[model_id],
+
+            linewidth=2.5
+
+            if model_id in PRIMARY_MODELS
+
+            else 1.3,
+
+            label=model_id
+
+        )
+
+    format_dca_axis(
+
+        ax,
+
+        f'Conventional Decision Curves\n'
+        f'{evaluation.replace("_", " ")}'
+
+    )
+
+    save_figure(
+
+        fig,
+
+        f'22_Conventional_DCA_{evaluation}'
+
+    )
+
+# ------------------------------------------------------------
+# 23. Figure: primary uncertainty-aware DCA
+# ------------------------------------------------------------
+
+for model_id in PRIMARY_MODELS:
+
+    for evaluation in EVALUATIONS:
+
+        fig, ax = plt.subplots(
+            figsize=(10, 7)
+        )
+
+        plot_defaults(ax, evaluation)
+
+        subset = primary_range_df.loc[
+
+            primary_range_df[
+                'Model_ID'
+            ].eq(model_id)
+
+            & primary_range_df[
+                'Probability_Scenario'
+            ].eq(PRIMARY_SCENARIO)
+
+            & primary_range_df[
+                'Evaluation'
+            ].eq(evaluation)
+
+            & (
+
+                primary_range_df[
+                    'Strategy'
+                ].eq('Probability_Based')
+
+                | np.isclose(
+
+                    primary_range_df['Alpha'],
+
+                    PRIMARY_ALPHA
+
+                )
+
+            )
+
+        ]
+
+        for keys, group in subset.groupby([
+
+            'Strategy',
+
+            'Configuration_ID'
+
+        ]):
+
+            strategy, config_id = keys
+
+            group = group.sort_values(
+                'Threshold_Probability'
+            )
+
+            ax.plot(
+
+                group['Threshold_Probability'],
+
+                group['Net_Benefit'],
+
+                color=STRATEGY_COLORS.get(
+                    strategy, '#64748b'
+                ),
+
+                linewidth=2.3,
+
+                label=strategy.replace('_', ' ')
+
+            )
+
+        format_dca_axis(
+
+            ax,
+
+            f'{model_id}: Uncertainty-Aware DCA\n'
+            f'{evaluation.replace("_", " ")}'
+
+        )
+
+        save_figure(
+
+            fig,
+
+            f'22_{model_id}_Uncertainty_DCA_'
+            f'{evaluation}'
+
+        )
+
+# ------------------------------------------------------------
+# 24. Figure: clinical impact curves
+# ------------------------------------------------------------
+
+for model_id in PRIMARY_MODELS:
+
+    subset = primary_probability.loc[
+
+        primary_probability[
+            'Model_ID'
+        ].eq(model_id)
+
+    ].sort_values(
+        'Threshold_Probability'
+    )
+
+    fig, ax = plt.subplots(
+        figsize=(10, 7)
+    )
+
+    ax.plot(
+
+        subset['Threshold_Probability'],
+
+        subset['Total_Referrals_Per_1000'],
+
+        color='#2563eb',
+
+        linewidth=2.5,
+
+        label='Total referred'
+
+    )
+
+    ax.plot(
+
+        subset['Threshold_Probability'],
+
+        subset[
+            'True_Positive_Referrals_Per_1000'
+        ],
+
+        color='#0d9488',
+
+        linewidth=2.5,
+
+        label='True-positive referrals'
+
+    )
+
+    ax.plot(
+
+        subset['Threshold_Probability'],
+
+        subset[
+            'False_Positive_Referrals_Per_1000'
+        ],
+
+        color='#d97706',
+
+        linestyle='--',
+
+        linewidth=2,
+
+        label='False-positive referrals'
+
+    )
+
+    ax.plot(
+
+        subset['Threshold_Probability'],
+
+        subset[
+            'Missed_Positive_Cases_Per_1000'
+        ],
+
+        color='#dc2626',
+
+        linestyle=':',
+
+        linewidth=2,
+
+        label='Missed positive cases'
+
+    )
+
+    ax.set_xlabel(
+        'Threshold probability'
+    )
+
+    ax.set_ylabel(
+        'Expected participants per 1,000'
+    )
+
+    ax.set_title(
+
+        f'{model_id}: Clinical Impact Curve\n'
+        'Survey-weighted calibration diagnostics'
+
+    )
+
+    ax.set_xlim(0.05, 0.30)
+
+    ax.set_ylim(bottom=0)
+
+    ax.grid(alpha=0.2)
+
+    ax.legend()
+
+    save_figure(
+
+        fig,
+
+        f'22_{model_id}_Clinical_Impact'
+
+    )
+
+# ------------------------------------------------------------
+# 25. Figure: net reduction in referrals
+# ------------------------------------------------------------
+
+fig, ax = plt.subplots(
+    figsize=(10, 7)
+)
+
+for model_id in PRIMARY_MODELS:
+
+    subset = primary_probability.loc[
+
+        primary_probability[
+            'Model_ID'
+        ].eq(model_id)
+
+    ].sort_values(
+        'Threshold_Probability'
+    )
+
+    ax.plot(
+
+        subset['Threshold_Probability'],
+
+        subset['Net_Reduction_Per_1000'],
+
+        color=MODEL_COLORS[model_id],
+
+        linewidth=2.5,
+
+        label=model_id
+
+    )
+
+ax.axhline(
+    0,
+    color='black',
+    linestyle='--'
+)
+
+ax.set_xlabel(
+    'Threshold probability'
+)
+
+ax.set_ylabel(
+
+    'Net reduction in unnecessary referrals '
+    'per 1,000'
+
+)
+
+ax.set_title(
+
+    'Net Referral Reduction Relative to Refer All'
+
+)
+
+ax.grid(alpha=0.2)
+
+ax.legend()
+
+save_figure(
+    fig,
+    '22_Net_Referral_Reduction'
+)
+
+# ------------------------------------------------------------
+# 26. Figure: M4 versus M2
+# ------------------------------------------------------------
+
+fig, ax = plt.subplots(
+    figsize=(10, 6)
+)
+
+ax.plot(
+
+    model_comparison_df[
+        'Threshold_Probability'
+    ],
+
+    1000 * model_comparison_df[
+        'Delta_M4_Minus_M2__Net_Benefit'
+    ],
+
+    color='#0d9488',
+
+    linewidth=2.5
+
+)
+
+ax.axhline(
+    0,
+    color='black',
+    linestyle='--'
+)
+
+ax.set_xlabel(
+    'Threshold probability'
+)
+
+ax.set_ylabel(
+    'Net benefit difference per 1,000'
+)
+
+ax.set_title(
+    'Incremental Clinical Utility: M4 Minus M2'
+)
+
+ax.grid(alpha=0.2)
+
+save_figure(
+    fig,
+    '22_Primary_Model_NB_Difference'
+)
+
+# ------------------------------------------------------------
+# 27. Figure: conformal incremental benefit
+# ------------------------------------------------------------
+
+for model_id in PRIMARY_MODELS:
+
+    fig, ax = plt.subplots(
+        figsize=(10, 6)
+    )
+
+    subset = primary_paired_df.loc[
+
+        primary_paired_df[
+            'Model_ID'
+        ].eq(model_id)
+
+    ]
+
+    for keys, group in subset.groupby([
+
+        'Conformal_Method',
+
+        'Configuration_ID'
+
+    ]):
+
+        method, config_id = keys
+
+        group = group.sort_values(
+            'Threshold_Probability'
+        )
+
+        ax.plot(
+
+            group['Threshold_Probability'],
+
+            group['Delta_NB_Per_1000'],
+
+            linewidth=2,
+
+            label=method
+
+        )
+
+    ax.axhline(
+        0,
+        color='black',
+        linestyle='--'
+    )
+
+    ax.set_xlabel(
+        'Threshold probability'
+    )
+
+    ax.set_ylabel(
+        'Conformal minus probability NB per 1,000'
+    )
+
+    ax.set_title(
+
+        f'{model_id}: Incremental Net Benefit '
+        'of Fixed Conformal Referral'
+
+    )
+
+    ax.grid(alpha=0.2)
+
+    ax.legend()
+
+    save_figure(
+
+        fig,
+
+        f'22_{model_id}_Conformal_Incremental_NB'
+
+    )
+
+# ------------------------------------------------------------
+# 28. Figure: calibration sensitivity
+# ------------------------------------------------------------
+
+for model_id in PRIMARY_MODELS:
+
+    fig, ax = plt.subplots(
+        figsize=(10, 7)
+    )
+
+    plot_defaults(
+        ax,
+        PRIMARY_EVALUATION
+    )
+
+    subset = conventional_df.loc[
+
+        conventional_df[
+            'Model_ID'
+        ].eq(model_id)
+
+        & conventional_df[
+            'Evaluation'
+        ].eq(PRIMARY_EVALUATION)
+
+        & conventional_df[
+            'Threshold_Probability'
+        ].between(0.05, 0.30)
+
+    ]
+
+    for scenario in SCENARIOS:
+
+        group = subset.loc[
+
+            subset[
+                'Probability_Scenario'
+            ].eq(scenario)
+
+        ].sort_values(
+            'Threshold_Probability'
+        )
+
+        ax.plot(
+
+            group['Threshold_Probability'],
+
+            group['Net_Benefit'],
+
+            linewidth=2,
+
+            label=scenario.replace('_', ' ')
+
+        )
+
+    format_dca_axis(
+
+        ax,
+
+        f'{model_id}: Clinical Utility '
+        'Across Calibration Strategies'
+
+    )
+
+    save_figure(
+
+        fig,
+
+        f'22_{model_id}_Calibration_Sensitivity'
+
+    )
+
+# ------------------------------------------------------------
+# 29. Methodological notes
+# ------------------------------------------------------------
+
+notes = [
+
+    (
+        'Assessment population',
+        '2017-2020 conformal calibration partition. '
+        'These results are not independent validation.'
+    ),
+
+    (
+        'Clinical action',
+        'Referral for UACR assessment, not treatment '
+        'or confirmed kidney disease diagnosis.'
+    ),
+
+    (
+        'Primary models',
+        'M2 and M4 retained from Cell 17.'
+    ),
+
+    (
+        'Primary probability scenario',
+        'Unweighted probability calibration.'
+    ),
+
+    (
+        'Primary evaluation',
+        'Survey-weighted point estimates.'
+    ),
+
+    (
+        'Primary threshold range',
+        '0.05 to 0.30 in increments of 0.01. '
+        'Clinical justification remains pending.'
+    ),
+
+    (
+        'Extended threshold range',
+        '0.01 to 0.50 for sensitivity analysis.'
+    ),
+
+    (
+        'Probability-based referral',
+        'Refer if predicted probability >= pt.'
+    ),
+
+    (
+        'Conformal referral',
+        'Refer positive singleton and deferred cases.'
+    ),
+
+    (
+        'Conformal alpha',
+        '0.10 is the primary uncertainty configuration.'
+    ),
+
+    (
+        'Alpha versus threshold probability',
+        'Conformal alpha and clinical threshold '
+        'probability are different quantities.'
+    ),
+
+    (
+        'Fixed conformal policies',
+        'Referral decisions remain fixed while '
+        'the clinical preference threshold varies.'
+    ),
+
+    (
+        'Net benefit',
+        'TP proportion minus FP proportion multiplied '
+        'by threshold odds.'
+    ),
+
+    (
+        'Standardized net benefit',
+        'Net benefit divided by observed prevalence.'
+    ),
+
+    (
+        'Net referral reduction',
+        'Net-benefit difference relative to refer all '
+        'divided by threshold odds. This is a '
+        'utility-adjusted quantity, not the actual '
+        'number of avoided referrals.'
+    ),
+
+    (
+        'Integrated net benefit',
+        'Uniform integration over the prespecified '
+        'threshold grid; descriptive only.'
+    ),
+
+    (
+        'Equivalent policies',
+        'Identical referral decisions must produce '
+        'identical net benefit at every threshold.'
+    ),
+
+    (
+        'Perfect oracle',
+        'Theoretical upper bound; not a deployable '
+        'clinical policy.'
+    ),
+
+    (
+        'Clinical dominance',
+        'Descriptive comparison only. No final policy '
+        'is selected by maximizing calibration-set NB.'
+    ),
+
+    (
+        'Survey weights',
+        'Partition-adjusted MEC weights inherited '
+        'from Cell 21. Nonresponse and target-population '
+        'limitations remain relevant.'
+    ),
+
+    (
+        'Statistical inference',
+        'Design-aware paired confidence intervals '
+        'remain pending.'
+    ),
+
+    (
+        'Conformal assessment',
+        'Conformal thresholds were estimated using '
+        'this partition. Conformal DCA may be optimistic.'
+    ),
+
+    (
+        'Laboratory correction',
+        'M5 remains an exploratory sensitivity analysis.'
+    ),
+
+    (
+        'Clinical implementation',
+        'Net benefit does not demonstrate improved '
+        'patient outcomes or actual testing uptake.'
+    ),
+
+    (
+        'Financial costs',
+        'No financial cost-effectiveness analysis.'
+    ),
+
+    (
+        'Temporal test',
+        '2021-2023 test data not accessed.'
+    )
+
+]
+
+notes_df = pd.DataFrame(
+
+    notes,
+
+    columns=['Item', 'Specification']
+
+)
+
+# ------------------------------------------------------------
+# 30. Save DCA protocol
+# ------------------------------------------------------------
+
+protocol = {
+
+    'Protocol_Version': '22.0',
+
+    'Created': datetime.now().isoformat(),
+
+    'Primary_Models': PRIMARY_MODELS,
+
+    'Primary_Probability_Scenario':
+        PRIMARY_SCENARIO,
+
+    'Primary_Evaluation':
+        PRIMARY_EVALUATION,
+
+    'Primary_Alpha':
+        PRIMARY_ALPHA,
+
+    'Primary_Threshold_Grid':
+        THRESHOLDS.tolist(),
+
+    'Extended_Threshold_Grid':
+        SENSITIVITY_THRESHOLDS.tolist(),
+
+    'Clinical_Threshold_Justification_Completed':
+        False,
+
+    'Conformal_Referral_Policy':
+        'Refer_Positive_And_Deferred',
+
+    'Conformal_Policies_Fixed_Across_Thresholds':
+        True,
+
+    'Reference_Strategies': [
+
+        'Refer_All',
+
+        'Refer_None'
+
+    ],
+
+    'Theoretical_Upper_Bound':
+        'Perfect_Oracle',
+
+    'Integration_Weighting':
+        'Uniform_Descriptive',
+
+    'Financial_Cost_Analysis': False,
+
+    'Outcome_Informed_Policy_Optimization':
+        False,
+
+    'Design_Aware_Inference_Completed':
+        False,
+
+    'Temporal_Test_Access_Allowed':
+        False,
+
+    'Source_Predictions_SHA256':
+        file_hash(prediction_path),
+
+    'Source_Cell21_Report_SHA256':
+        file_hash(source_report_path),
+
+    'Source_Cell21B_Report_SHA256':
+        file_hash(matched_report_path)
+
+}
+
+protocol_path = (
+
+    REPORT_DIR
+
+    / 'Decision_Curve_Protocol.json'
+
+)
+
+save_json(
+    protocol,
+    protocol_path
+)
+
+# ------------------------------------------------------------
+# 31. Save complete results
+# ------------------------------------------------------------
+
+reports = {
+
+    'Conventional_DCA':
+        conventional_df,
+
+    'Conformal_DCA':
+        conformal_df,
+
+    'Baseline_DCA':
+        baseline_df,
+
+    'Primary_DCA':
+        primary_df,
+
+    'Key_Threshold_Results':
+        key_results_df,
+
+    'Clinical_Impact':
+        clinical_impact_df,
+
+    'Integrated_Net_Benefit':
+        integrated_df,
+
+    'Primary_Integrated_NB':
+        primary_integrated_df,
+
+    'Clinical_Utility_Intervals':
+        intervals_df,
+
+    'Conformal_vs_Probability':
+        paired_df,
+
+    'Primary_Paired_Comparison':
+        primary_paired_df,
+
+    'M4_vs_M2':
+        model_comparison_df,
+
+    'Clinical_Dominance':
+        dominance_df,
+
+    'Referral_Policy_Audit':
+        policy_audit_df,
+
+    'NB_Equivalence_Audit':
+        equivalence_df,
+
+    'Fixed_Policy_Audit':
+        fixed_policy_audit,
+
+    'Weight_Summary':
+        weight_summary_df,
+
+    'Methodological_Notes':
+        notes_df
+
+}
+
+report_path = (
+
+    REPORT_DIR
+
+    / '22_Clinical_Decision_Curve_Analysis.xlsx'
+
+)
+
+with pd.ExcelWriter(
+
+    report_path,
+
+    engine='openpyxl'
+
+) as writer:
+
+    for sheet_name, table in reports.items():
+
+        table.to_excel(
+
+            writer,
+
+            sheet_name=sheet_name,
+
+            index=False
+
+        )
+
+        table.to_csv(
+
+            REPORT_DIR / f'Cell22_{sheet_name}.csv',
+
+            index=False
+
+        )
+
+        print(
+
+            f'[SAVED] {sheet_name}: '
+
+            f'{len(table):,} rows'
+
+        )
+
+all_dca_path = (
+
+    REPORT_DIR
+
+    / 'Cell22_All_DCA_Results.parquet'
+
+)
+
+all_dca_df.to_parquet(
+
+    all_dca_path,
+
+    index=False
+
+)
+
+# ------------------------------------------------------------
+# 32. Save checkpoint
+# ------------------------------------------------------------
+
+checkpoint = {
+
+    'Stage': 'Cell_22_Decision_Curve_Analysis',
+
+    'Status': 'Completed_Pending_Review',
+
+    'Execution_Date':
+        datetime.now().isoformat(),
+
+    'Participants': len(y),
+
+    'Positive_Cases': int(y.sum()),
+
+    'Models_Evaluated': len(MODEL_IDS),
+
+    'Primary_Thresholds': len(THRESHOLDS),
+
+    'Extended_Thresholds':
+        len(SENSITIVITY_THRESHOLDS),
+
+    'Conventional_DCA_Records':
+        len(conventional_df),
+
+    'Conformal_DCA_Records':
+        len(conformal_df),
+
+    'Baseline_DCA_Records':
+        len(baseline_df),
+
+    'Total_Model_DCA_Records':
+        len(all_dca_df),
+
+    'Primary_DCA_Records':
+        len(primary_df),
+
+    'Paired_Comparison_Records':
+        len(paired_df),
+
+    'Equivalent_Referral_Policies':
+        len(equivalence_df),
+
+    'Excel_Worksheets':
+        len(reports),
+
+    'All_Unit_Tests_Passed': True,
+
+    'All_Integrity_Checks_Passed': True,
+
+    'All_DCA_Identity_Checks_Passed': True,
+
+    'All_Fixed_Policy_Checks_Passed': True,
+
+    'All_Referral_Monotonicity_Checks_Passed':
+        True,
+
+    'Equivalent_Policy_Audit_Completed':
+        True,
+
+    'Base_Models_Retrained': False,
+
+    'Calibrators_Refitted': False,
+
+    'Conformal_Thresholds_Refitted': False,
+
+    'Model_Selection_Changed': False,
+
+    'Calibration_Selection_Changed': False,
+
+    'Clinical_Policy_Optimized': False,
+
+    'Clinical_Threshold_Justification_Completed':
+        False,
+
+    'Design_Aware_Inference_Completed': False,
+
+    'Independent_Performance_Evaluated': False,
+
+    'Temporal_Test_Loaded': False,
+
+    'Temporal_Test_Access_Allowed': False,
+
+    'Final_Protocol_Locked': False,
+
+    'Report_SHA256':
+        file_hash(report_path),
+
+    'Protocol_SHA256':
+        file_hash(protocol_path),
+
+    'All_DCA_Results_SHA256':
+        file_hash(all_dca_path)
+
+}
+
+save_json(
+
+    checkpoint,
+
+    CHECKPOINT_DIR / 'Cell_22_Checkpoint.json'
+
+)
+
+# ------------------------------------------------------------
+# 33. Display final results
+# ------------------------------------------------------------
+
+print('\n' + '=' * 75)
+
+print('CELL 22: CLINICAL DECISION CURVE ANALYSIS')
+
+print('=' * 75)
+
+for key, value in checkpoint.items():
+
+    print(f'{key}: {value}')
+
+print('\nWEIGHT SUMMARY')
+
+display(
+    weight_summary_df.round(6)
+)
+
+print('\nPRIMARY INTEGRATED NET BENEFIT')
+
+display(
+
+    primary_integrated_df[[
+
+        'Model_ID',
+
+        'Strategy',
+
+        'Alpha',
+
+        'Mean_Integrated_Net_Benefit',
+
+        'Mean_Excess_Net_Benefit',
+
+        'Thresholds_Better_Than_Both',
+
+        'Proportion_Thresholds_Better_Than_Both'
+
+    ]].sort_values(
+
+        'Mean_Integrated_Net_Benefit',
+
+        ascending=False
+
+    ).round(6)
+
+)
+
+print('\nCLINICAL UTILITY AT KEY THRESHOLDS')
+
+display(
+
+    key_results_df[[
+
+        'Model_ID',
+
+        'Strategy',
+
+        'Threshold_Probability',
+
+        'Net_Benefit',
+
+        'Refer_All_Net_Benefit',
+
+        'Referral_Rate',
+
+        'Sensitivity',
+
+        'Net_Reduction_Per_1000'
+
+    ]].round(6)
+
+)
+
+print('\nM4 VERSUS M2')
+
+display(
+
+    model_comparison_df.loc[
+
+        model_comparison_df[
+            'Threshold_Probability'
+        ].isin(KEY_THRESHOLDS)
+
+    ].round(6)
+
+)
+
+print('\nREFERRAL POLICY EQUIVALENCE')
+
+display(
+
+    policy_audit_df.groupby([
+
+        'Conformal_Method',
+
+        'Evaluation'
+
+    ]).agg(
+
+        Configurations=(
+            'Configuration_ID', 'count'
+        ),
+
+        Equivalent_Policies=(
+
+            'Exact_Probability_Rule_Equivalence',
+
+            'sum'
+
+        )
+
+    ).reset_index()
+
+)
+
+print(f'\n[OK] Excel report:\n{report_path}')
+
+print(f'\n[OK] DCA protocol:\n{protocol_path}')
+
+print(f'\n[OK] Complete results:\n{all_dca_path}')
+
+print('\nCell 22 completed successfully.')
+
+print(
+
+    '\nIMPORTANT: All results are '
+    'calibration-set diagnostics.'
+
+)
+
+print('\nTemporal test remains reserved.')

@@ -1,0 +1,7 @@
+MODEL_DIR = BASE_DIR / '04_Models' / 'Optimized_Models'
+
+print("Saved models:", len(list(MODEL_DIR.glob('*.joblib'))))
+
+print("Cell 14 completed:",
+      (BASE_DIR / '09_Checkpoints' /
+       'Cell_14_Checkpoint.json').exists())

@@ -1,0 +1,6011 @@
+
+# ============================================================
+# CELL 27C — INDEPENDENT TEMPORAL PERFORMANCE
+# AND CALIBRATION DRIFT
+# Version 27C.1.2
+#
+# Historical: NHANES 2017-2020
+# Temporal:   NHANES 2021-2023
+#
+# No model retraining
+# No preprocessing refitting
+# No probability recalibration
+# No conformal threshold refitting
+# No test-set optimization
+# ============================================================
+
+import json
+import hashlib
+import time
+import os
+import warnings
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from pathlib import Path
+from datetime import datetime, timezone
+from scipy.special import expit, logit
+from scipy.optimize import brentq
+from sklearn.linear_model import LogisticRegression
+from sklearn.exceptions import ConvergenceWarning
+
+from sklearn.metrics import (
+    roc_auc_score,
+    average_precision_score,
+    brier_score_loss,
+    log_loss,
+    roc_curve,
+    precision_recall_curve
+)
+
+from IPython.display import display
+
+START_TIME = time.time()
+VERSION = '27C.1.2'
+
+EXPECTED_TEMPORAL_N = 5910
+EXPECTED_COMMON_N = 5680
+EXPECTED_HISTORICAL_N = 2496
+
+MODEL_IDS = ['M1', 'M2', 'M3', 'M4', 'M6']
+PRIMARY_MODELS = ['M2', 'M4']
+
+SCENARIOS = [
+    'Original',
+    'Unweighted_Calibration',
+    'Weighted_Calibration'
+]
+
+PRIMARY_SCENARIO = 'Unweighted_Calibration'
+
+EVALUATIONS = [
+    'Unweighted',
+    'Model_Specific_Weighted',
+    'Common_Domain_Weighted'
+]
+
+MODEL_LABELS = {
+    'M1': 'RF - Set A',
+    'M2': 'RF - Set B',
+    'M3': 'XGBoost - Set C',
+    'M4': 'LightGBM - Shift Reduced',
+    'M6': 'Logistic Regression - Set B'
+}
+
+MODEL_COLORS = {
+    'M1': '#7F7F7F',
+    'M2': '#0072B2',
+    'M3': '#D55E00',
+    'M4': '#009E73',
+    'M6': '#CC79A7'
+}
+
+EPSILON = 1e-6
+PRIMARY_BINS = 10
+SENSITIVITY_BINS = [5, 10, 15, 20]
+
+# ============================================================
+# 1. GOOGLE DRIVE AND DIRECTORIES
+# ============================================================
+
+BASE_DIR = Path(
+    '/content/drive/MyDrive/NHANES_Research'
+)
+
+if not BASE_DIR.exists():
+
+    from google.colab import drive
+
+    drive.mount('/content/drive')
+
+assert BASE_DIR.exists(), (
+    'NHANES_Research directory was not found.'
+)
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+PROTOCOL_DIR = (
+    BASE_DIR
+    / '06_Uncertainty'
+    / 'Final_Research_Protocol'
+)
+
+REPORT_DIR = (
+    BASE_DIR
+    / '07_Results'
+    / 'Temporal_Validation'
+    / '27C_Performance_and_Calibration'
+)
+
+FIGURE_DIR = (
+    BASE_DIR
+    / '08_Figures'
+    / 'Temporal_Validation'
+    / '27C_Performance_and_Calibration'
+)
+
+ARTIFACT_DIR = REPORT_DIR / 'Performance_Artifacts'
+
+HISTORICAL_PREDICTIONS_PATH = (
+    BASE_DIR
+    / '07_Results'
+    / 'Calibration_Assessment'
+    / 'Assessment_Predictions'
+    / 'Cell19_Assessment_Predictions.parquet'
+)
+
+REFERENCE_DATA_PATH = (
+    BASE_DIR
+    / '02_Processed_Data'
+    / 'Modeling_Partitions'
+    / 'Probability_Calibration.parquet'
+)
+
+FULL_HISTORICAL_PATH = (
+    BASE_DIR
+    / '02_Processed_Data'
+    / 'Analytical_Cohorts'
+    / 'Validation_Calibration.parquet'
+)
+
+for directory in [
+    REPORT_DIR,
+    FIGURE_DIR,
+    ARTIFACT_DIR
+]:
+
+    directory.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+print('=' * 75)
+print('CELL 27C — TEMPORAL PERFORMANCE')
+print('VERSION:', VERSION)
+print('=' * 75)
+
+# ============================================================
+# 2. UTILITY FUNCTIONS
+# ============================================================
+
+def load_json(path):
+
+    with open(path, encoding='utf-8') as f:
+        return json.load(f)
+
+
+def file_hash(path):
+
+    digest = hashlib.sha256()
+
+    with open(path, 'rb') as f:
+
+        for block in iter(
+            lambda: f.read(1024 * 1024),
+            b''
+        ):
+
+            digest.update(block)
+
+    return digest.hexdigest()
+
+
+def resolve_path(path):
+
+    path = Path(path)
+
+    if not path.is_absolute():
+        path = BASE_DIR / path
+
+    return path
+
+
+def relative_path(path):
+
+    return str(
+        Path(path).relative_to(BASE_DIR)
+    )
+
+
+def assert_hash(path, expected):
+
+    path = Path(path)
+
+    assert path.exists(), (
+        f'Missing artifact: {path}'
+    )
+
+    actual = file_hash(path)
+
+    assert actual == expected, (
+        f'Hash mismatch: {path}\n'
+        f'Expected: {expected}\n'
+        f'Actual: {actual}'
+    )
+
+    return actual
+
+
+def save_json(data, path):
+
+    temporary = path.with_suffix('.tmp')
+
+    with open(
+        temporary,
+        'w',
+        encoding='utf-8'
+    ) as f:
+
+        json.dump(
+            data,
+            f,
+            indent=4,
+            default=str,
+            allow_nan=False
+        )
+
+    os.replace(temporary, path)
+
+
+def save_parquet(df, path):
+
+    temporary = path.with_suffix(
+        '.tmp.parquet'
+    )
+
+    df.to_parquet(
+        temporary,
+        index=False
+    )
+
+    os.replace(temporary, path)
+
+
+def utc_now():
+
+    return datetime.now(
+        timezone.utc
+    ).isoformat()
+
+
+def weighted_mean(x, w):
+
+    return float(
+        np.average(
+            np.asarray(x, dtype=float),
+            weights=np.asarray(w, dtype=float)
+        )
+    )
+
+
+def kish_ess(w):
+
+    w = np.asarray(w, dtype=float)
+
+    w = w[
+        np.isfinite(w) & (w > 0)
+    ]
+
+    if len(w) == 0:
+        return np.nan
+
+    return float(
+        w.sum() ** 2 / np.sum(w ** 2)
+    )
+
+
+def safe_ratio(a, b):
+
+    if not np.isfinite(b) or b == 0:
+        return np.nan
+
+    return float(a / b)
+
+
+def validate_binary(y):
+
+    y = np.asarray(y, dtype=float)
+
+    assert np.isfinite(y).all()
+    assert set(np.unique(y)) == {0, 1}
+
+    return y.astype(int)
+
+
+def validate_probability(p):
+
+    p = np.asarray(p, dtype=float)
+
+    assert np.isfinite(p).all()
+    assert (p >= 0).all()
+    assert (p <= 1).all()
+
+    return p
+
+
+def validate_weights(w):
+
+    w = np.asarray(w, dtype=float)
+
+    assert np.isfinite(w).all()
+    assert (w > 0).all()
+
+    return w
+
+
+def require_true(data, key):
+
+    assert data.get(key) is True, (
+        f'Required checkpoint flag failed: {key}'
+    )
+
+
+def require_false(data, key):
+
+    assert data.get(key) is False, (
+        f'Required checkpoint flag failed: {key}'
+    )
+
+
+def validate_flag(series):
+
+    assert series.notna().all()
+
+    assert series.isin(
+        [True, False, 0, 1]
+    ).all()
+
+    return series.astype(bool)
+
+
+# ============================================================
+# 3. VERIFY PREVIOUS CHECKPOINTS
+# ============================================================
+
+checkpoint26_path = (
+    CHECKPOINT_DIR
+    / 'Cell_26_Checkpoint.json'
+)
+
+checkpoint27a2_path = (
+    CHECKPOINT_DIR
+    / 'Cell_27A2_Checkpoint.json'
+)
+
+checkpoint27b_path = (
+    CHECKPOINT_DIR
+    / 'Cell_27B_Checkpoint.json'
+)
+
+checkpoint18_path = (
+    CHECKPOINT_DIR
+    / 'Cell_18_Checkpoint.json'
+)
+
+checkpoint19_path = (
+    CHECKPOINT_DIR
+    / 'Cell_19_Checkpoint.json'
+)
+
+checkpoint26 = load_json(checkpoint26_path)
+checkpoint27a2 = load_json(checkpoint27a2_path)
+checkpoint27b = load_json(checkpoint27b_path)
+checkpoint18 = load_json(checkpoint18_path)
+checkpoint19 = load_json(checkpoint19_path)
+
+require_true(
+    checkpoint26,
+    'Final_Protocol_Locked'
+)
+
+for key in [
+
+    'All_Integrity_Checks_Passed',
+
+    'All_Automated_Validation_Checks_Passed',
+
+    'All_Historical_Reproduction_Checks_Passed',
+
+    'Cell27C_Authorized',
+
+    'Model_Predictions_Generated'
+]:
+
+    require_true(checkpoint27b, key)
+
+for key in [
+
+    'Temporal_Outcomes_Loaded',
+
+    'Predictive_Performance_Evaluated',
+
+    'Base_Models_Retrained',
+
+    'Calibrators_Refitted',
+
+    'Conformal_Thresholds_Refitted'
+]:
+
+    require_false(checkpoint27b, key)
+
+assert set(
+    checkpoint27b['Models_Predicted']
+) == set(MODEL_IDS)
+
+allowed_checkpoints = {
+
+    'Cell_27A_Checkpoint.json',
+
+    'Cell_27A1_Checkpoint.json',
+
+    'Cell_27A2_Checkpoint.json',
+
+    'Cell_27B_Checkpoint.json',
+
+    'Cell_27C_Checkpoint.json'
+}
+
+later_checkpoints = [
+
+    p.name
+
+    for p in CHECKPOINT_DIR.glob(
+        'Cell_27*_Checkpoint.json'
+    )
+
+    if p.name not in allowed_checkpoints
+]
+
+assert not later_checkpoints, (
+    f'Later stages already exist: '
+    f'{later_checkpoints}'
+)
+
+print('[OK] Previous checkpoints verified.')
+
+# ============================================================
+# 4. VERIFY FROZEN PROTOCOL AND ARTIFACTS
+# ============================================================
+
+protocol_path = (
+    PROTOCOL_DIR
+    / 'Final_Research_Protocol.json'
+)
+
+manifest_path = (
+    PROTOCOL_DIR
+    / 'Frozen_Artifact_Manifest.json'
+)
+
+assert_hash(
+    protocol_path,
+    checkpoint26['Protocol_SHA256']
+)
+
+assert_hash(
+    manifest_path,
+    checkpoint26['Manifest_SHA256']
+)
+
+protocol = load_json(protocol_path)
+manifest = load_json(manifest_path)
+
+integrity_records = []
+
+for record in manifest['Artifacts']:
+
+    path = resolve_path(
+        record['Path']
+    )
+
+    actual_hash = assert_hash(
+        path,
+        record['SHA256']
+    )
+
+    assert path.stat().st_size == (
+        record['Size_Bytes']
+    )
+
+    integrity_records.append({
+
+        'Artifact': record['Path'],
+
+        'SHA256': actual_hash,
+
+        'Passed': True
+    })
+
+integrity_df = pd.DataFrame(
+    integrity_records
+)
+
+assert len(integrity_df) == 39
+
+print(
+    '[OK] Frozen artifacts verified:',
+    len(integrity_df)
+)
+
+# ============================================================
+# 5. CORRECTED CALIBRATION REGISTRY VERIFICATION
+# ============================================================
+
+# Calibration_Data_SHA256 is stored in the
+# Calibration Registry, not necessarily in
+# Cell_18_Checkpoint.json.
+#
+# The registry itself must match its previously
+# recorded SHA256 before it can be trusted.
+
+registry_candidates = [
+
+    BASE_DIR
+    / '07_Results'
+    / 'Probability_Calibration'
+    / 'Calibration_Registry.json',
+
+    BASE_DIR
+    / '05_Calibration'
+    / 'Fitted_Calibrators'
+    / 'Calibration_Registry.json',
+
+    BASE_DIR
+    / '05_Calibration'
+    / 'Calibration_Registry.json'
+]
+
+if checkpoint18.get(
+    'Calibration_Registry_Path'
+):
+
+    registry_candidates.insert(
+
+        0,
+
+        resolve_path(
+
+            checkpoint18[
+                'Calibration_Registry_Path'
+            ]
+        )
+    )
+
+registry_candidates.extend(
+
+    BASE_DIR.rglob(
+        'Calibration_Registry.json'
+    )
+)
+
+registry_candidates = list(
+    dict.fromkeys(registry_candidates)
+)
+
+expected_registry_hash = checkpoint18.get(
+    'Calibration_Registry_SHA256'
+)
+
+if expected_registry_hash is None:
+
+    manifest_matches = [
+
+        record
+
+        for record in manifest['Artifacts']
+
+        if Path(record['Path']).name
+        == 'Calibration_Registry.json'
+    ]
+
+    assert len(manifest_matches) == 1, (
+        'Cannot establish trusted '
+        'Calibration Registry SHA256.'
+    )
+
+    expected_registry_hash = (
+        manifest_matches[0]['SHA256']
+    )
+
+    registry_candidates.insert(
+
+        0,
+
+        resolve_path(
+            manifest_matches[0]['Path']
+        )
+    )
+
+matching_registries = [
+
+    path
+
+    for path in registry_candidates
+
+    if path.is_file()
+
+    and file_hash(path)
+    == expected_registry_hash
+]
+
+assert matching_registries, (
+    'No Calibration Registry matches '
+    'the frozen SHA256.'
+)
+
+CALIBRATION_REGISTRY_PATH = (
+    matching_registries[0]
+)
+
+calibration_registry = load_json(
+    CALIBRATION_REGISTRY_PATH
+)
+
+assert 'Calibration_Data_SHA256' in (
+    calibration_registry
+), (
+    'Calibration_Data_SHA256 is missing '
+    'from the verified Calibration Registry.'
+)
+
+REFERENCE_DATA_SHA256 = (
+    calibration_registry[
+        'Calibration_Data_SHA256'
+    ]
+)
+
+assert_hash(
+    CALIBRATION_REGISTRY_PATH,
+    expected_registry_hash
+)
+
+assert_hash(
+    REFERENCE_DATA_PATH,
+    REFERENCE_DATA_SHA256
+)
+
+print('[OK] Calibration Registry verified.')
+
+print(
+    '[OK] Registry location:',
+    CALIBRATION_REGISTRY_PATH
+)
+
+print(
+    '[OK] Calibration reference data verified.'
+)
+
+# ============================================================
+# 6. VERIFY TEMPORAL PREDICTION ARTIFACTS
+# ============================================================
+
+predictions_path = resolve_path(
+    checkpoint27b['Predictions_Path']
+)
+
+temporal_path = resolve_path(
+    checkpoint27b['Corrected_Cohort_Path']
+)
+
+registry_path = resolve_path(
+    checkpoint27b['Prediction_Registry_Path']
+)
+
+survey_frame_path = resolve_path(
+    checkpoint27b['Survey_Design_Frame_Path']
+)
+
+source_artifacts = [
+
+    (
+        predictions_path,
+        checkpoint27b['Predictions_SHA256']
+    ),
+
+    (
+        temporal_path,
+        checkpoint27b['Corrected_Cohort_SHA256']
+    ),
+
+    (
+        registry_path,
+        checkpoint27b['Prediction_Registry_SHA256']
+    ),
+
+    (
+        survey_frame_path,
+        checkpoint27b['Survey_Design_Frame_SHA256']
+    ),
+
+    (
+        HISTORICAL_PREDICTIONS_PATH,
+        checkpoint19['Assessment_Predictions_SHA256']
+    ),
+
+    (
+        REFERENCE_DATA_PATH,
+        REFERENCE_DATA_SHA256
+    ),
+
+    (
+        CALIBRATION_REGISTRY_PATH,
+        expected_registry_hash
+    )
+]
+
+for path, expected_hash in source_artifacts:
+
+    assert_hash(path, expected_hash)
+
+prediction_registry = load_json(
+    registry_path
+)
+
+assert set(
+    prediction_registry['Models']
+) == set(MODEL_IDS)
+
+assert prediction_registry[
+    'Primary_Probability_Scenario'
+] == PRIMARY_SCENARIO
+
+require_false(
+    prediction_registry,
+    'Temporal_Outcomes_Loaded'
+)
+
+print('[OK] Prediction artifacts verified.')
+
+# ============================================================
+# 7. LOAD FROZEN TEMPORAL PREDICTIONS
+# ============================================================
+
+temporal_predictions = pd.read_parquet(
+    predictions_path
+)
+
+probability_columns = [
+
+    f'{model_id}__{scenario}'
+
+    for model_id in MODEL_IDS
+
+    for scenario in SCENARIOS
+]
+
+assert len(temporal_predictions) == (
+    EXPECTED_TEMPORAL_N
+)
+
+assert temporal_predictions[
+    'Participant_ID'
+].notna().all()
+
+assert not temporal_predictions[
+    'Participant_ID'
+].duplicated().any()
+
+assert 'Albuminuria' not in (
+    temporal_predictions.columns
+)
+
+assert 'UACR' not in (
+    temporal_predictions.columns
+)
+
+missing_probability_columns = [
+
+    column
+
+    for column in probability_columns
+
+    if column not in temporal_predictions
+]
+
+assert not missing_probability_columns, (
+    f'Missing probability columns: '
+    f'{missing_probability_columns}'
+)
+
+for column in probability_columns:
+
+    validate_probability(
+        temporal_predictions[column]
+    )
+
+print('[OK] Frozen temporal probabilities loaded.')
+
+# ============================================================
+# 8. LINK TEMPORAL OUTCOMES
+# ============================================================
+
+outcomes = pd.read_parquet(
+
+    temporal_path,
+
+    columns=[
+
+        'Participant_ID',
+
+        'Albuminuria',
+
+        'UACR'
+    ]
+)
+
+assert len(outcomes) == EXPECTED_TEMPORAL_N
+
+assert outcomes[
+    'Participant_ID'
+].notna().all()
+
+assert not outcomes[
+    'Participant_ID'
+].duplicated().any()
+
+assert outcomes[
+    'Albuminuria'
+].notna().all()
+
+assert outcomes['UACR'].notna().all()
+
+assert np.isfinite(
+    outcomes['UACR'].to_numpy(dtype=float)
+).all()
+
+assert outcomes['UACR'].ge(0).all()
+
+expected_outcome = (
+
+    outcomes['UACR'].ge(30)
+
+).astype(int)
+
+assert np.array_equal(
+
+    expected_outcome.to_numpy(),
+
+    outcomes[
+        'Albuminuria'
+    ].to_numpy(dtype=int)
+)
+
+assert set(
+    outcomes['Participant_ID']
+) == set(
+    temporal_predictions['Participant_ID']
+)
+
+temporal = temporal_predictions.merge(
+
+    outcomes,
+
+    on='Participant_ID',
+
+    how='left',
+
+    validate='one_to_one',
+
+    sort=False
+)
+
+assert len(temporal) == EXPECTED_TEMPORAL_N
+
+assert temporal['Participant_ID'].equals(
+
+    temporal_predictions['Participant_ID']
+)
+
+temporal['Albuminuria'] = validate_binary(
+
+    temporal['Albuminuria']
+)
+
+eligibility_columns = [
+
+    'Eligible_Unweighted',
+
+    'Eligible_MEC_Weighted',
+
+    'Eligible_Phlebotomy_Weighted',
+
+    'Eligible_Common_Weighted'
+]
+
+for column in eligibility_columns:
+
+    assert column in temporal.columns, (
+        f'Missing eligibility column: {column}'
+    )
+
+    temporal[column] = validate_flag(
+        temporal[column]
+    )
+
+assert temporal[
+    'Eligible_Unweighted'
+].all()
+
+assert temporal[
+    'Eligible_MEC_Weighted'
+].sum() == EXPECTED_TEMPORAL_N
+
+assert temporal[
+    'Eligible_Phlebotomy_Weighted'
+].sum() == EXPECTED_COMMON_N
+
+assert temporal[
+    'Eligible_Common_Weighted'
+].sum() == EXPECTED_COMMON_N
+
+assert temporal[
+    'Phlebotomy_Weight'
+].gt(0).equals(
+
+    temporal[
+        'Eligible_Phlebotomy_Weighted'
+    ]
+)
+
+assert temporal[
+    'Eligible_Common_Weighted'
+].equals(
+
+    temporal['Eligible_MEC_Weighted']
+
+    & temporal[
+        'Eligible_Phlebotomy_Weighted'
+    ]
+)
+
+print('[OK] Temporal outcomes linked.')
+
+# ============================================================
+# 9. LOAD HISTORICAL ASSESSMENT DATA
+# ============================================================
+
+historical = pd.read_parquet(
+    HISTORICAL_PREDICTIONS_PATH
+)
+
+assert len(historical) == (
+    EXPECTED_HISTORICAL_N
+)
+
+assert historical[
+    'Participant_ID'
+].notna().all()
+
+assert not historical[
+    'Participant_ID'
+].duplicated().any()
+
+historical['Albuminuria'] = validate_binary(
+
+    historical['Albuminuria']
+)
+
+for column in probability_columns:
+
+    validate_probability(
+        historical[column]
+    )
+
+assert set(
+    historical['Participant_ID']
+).isdisjoint(
+    set(temporal['Participant_ID'])
+)
+
+validate_weights(
+
+    historical['Partition_Adjusted_Weight']
+)
+
+DATASETS = {
+
+    '2017-2020': historical,
+
+    '2021-2023': temporal
+}
+
+print('[OK] Historical assessment data loaded.')
+
+# ============================================================
+# 10. FIXED HISTORICAL REFERENCE PREVALENCE
+# ============================================================
+
+reference = pd.read_parquet(
+
+    REFERENCE_DATA_PATH,
+
+    columns=[
+
+        'Participant_ID',
+
+        'Albuminuria',
+
+        'MEC_Weight'
+    ]
+)
+
+assert len(reference) == 2496
+
+assert not reference[
+    'Participant_ID'
+].duplicated().any()
+
+reference['Albuminuria'] = validate_binary(
+
+    reference['Albuminuria']
+)
+
+validate_weights(
+    reference['MEC_Weight']
+)
+
+assert set(
+    reference['Participant_ID']
+).isdisjoint(
+    set(temporal['Participant_ID'])
+)
+
+assert set(
+    reference['Participant_ID']
+).isdisjoint(
+    set(historical['Participant_ID'])
+)
+
+full_historical = pd.read_parquet(
+
+    FULL_HISTORICAL_PATH,
+
+    columns=[
+
+        'Participant_ID',
+
+        'Albuminuria'
+    ]
+)
+
+assert len(full_historical) == 8319
+
+assert not full_historical[
+    'Participant_ID'
+].duplicated().any()
+
+full_counts = (
+
+    full_historical['Albuminuria']
+
+    .value_counts()
+
+    .to_dict()
+)
+
+assert full_counts == {
+
+    0: 7151,
+
+    1: 1168
+}
+
+assert set(
+    reference['Participant_ID']
+).issubset(
+    set(full_historical['Participant_ID'])
+)
+
+assert set(
+    historical['Participant_ID']
+).issubset(
+    set(full_historical['Participant_ID'])
+)
+
+reference_counts = (
+
+    reference['Albuminuria']
+
+    .value_counts()
+
+    .to_dict()
+)
+
+adjustment_factors = {
+
+    outcome:
+
+        full_counts[outcome]
+        / reference_counts[outcome]
+
+    for outcome in [0, 1]
+}
+
+reference[
+    'Partition_Adjusted_Weight'
+] = (
+
+    reference['MEC_Weight']
+
+    * reference['Albuminuria'].map(
+        adjustment_factors
+    )
+)
+
+validate_weights(
+
+    reference['Partition_Adjusted_Weight']
+)
+
+weighted_reference_prevalence = weighted_mean(
+
+    reference['Albuminuria'],
+
+    reference['Partition_Adjusted_Weight']
+)
+
+REFERENCE_PREVALENCE = {
+
+    'Unweighted':
+
+        float(
+            reference['Albuminuria'].mean()
+        ),
+
+    'Model_Specific_Weighted':
+
+        weighted_reference_prevalence,
+
+    'Common_Domain_Weighted':
+
+        weighted_reference_prevalence
+}
+
+reference_df = pd.DataFrame([
+
+    {
+
+        'Evaluation': evaluation,
+
+        'Reference_Partition':
+
+            'Probability_Calibration_2017_2020',
+
+        'Reference_N':
+            len(reference),
+
+        'Reference_Prevalence':
+            prevalence,
+
+        'Temporal_Outcome_Used':
+            False
+    }
+
+    for evaluation, prevalence
+    in REFERENCE_PREVALENCE.items()
+])
+
+print('\nFIXED REFERENCE PREVALENCE')
+
+display(reference_df)
+
+# ============================================================
+# 11. DEFINE EVALUATION DOMAINS
+# ============================================================
+
+def get_evaluation_data(
+
+    data,
+
+    cycle,
+
+    model_id,
+
+    scenario,
+
+    evaluation
+):
+
+    column = f'{model_id}__{scenario}'
+
+    if evaluation == 'Unweighted':
+
+        mask = np.ones(
+            len(data),
+            dtype=bool
+        )
+
+        weight = np.ones(
+            len(data),
+            dtype=float
+        )
+
+        weight_name = 'None'
+
+    elif cycle == '2017-2020':
+
+        mask = data[
+            'Partition_Adjusted_Weight'
+        ].gt(0).to_numpy()
+
+        weight = data[
+            'Partition_Adjusted_Weight'
+        ].to_numpy(dtype=float)
+
+        weight_name = (
+            'Partition_Adjusted_MEC_Weight'
+        )
+
+    elif evaluation == (
+        'Model_Specific_Weighted'
+    ):
+
+        if model_id == 'M1':
+
+            mask = data[
+                'Eligible_MEC_Weighted'
+            ].to_numpy(dtype=bool)
+
+            weight_name = 'MEC_Weight'
+
+        else:
+
+            mask = data[
+                'Eligible_Phlebotomy_Weighted'
+            ].to_numpy(dtype=bool)
+
+            weight_name = (
+                'Phlebotomy_Weight'
+            )
+
+        weight = data[
+            weight_name
+        ].to_numpy(dtype=float)
+
+    elif evaluation == (
+        'Common_Domain_Weighted'
+    ):
+
+        mask = data[
+            'Eligible_Common_Weighted'
+        ].to_numpy(dtype=bool)
+
+        weight_name = 'Phlebotomy_Weight'
+
+        weight = data[
+            weight_name
+        ].to_numpy(dtype=float)
+
+    else:
+
+        raise ValueError(evaluation)
+
+    y = validate_binary(
+
+        data.loc[mask, 'Albuminuria']
+    )
+
+    p = validate_probability(
+
+        data.loc[mask, column]
+    )
+
+    w = validate_weights(
+        weight[mask]
+    )
+
+    ids = data.loc[
+
+        mask,
+
+        'Participant_ID'
+
+    ].to_numpy()
+
+    assert len(y) == len(p) == len(w)
+
+    return y, p, w, ids, weight_name
+
+
+# ============================================================
+# 12. CALIBRATION INTERCEPT AND SLOPE
+# ============================================================
+
+def calibration_parameters(y, p, w):
+
+    y = validate_binary(y)
+    p = validate_probability(p)
+    w = validate_weights(w)
+
+    z = logit(
+
+        np.clip(
+            p,
+            EPSILON,
+            1 - EPSILON
+        )
+    )
+
+    normalized_w = w / w.mean()
+
+    # Calibration-in-the-large:
+    # intercept with slope fixed at one.
+
+    def score_function(intercept):
+
+        return np.sum(
+
+            normalized_w
+
+            * (
+                y - expit(intercept + z)
+            )
+        )
+
+    try:
+
+        intercept = float(
+
+            brentq(
+                score_function,
+                -100,
+                100
+            )
+        )
+
+        intercept_status = 'Estimated'
+
+    except Exception as error:
+
+        intercept = np.nan
+
+        intercept_status = str(error)
+
+    # Joint logistic calibration assessment.
+    # This does not update model probabilities.
+
+    if np.ptp(z) < 1e-12:
+
+        slope = np.nan
+        joint_intercept = np.nan
+
+        slope_status = (
+            'Constant_Predictions'
+        )
+
+    else:
+
+        try:
+
+            estimator = LogisticRegression(
+
+                penalty=None,
+
+                solver='lbfgs',
+
+                max_iter=5000,
+
+                tol=1e-10
+            )
+
+            with warnings.catch_warnings(
+                record=True
+            ) as captured:
+
+                warnings.simplefilter(
+                    'always',
+                    ConvergenceWarning
+                )
+
+                estimator.fit(
+
+                    z.reshape(-1, 1),
+
+                    y,
+
+                    sample_weight=normalized_w
+                )
+
+            slope = float(
+                estimator.coef_[0, 0]
+            )
+
+            joint_intercept = float(
+                estimator.intercept_[0]
+            )
+
+            convergence_warning = any(
+
+                issubclass(
+                    item.category,
+                    ConvergenceWarning
+                )
+
+                for item in captured
+            )
+
+            if (
+
+                convergence_warning
+
+                or estimator.n_iter_.max()
+                >= estimator.max_iter
+            ):
+
+                slope_status = (
+                    'Convergence_Warning'
+                )
+
+            else:
+
+                slope_status = 'Estimated'
+
+        except Exception as error:
+
+            slope = np.nan
+            joint_intercept = np.nan
+            slope_status = str(error)
+
+    return {
+
+        'Calibration_Intercept':
+            intercept,
+
+        'Calibration_Slope':
+            slope,
+
+        'Joint_Intercept':
+            joint_intercept,
+
+        'Intercept_Status':
+            intercept_status,
+
+        'Slope_Status':
+            slope_status
+    }
+
+
+# ============================================================
+# 13. RELIABILITY BINS
+# ============================================================
+
+def reliability_statistics(
+
+    y,
+
+    p,
+
+    w,
+
+    n_bins=10
+):
+
+    edges = np.linspace(
+        0,
+        1,
+        n_bins + 1
+    )
+
+    bin_ids = np.searchsorted(
+
+        edges,
+
+        p,
+
+        side='right'
+
+    ) - 1
+
+    bin_ids = np.clip(
+        bin_ids,
+        0,
+        n_bins - 1
+    )
+
+    total_weight = w.sum()
+
+    records = []
+
+    for bin_id in range(n_bins):
+
+        mask = bin_ids == bin_id
+
+        n = int(mask.sum())
+
+        if n == 0:
+
+            records.append({
+
+                'Bin': bin_id + 1,
+
+                'Lower_Bound':
+                    edges[bin_id],
+
+                'Upper_Bound':
+                    edges[bin_id + 1],
+
+                'N': 0,
+
+                'Positive_N': 0,
+
+                'Weight_Sum': 0.0,
+
+                'Weight_Fraction': 0.0,
+
+                'Kish_ESS': 0.0,
+
+                'Mean_Predicted': np.nan,
+
+                'Observed_Frequency': np.nan,
+
+                'Absolute_Gap': np.nan,
+
+                'ECE_Contribution': 0.0,
+
+                'Sparse_Bin': False
+            })
+
+            continue
+
+        mean_p = weighted_mean(
+
+            p[mask],
+
+            w[mask]
+        )
+
+        mean_y = weighted_mean(
+
+            y[mask],
+
+            w[mask]
+        )
+
+        weight_sum = float(
+            w[mask].sum()
+        )
+
+        fraction = (
+            weight_sum / total_weight
+        )
+
+        gap = abs(mean_y - mean_p)
+
+        ess = kish_ess(w[mask])
+
+        records.append({
+
+            'Bin': bin_id + 1,
+
+            'Lower_Bound':
+                edges[bin_id],
+
+            'Upper_Bound':
+                edges[bin_id + 1],
+
+            'N': n,
+
+            'Positive_N':
+                int(y[mask].sum()),
+
+            'Weight_Sum':
+                weight_sum,
+
+            'Weight_Fraction':
+                fraction,
+
+            'Kish_ESS':
+                ess,
+
+            'Mean_Predicted':
+                mean_p,
+
+            'Observed_Frequency':
+                mean_y,
+
+            'Absolute_Gap':
+                gap,
+
+            'ECE_Contribution':
+                fraction * gap,
+
+            'Sparse_Bin':
+
+                bool(n < 30 or ess < 30)
+        })
+
+    bins = pd.DataFrame(records)
+
+    nonempty = bins.loc[
+        bins['N'].gt(0)
+    ]
+
+    assert bins['N'].sum() == len(y)
+
+    assert np.isclose(
+
+        bins['Weight_Fraction'].sum(),
+
+        1.0
+    )
+
+    return {
+
+        'ECE':
+
+            float(
+                bins['ECE_Contribution'].sum()
+            ),
+
+        'MCE':
+
+            float(
+                nonempty['Absolute_Gap'].max()
+            ),
+
+        'Nonempty_Bins':
+            len(nonempty),
+
+        'Sparse_Bins':
+
+            int(
+                bins['Sparse_Bin'].sum()
+            )
+
+    }, bins
+
+
+# ============================================================
+# 14. COMPLETE PERFORMANCE METRICS
+# ============================================================
+
+def calculate_metrics(
+
+    y,
+
+    p,
+
+    w,
+
+    reference_prevalence
+):
+
+    y = validate_binary(y)
+    p = validate_probability(p)
+    w = validate_weights(w)
+
+    prevalence = weighted_mean(y, w)
+
+    mean_prediction = weighted_mean(p, w)
+
+    auroc = float(
+
+        roc_auc_score(
+            y,
+            p,
+            sample_weight=w
+        )
+    )
+
+    auprc = float(
+
+        average_precision_score(
+            y,
+            p,
+            sample_weight=w
+        )
+    )
+
+    brier = float(
+
+        brier_score_loss(
+            y,
+            p,
+            sample_weight=w
+        )
+    )
+
+    reference_probability = np.full(
+
+        len(y),
+
+        reference_prevalence
+    )
+
+    reference_brier = float(
+
+        brier_score_loss(
+
+            y,
+
+            reference_probability,
+
+            sample_weight=w
+        )
+    )
+
+    brier_skill = (
+
+        1 - brier / reference_brier
+
+        if reference_brier > 0
+
+        else np.nan
+    )
+
+    climatology_brier = (
+
+        prevalence * (1 - prevalence)
+    )
+
+    climatology_skill = (
+
+        1 - brier / climatology_brier
+
+        if climatology_brier > 0
+
+        else np.nan
+    )
+
+    p_clipped = np.clip(
+
+        p,
+
+        EPSILON,
+
+        1 - EPSILON
+    )
+
+    calibration = calibration_parameters(
+
+        y,
+
+        p,
+
+        w
+    )
+
+    reliability, bins = (
+
+        reliability_statistics(
+
+            y,
+
+            p,
+
+            w,
+
+            n_bins=PRIMARY_BINS
+        )
+    )
+
+    metrics = {
+
+        'N':
+            len(y),
+
+        'Positive_N':
+            int(y.sum()),
+
+        'Negative_N':
+            int((y == 0).sum()),
+
+        'Sum_Weights':
+            float(w.sum()),
+
+        'Kish_ESS':
+            kish_ess(w),
+
+        'Observed_Prevalence':
+            prevalence,
+
+        'Mean_Predicted_Probability':
+            mean_prediction,
+
+        'AUROC':
+            auroc,
+
+        'AUPRC':
+            auprc,
+
+        'AUPRC_Baseline':
+            prevalence,
+
+        'AUPRC_Lift':
+            safe_ratio(auprc, prevalence),
+
+        'Brier_Score':
+            brier,
+
+        'Reference_Prevalence':
+            reference_prevalence,
+
+        'Reference_Brier_Score':
+            reference_brier,
+
+        'Brier_Skill_Score':
+            brier_skill,
+
+        'Climatology_Brier_Score':
+            climatology_brier,
+
+        'Climatology_Brier_Skill':
+            climatology_skill,
+
+        'Log_Loss':
+
+            float(
+
+                log_loss(
+
+                    y,
+
+                    p_clipped,
+
+                    sample_weight=w,
+
+                    labels=[0, 1]
+                )
+            ),
+
+        'Observed_Expected_Ratio':
+
+            safe_ratio(
+                prevalence,
+                mean_prediction
+            ),
+
+        'Mean_Prediction_Bias':
+
+            mean_prediction - prevalence,
+
+        'Absolute_Mean_Prediction_Bias':
+
+            abs(
+                mean_prediction - prevalence
+            ),
+
+        'Probability_Clipping_N':
+
+            int(
+
+                (
+
+                    (p < EPSILON)
+
+                    | (p > 1 - EPSILON)
+
+                ).sum()
+            )
+    }
+
+    metrics.update(calibration)
+    metrics.update(reliability)
+
+    return metrics, bins
+
+
+# ============================================================
+# 15. METRIC UNIT TESTS
+# ============================================================
+
+test_y = np.array([
+    0, 0, 1, 1
+])
+
+test_p = np.array([
+    0.1, 0.2, 0.8, 0.9
+])
+
+test_w = np.ones(4)
+
+test_metrics, test_bins = calculate_metrics(
+
+    test_y,
+
+    test_p,
+
+    test_w,
+
+    reference_prevalence=0.5
+)
+
+assert np.isclose(
+    test_metrics['AUROC'], 1.0
+)
+
+assert np.isclose(
+    test_metrics['AUPRC'], 1.0
+)
+
+assert np.isclose(
+    test_metrics['Brier_Score'], 0.025
+)
+
+assert np.isclose(
+    test_metrics['Brier_Skill_Score'], 0.9
+)
+
+assert np.isclose(
+    test_metrics['Observed_Expected_Ratio'], 1.0
+)
+
+assert np.isclose(
+    test_metrics['ECE'], 0.15
+)
+
+assert np.isclose(
+    test_metrics['MCE'], 0.20
+)
+
+assert test_bins['N'].sum() == 4
+
+scaled_metrics, _ = calculate_metrics(
+
+    test_y,
+
+    test_p,
+
+    test_w * 100,
+
+    reference_prevalence=0.5
+)
+
+for metric in [
+
+    'AUROC',
+
+    'AUPRC',
+
+    'Brier_Score',
+
+    'Log_Loss',
+
+    'ECE',
+
+    'MCE',
+
+    'Kish_ESS'
+]:
+
+    assert np.isclose(
+
+        test_metrics[metric],
+
+        scaled_metrics[metric]
+    )
+
+boundary_y = np.array([
+    0, 1, 0, 1
+])
+
+boundary_p = np.array([
+    0.0, 1.0, 0.0, 1.0
+])
+
+boundary_metrics, boundary_bins = (
+
+    calculate_metrics(
+
+        boundary_y,
+
+        boundary_p,
+
+        np.ones(4),
+
+        reference_prevalence=0.5
+    )
+)
+
+assert boundary_metrics['Brier_Score'] == 0
+
+assert boundary_metrics['ECE'] == 0
+
+assert np.isfinite(
+    boundary_metrics['Log_Loss']
+)
+
+assert boundary_bins['N'].sum() == 4
+
+print('[OK] Metric unit tests passed.')
+
+# ============================================================
+# 16. COMPUTE ALL PERFORMANCE CONFIGURATIONS
+# ============================================================
+
+performance_records = []
+reliability_records = []
+bin_sensitivity_records = []
+roc_records = []
+pr_records = []
+domain_records = []
+
+for cycle, data in DATASETS.items():
+
+    print('\n' + '=' * 70)
+    print('EVALUATING:', cycle)
+    print('=' * 70)
+
+    for model_id in MODEL_IDS:
+
+        for scenario in SCENARIOS:
+
+            for evaluation in EVALUATIONS:
+
+                y, p, w, ids, weight_name = (
+
+                    get_evaluation_data(
+
+                        data,
+
+                        cycle,
+
+                        model_id,
+
+                        scenario,
+
+                        evaluation
+                    )
+                )
+
+                metadata = {
+
+                    'Cycle':
+                        cycle,
+
+                    'Model_ID':
+                        model_id,
+
+                    'Model_Label':
+                        MODEL_LABELS[model_id],
+
+                    'Probability_Scenario':
+                        scenario,
+
+                    'Evaluation':
+                        evaluation,
+
+                    'Applicable_Weight':
+                        weight_name,
+
+                    'Primary_Model':
+
+                        model_id in PRIMARY_MODELS,
+
+                    'Primary_Probability_Scenario':
+
+                        scenario == PRIMARY_SCENARIO
+                }
+
+                metrics, bins = (
+
+                    calculate_metrics(
+
+                        y,
+
+                        p,
+
+                        w,
+
+                        REFERENCE_PREVALENCE[
+                            evaluation
+                        ]
+                    )
+                )
+
+                performance_records.append({
+
+                    **metadata,
+
+                    **metrics
+                })
+
+                for key, value in metadata.items():
+
+                    bins[key] = value
+
+                reliability_records.append(
+                    bins
+                )
+
+                # ECE sensitivity analysis
+
+                for n_bins in SENSITIVITY_BINS:
+
+                    sensitivity, _ = (
+
+                        reliability_statistics(
+
+                            y,
+
+                            p,
+
+                            w,
+
+                            n_bins=n_bins
+                        )
+                    )
+
+                    bin_sensitivity_records.append({
+
+                        **metadata,
+
+                        'Requested_Bins':
+                            n_bins,
+
+                        **sensitivity
+                    })
+
+                # ROC curve
+
+                fpr, tpr, thresholds = roc_curve(
+
+                    y,
+
+                    p,
+
+                    sample_weight=w,
+
+                    drop_intermediate=False
+                )
+
+                roc_data = pd.DataFrame({
+
+                    'FPR': fpr,
+
+                    'TPR': tpr,
+
+                    'Threshold': thresholds
+                })
+
+                for key, value in metadata.items():
+
+                    roc_data[key] = value
+
+                roc_records.append(
+                    roc_data
+                )
+
+                # Precision-recall curve
+
+                precision, recall, thresholds = (
+
+                    precision_recall_curve(
+
+                        y,
+
+                        p,
+
+                        sample_weight=w
+                    )
+                )
+
+                pr_data = pd.DataFrame({
+
+                    'Precision':
+                        precision,
+
+                    'Recall':
+                        recall,
+
+                    'Threshold':
+
+                        np.append(
+                            thresholds,
+                            np.nan
+                        )
+                })
+
+                for key, value in metadata.items():
+
+                    pr_data[key] = value
+
+                pr_records.append(
+                    pr_data
+                )
+
+                # Evaluation domain audit
+
+                domain_records.append({
+
+                    **metadata,
+
+                    'Eligible_N':
+                        len(ids),
+
+                    'Unique_ID_N':
+                        len(np.unique(ids)),
+
+                    'Positive_N':
+                        int(y.sum()),
+
+                    'Negative_N':
+                        int((y == 0).sum()),
+
+                    'Kish_ESS':
+                        kish_ess(w),
+
+                    'All_Weights_Positive':
+
+                        bool((w > 0).all()),
+
+                    'Participant_ID_SHA256':
+
+                        hashlib.sha256(
+
+                            np.sort(ids)
+
+                            .astype(np.int64)
+
+                            .tobytes()
+
+                        ).hexdigest()
+                })
+
+                print(
+
+                    f'{model_id} | '
+
+                    f'{scenario} | '
+
+                    f'{evaluation} | '
+
+                    f'N={len(y):,} | '
+
+                    f'AUROC={metrics["AUROC"]:.4f} | '
+
+                    f'AP={metrics["AUPRC"]:.4f} | '
+
+                    f'Brier={metrics["Brier_Score"]:.4f}'
+                )
+
+performance_df = pd.DataFrame(
+    performance_records
+)
+
+reliability_df = pd.concat(
+    reliability_records,
+    ignore_index=True
+)
+
+bin_sensitivity_df = pd.DataFrame(
+    bin_sensitivity_records
+)
+
+roc_df = pd.concat(
+    roc_records,
+    ignore_index=True
+)
+
+pr_df = pd.concat(
+    pr_records,
+    ignore_index=True
+)
+
+domain_df = pd.DataFrame(
+    domain_records
+)
+
+assert len(performance_df) == 90
+
+assert len(bin_sensitivity_df) == 360
+
+assert not performance_df.duplicated(
+
+    subset=[
+
+        'Cycle',
+
+        'Model_ID',
+
+        'Probability_Scenario',
+
+        'Evaluation'
+    ]
+).any()
+
+print('[OK] All 90 configurations evaluated.')
+
+# ============================================================
+# 17. RESULT SELECTION FUNCTIONS
+# ============================================================
+
+def select_results(
+
+    frame,
+
+    cycle=None,
+
+    model_id=None,
+
+    scenario=None,
+
+    evaluation=None
+):
+
+    mask = pd.Series(
+        True,
+        index=frame.index
+    )
+
+    conditions = {
+
+        'Cycle': cycle,
+
+        'Model_ID': model_id,
+
+        'Probability_Scenario': scenario,
+
+        'Evaluation': evaluation
+    }
+
+    for column, value in conditions.items():
+
+        if value is not None:
+
+            mask &= frame[column].eq(value)
+
+    return frame.loc[mask].copy()
+
+
+def get_result(
+
+    cycle,
+
+    model_id,
+
+    scenario,
+
+    evaluation
+):
+
+    result = select_results(
+
+        performance_df,
+
+        cycle,
+
+        model_id,
+
+        scenario,
+
+        evaluation
+    )
+
+    assert len(result) == 1
+
+    return result.iloc[0]
+
+
+temporal_results = select_results(
+
+    performance_df,
+
+    cycle='2021-2023'
+)
+
+historical_results = select_results(
+
+    performance_df,
+
+    cycle='2017-2020'
+)
+
+primary_df = performance_df.loc[
+
+    performance_df['Model_ID'].isin(
+        PRIMARY_MODELS
+    )
+
+    & performance_df[
+        'Probability_Scenario'
+    ].eq(PRIMARY_SCENARIO)
+
+].copy()
+
+primary_temporal_df = select_results(
+
+    primary_df,
+
+    cycle='2021-2023'
+)
+
+primary_common_df = select_results(
+
+    primary_temporal_df,
+
+    evaluation='Common_Domain_Weighted'
+)
+
+DISPLAY_METRICS = [
+
+    'Cycle',
+
+    'Model_ID',
+
+    'Evaluation',
+
+    'N',
+
+    'Observed_Prevalence',
+
+    'AUROC',
+
+    'AUPRC',
+
+    'Brier_Score',
+
+    'Brier_Skill_Score',
+
+    'Log_Loss',
+
+    'Calibration_Intercept',
+
+    'Calibration_Slope',
+
+    'ECE',
+
+    'Observed_Expected_Ratio'
+]
+
+print('\nPRIMARY TEMPORAL RESULTS')
+
+display(
+
+    primary_temporal_df[
+        DISPLAY_METRICS
+    ].round(6)
+)
+
+# ============================================================
+# 18. TEMPORAL PERFORMANCE DRIFT
+# ============================================================
+
+DRIFT_METRICS = [
+
+    'Observed_Prevalence',
+
+    'Mean_Predicted_Probability',
+
+    'AUROC',
+
+    'AUPRC',
+
+    'AUPRC_Lift',
+
+    'Brier_Score',
+
+    'Brier_Skill_Score',
+
+    'Log_Loss',
+
+    'Calibration_Intercept',
+
+    'Calibration_Slope',
+
+    'ECE',
+
+    'MCE',
+
+    'Observed_Expected_Ratio',
+
+    'Mean_Prediction_Bias',
+
+    'Absolute_Mean_Prediction_Bias'
+]
+
+HIGHER_IS_BETTER = {
+
+    'AUROC',
+
+    'AUPRC',
+
+    'AUPRC_Lift',
+
+    'Brier_Skill_Score'
+}
+
+LOWER_IS_BETTER = {
+
+    'Brier_Score',
+
+    'Log_Loss',
+
+    'ECE',
+
+    'MCE',
+
+    'Absolute_Mean_Prediction_Bias'
+}
+
+TARGET_METRICS = {
+
+    'Calibration_Intercept': 0.0,
+
+    'Calibration_Slope': 1.0,
+
+    'Observed_Expected_Ratio': 1.0,
+
+    'Mean_Prediction_Bias': 0.0
+}
+
+drift_records = []
+
+for model_id in MODEL_IDS:
+
+    for scenario in SCENARIOS:
+
+        for evaluation in EVALUATIONS:
+
+            old_row = get_result(
+
+                '2017-2020',
+
+                model_id,
+
+                scenario,
+
+                evaluation
+            )
+
+            new_row = get_result(
+
+                '2021-2023',
+
+                model_id,
+
+                scenario,
+
+                evaluation
+            )
+
+            for metric in DRIFT_METRICS:
+
+                old = float(old_row[metric])
+
+                new = float(new_row[metric])
+
+                change = new - old
+
+                if (
+
+                    metric in HIGHER_IS_BETTER
+
+                    or metric in LOWER_IS_BETTER
+
+                ) and old > 1e-12:
+
+                    relative_change = (
+
+                        100 * change / old
+                    )
+
+                else:
+
+                    relative_change = np.nan
+
+                if not np.isfinite(
+                    [old, new]
+                ).all():
+
+                    direction = 'Not_Estimable'
+
+                elif metric in HIGHER_IS_BETTER:
+
+                    direction = (
+
+                        'Improved'
+
+                        if change > 1e-10
+
+                        else 'Worsened'
+
+                        if change < -1e-10
+
+                        else 'Unchanged'
+                    )
+
+                elif metric in LOWER_IS_BETTER:
+
+                    direction = (
+
+                        'Improved'
+
+                        if change < -1e-10
+
+                        else 'Worsened'
+
+                        if change > 1e-10
+
+                        else 'Unchanged'
+                    )
+
+                elif metric in TARGET_METRICS:
+
+                    target = TARGET_METRICS[
+                        metric
+                    ]
+
+                    distance_change = (
+
+                        abs(new - target)
+
+                        - abs(old - target)
+                    )
+
+                    direction = (
+
+                        'Closer_To_Target'
+
+                        if distance_change < -1e-10
+
+                        else 'Further_From_Target'
+
+                        if distance_change > 1e-10
+
+                        else 'Unchanged'
+                    )
+
+                else:
+
+                    direction = (
+                        'Descriptive_Change'
+                    )
+
+                drift_records.append({
+
+                    'Model_ID':
+                        model_id,
+
+                    'Probability_Scenario':
+                        scenario,
+
+                    'Evaluation':
+                        evaluation,
+
+                    'Metric':
+                        metric,
+
+                    'Historical_Value':
+                        old,
+
+                    'Temporal_Value':
+                        new,
+
+                    'Absolute_Change':
+                        change,
+
+                    'Relative_Change_Percent':
+                        relative_change,
+
+                    'Direction':
+                        direction,
+
+                    'Historical_N':
+                        int(old_row['N']),
+
+                    'Temporal_N':
+                        int(new_row['N']),
+
+                    'Statistical_Test_Performed':
+                        False
+                })
+
+drift_df = pd.DataFrame(
+    drift_records
+)
+
+primary_drift_df = drift_df.loc[
+
+    drift_df['Model_ID'].isin(
+        PRIMARY_MODELS
+    )
+
+    & drift_df[
+        'Probability_Scenario'
+    ].eq(PRIMARY_SCENARIO)
+
+].copy()
+
+# ============================================================
+# 19. CALIBRATION BEFORE AND AFTER
+# ============================================================
+
+CALIBRATION_COMPARISON_METRICS = [
+
+    'AUROC',
+
+    'AUPRC',
+
+    'Brier_Score',
+
+    'Brier_Skill_Score',
+
+    'Log_Loss',
+
+    'ECE',
+
+    'MCE',
+
+    'Calibration_Intercept',
+
+    'Calibration_Slope',
+
+    'Observed_Expected_Ratio',
+
+    'Absolute_Mean_Prediction_Bias'
+]
+
+calibration_comparison_records = []
+
+for cycle in DATASETS:
+
+    for model_id in MODEL_IDS:
+
+        for evaluation in EVALUATIONS:
+
+            raw = get_result(
+
+                cycle,
+
+                model_id,
+
+                'Original',
+
+                evaluation
+            )
+
+            for scenario in [
+
+                'Unweighted_Calibration',
+
+                'Weighted_Calibration'
+            ]:
+
+                calibrated = get_result(
+
+                    cycle,
+
+                    model_id,
+
+                    scenario,
+
+                    evaluation
+                )
+
+                for metric in (
+                    CALIBRATION_COMPARISON_METRICS
+                ):
+
+                    before = float(
+                        raw[metric]
+                    )
+
+                    after = float(
+                        calibrated[metric]
+                    )
+
+                    calibration_comparison_records.append({
+
+                        'Cycle':
+                            cycle,
+
+                        'Model_ID':
+                            model_id,
+
+                        'Evaluation':
+                            evaluation,
+
+                        'Calibration_Scenario':
+                            scenario,
+
+                        'Metric':
+                            metric,
+
+                        'Before':
+                            before,
+
+                        'After':
+                            after,
+
+                        'Change_After_Minus_Before':
+
+                            after - before
+                    })
+
+calibration_comparison_df = pd.DataFrame(
+
+    calibration_comparison_records
+)
+
+# ============================================================
+# 20. PRIMARY PAIRED COMPARISON: M4 VS M2
+# ============================================================
+
+comparison_records = []
+
+for cycle, data in DATASETS.items():
+
+    for evaluation in EVALUATIONS:
+
+        for scenario in SCENARIOS:
+
+            y2, p2, w2, ids2, _ = (
+
+                get_evaluation_data(
+
+                    data,
+
+                    cycle,
+
+                    'M2',
+
+                    scenario,
+
+                    evaluation
+                )
+            )
+
+            y4, p4, w4, ids4, _ = (
+
+                get_evaluation_data(
+
+                    data,
+
+                    cycle,
+
+                    'M4',
+
+                    scenario,
+
+                    evaluation
+                )
+            )
+
+            assert np.array_equal(ids2, ids4)
+            assert np.array_equal(y2, y4)
+            assert np.array_equal(w2, w4)
+
+            m2 = get_result(
+
+                cycle,
+
+                'M2',
+
+                scenario,
+
+                evaluation
+            )
+
+            m4 = get_result(
+
+                cycle,
+
+                'M4',
+
+                scenario,
+
+                evaluation
+            )
+
+            for metric in [
+
+                'AUROC',
+
+                'AUPRC',
+
+                'Brier_Score',
+
+                'Brier_Skill_Score',
+
+                'Log_Loss',
+
+                'ECE',
+
+                'Calibration_Intercept',
+
+                'Calibration_Slope'
+            ]:
+
+                value2 = float(m2[metric])
+                value4 = float(m4[metric])
+
+                primary_endpoint = (
+
+                    cycle == '2021-2023'
+
+                    and evaluation
+                    == 'Common_Domain_Weighted'
+
+                    and scenario
+                    == PRIMARY_SCENARIO
+
+                    and metric in [
+
+                        'AUROC',
+
+                        'Brier_Score'
+                    ]
+                )
+
+                comparison_records.append({
+
+                    'Cycle':
+                        cycle,
+
+                    'Evaluation':
+                        evaluation,
+
+                    'Probability_Scenario':
+                        scenario,
+
+                    'Metric':
+                        metric,
+
+                    'M2_Value':
+                        value2,
+
+                    'M4_Value':
+                        value4,
+
+                    'M4_Minus_M2':
+
+                        value4 - value2,
+
+                    'Paired_N':
+                        len(ids2),
+
+                    'Identical_Participants':
+                        True,
+
+                    'Identical_Weights':
+                        True,
+
+                    'Primary_Endpoint':
+                        primary_endpoint,
+
+                    'Inference_Performed':
+                        False
+                })
+
+comparison_df = pd.DataFrame(
+    comparison_records
+)
+
+primary_comparison_df = comparison_df.loc[
+
+    comparison_df['Cycle'].eq(
+        '2021-2023'
+    )
+
+    & comparison_df['Evaluation'].eq(
+        'Common_Domain_Weighted'
+    )
+
+    & comparison_df[
+        'Probability_Scenario'
+    ].eq(PRIMARY_SCENARIO)
+
+].copy()
+
+print('\nPRIMARY PAIRED COMPARISON')
+
+display(
+    primary_comparison_df.round(6)
+)
+
+# ============================================================
+# 21. FULL VS SHIFT-REDUCED MODEL
+# ============================================================
+
+shift_comparison_records = []
+
+for cycle in DATASETS:
+
+    for evaluation in EVALUATIONS:
+
+        for scenario in SCENARIOS:
+
+            m3 = get_result(
+
+                cycle,
+
+                'M3',
+
+                scenario,
+
+                evaluation
+            )
+
+            m4 = get_result(
+
+                cycle,
+
+                'M4',
+
+                scenario,
+
+                evaluation
+            )
+
+            for metric in [
+
+                'AUROC',
+
+                'AUPRC',
+
+                'Brier_Score',
+
+                'Log_Loss',
+
+                'ECE'
+            ]:
+
+                shift_comparison_records.append({
+
+                    'Cycle':
+                        cycle,
+
+                    'Evaluation':
+                        evaluation,
+
+                    'Probability_Scenario':
+                        scenario,
+
+                    'Metric':
+                        metric,
+
+                    'M3_Full_XGBoost':
+                        float(m3[metric]),
+
+                    'M4_Reduced_LightGBM':
+                        float(m4[metric]),
+
+                    'M4_Minus_M3':
+
+                        float(
+                            m4[metric] - m3[metric]
+                        ),
+
+                    'Algorithm_Identical':
+                        False,
+
+                    'Causal_Attribution_Allowed':
+                        False
+                })
+
+shift_comparison_df = pd.DataFrame(
+
+    shift_comparison_records
+)
+
+# ============================================================
+# 22. PREVALENCE AND PREDICTION BIAS
+# ============================================================
+
+prevalence_df = performance_df[[
+
+    'Cycle',
+
+    'Model_ID',
+
+    'Probability_Scenario',
+
+    'Evaluation',
+
+    'N',
+
+    'Positive_N',
+
+    'Negative_N',
+
+    'Kish_ESS',
+
+    'Observed_Prevalence',
+
+    'Mean_Predicted_Probability',
+
+    'Observed_Expected_Ratio',
+
+    'Mean_Prediction_Bias'
+
+]].copy()
+
+cohort_records = []
+
+for cycle, data in DATASETS.items():
+
+    for evaluation in EVALUATIONS:
+
+        for model_id in MODEL_IDS:
+
+            y, p, w, ids, weight_name = (
+
+                get_evaluation_data(
+
+                    data,
+
+                    cycle,
+
+                    model_id,
+
+                    PRIMARY_SCENARIO,
+
+                    evaluation
+                )
+            )
+
+            cohort_records.append({
+
+                'Cycle':
+                    cycle,
+
+                'Evaluation':
+                    evaluation,
+
+                'Model_ID':
+                    model_id,
+
+                'Weight':
+                    weight_name,
+
+                'N':
+                    len(y),
+
+                'Positive_N':
+                    int(y.sum()),
+
+                'Negative_N':
+                    int((y == 0).sum()),
+
+                'Unweighted_Prevalence':
+                    float(y.mean()),
+
+                'Evaluation_Prevalence':
+                    weighted_mean(y, w),
+
+                'Kish_ESS':
+                    kish_ess(w)
+            })
+
+cohort_df = pd.DataFrame(
+    cohort_records
+)
+
+print('\nTEMPORAL OUTCOME DISTRIBUTION')
+
+display(
+
+    cohort_df.loc[
+
+        cohort_df['Cycle'].eq('2021-2023')
+
+        & cohort_df['Model_ID'].isin(
+            PRIMARY_MODELS
+        )
+    ].round(6)
+)
+
+# ============================================================
+# 23. HISTORICAL METRIC REPRODUCTION
+# ============================================================
+
+historical_report_path = (
+
+    BASE_DIR
+
+    / '07_Results'
+
+    / 'Calibration_Assessment'
+
+    / '19_Calibration_Assessment.xlsx'
+)
+
+assert historical_report_path.exists()
+
+previous_metrics = pd.read_excel(
+
+    historical_report_path,
+
+    sheet_name='All_Assessment_Results'
+)
+
+# Handle known alternative report schemas.
+
+column_aliases = {
+
+    'Probability_Scenario': [
+
+        'Scenario',
+
+        'Probability_Type',
+
+        'Calibration_Scenario'
+    ],
+
+    'Evaluation': [
+
+        'Evaluation_Strategy',
+
+        'Evaluation_Type'
+    ]
+}
+
+for target, aliases in column_aliases.items():
+
+    if target not in previous_metrics.columns:
+
+        for alias in aliases:
+
+            if alias in previous_metrics.columns:
+
+                previous_metrics = (
+
+                    previous_metrics.rename(
+
+                        columns={
+                            alias: target
+                        }
+                    )
+                )
+
+                break
+
+required_previous_columns = {
+
+    'Model_ID',
+
+    'Probability_Scenario',
+
+    'Evaluation',
+
+    'AUROC',
+
+    'AUPRC',
+
+    'Brier_Score',
+
+    'ECE'
+}
+
+assert required_previous_columns.issubset(
+
+    previous_metrics.columns
+
+), (
+
+    'Unexpected Cell 19 report schema: '
+
+    f'{previous_metrics.columns.tolist()}'
+)
+
+reproduction_records = []
+
+for model_id in MODEL_IDS:
+
+    for scenario in SCENARIOS:
+
+        for evaluation in [
+
+            'Unweighted',
+
+            'Model_Specific_Weighted'
+        ]:
+
+            previous_evaluation = (
+
+                'Unweighted'
+
+                if evaluation == 'Unweighted'
+
+                else 'Survey_Weighted'
+            )
+
+            old = previous_metrics.loc[
+
+                previous_metrics[
+                    'Model_ID'
+                ].eq(model_id)
+
+                & previous_metrics[
+                    'Probability_Scenario'
+                ].eq(scenario)
+
+                & previous_metrics[
+                    'Evaluation'
+                ].eq(previous_evaluation)
+            ]
+
+            assert len(old) == 1, (
+
+                'Cannot identify historical row: '
+
+                f'{model_id}, {scenario}, '
+
+                f'{previous_evaluation}'
+            )
+
+            new = get_result(
+
+                '2017-2020',
+
+                model_id,
+
+                scenario,
+
+                evaluation
+            )
+
+            for metric in [
+
+                'AUROC',
+
+                'AUPRC',
+
+                'Brier_Score',
+
+                'ECE'
+            ]:
+
+                previous_value = float(
+
+                    old.iloc[0][metric]
+                )
+
+                reproduced_value = float(
+
+                    new[metric]
+                )
+
+                error = abs(
+
+                    reproduced_value
+
+                    - previous_value
+                )
+
+                tolerance = 1e-8
+
+                reproduction_records.append({
+
+                    'Model_ID':
+                        model_id,
+
+                    'Probability_Scenario':
+                        scenario,
+
+                    'Evaluation':
+                        evaluation,
+
+                    'Metric':
+                        metric,
+
+                    'Previous_Value':
+                        previous_value,
+
+                    'Reproduced_Value':
+                        reproduced_value,
+
+                    'Absolute_Error':
+                        error,
+
+                    'Tolerance':
+                        tolerance,
+
+                    'Passed':
+
+                        bool(error <= tolerance)
+                })
+
+reproduction_df = pd.DataFrame(
+
+    reproduction_records
+)
+
+assert len(reproduction_df) == 120
+
+# Save diagnostic results before asserting.
+
+reproduction_df.to_csv(
+
+    REPORT_DIR
+    / 'Cell27C_Historical_Reproduction.csv',
+
+    index=False
+)
+
+assert reproduction_df['Passed'].all(), (
+
+    reproduction_df.loc[
+
+        ~reproduction_df['Passed']
+
+    ].to_string(index=False)
+)
+
+print('[OK] Historical reproduction: 120/120.')
+
+# ============================================================
+# 24. PUBLICATION FIGURE SETTINGS
+# ============================================================
+
+plt.rcParams.update({
+
+    'font.family': 'serif',
+
+    'font.serif': [
+
+        'Times New Roman',
+
+        'Liberation Serif',
+
+        'DejaVu Serif'
+    ],
+
+    'font.size': 11,
+
+    'axes.labelsize': 12,
+
+    'axes.titlesize': 13,
+
+    'legend.fontsize': 9,
+
+    'axes.spines.top': False,
+
+    'axes.spines.right': False,
+
+    'pdf.fonttype': 42,
+
+    'ps.fonttype': 42,
+
+    'savefig.dpi': 600
+})
+
+figure_records = []
+
+PLOT_EVALUATION = (
+    'Common_Domain_Weighted'
+)
+
+
+def save_figure(fig, name):
+
+    png_path = FIGURE_DIR / f'{name}.png'
+
+    pdf_path = FIGURE_DIR / f'{name}.pdf'
+
+    fig.savefig(
+
+        png_path,
+
+        dpi=600,
+
+        bbox_inches='tight',
+
+        facecolor='white'
+    )
+
+    fig.savefig(
+
+        pdf_path,
+
+        bbox_inches='tight',
+
+        facecolor='white'
+    )
+
+    figure_records.append({
+
+        'Figure':
+            name,
+
+        'PNG_Path':
+            relative_path(png_path),
+
+        'PDF_Path':
+            relative_path(pdf_path),
+
+        'PNG_SHA256':
+            file_hash(png_path),
+
+        'PDF_SHA256':
+            file_hash(pdf_path)
+    })
+
+    plt.show()
+
+    plt.close(fig)
+
+
+# ============================================================
+# 25. FIGURE 1 — TEMPORAL ROC CURVES
+# ============================================================
+
+fig, ax = plt.subplots(
+    figsize=(7.2, 6.2)
+)
+
+for model_id in MODEL_IDS:
+
+    curve = select_results(
+
+        roc_df,
+
+        '2021-2023',
+
+        model_id,
+
+        PRIMARY_SCENARIO,
+
+        PLOT_EVALUATION
+    )
+
+    row = get_result(
+
+        '2021-2023',
+
+        model_id,
+
+        PRIMARY_SCENARIO,
+
+        PLOT_EVALUATION
+    )
+
+    ax.plot(
+
+        curve['FPR'],
+
+        curve['TPR'],
+
+        color=MODEL_COLORS[model_id],
+
+        linewidth=2,
+
+        label=(
+
+            f'{model_id}: '
+
+            f'{MODEL_LABELS[model_id]} '
+
+            f'({row["AUROC"]:.3f})'
+        )
+    )
+
+ax.plot(
+
+    [0, 1],
+
+    [0, 1],
+
+    linestyle='--',
+
+    color='black',
+
+    linewidth=1
+)
+
+ax.set(
+
+    xlabel='False Positive Rate',
+
+    ylabel='True Positive Rate',
+
+    xlim=(0, 1),
+
+    ylim=(0, 1.02),
+
+    title='Temporal ROC Curves: NHANES 2021-2023'
+)
+
+ax.legend(
+    loc='lower right',
+    frameon=False
+)
+
+ax.grid(alpha=0.15)
+
+save_figure(
+
+    fig,
+
+    'Figure_27C_01_Temporal_ROC'
+)
+
+# ============================================================
+# 26. FIGURE 2 — PRECISION-RECALL CURVES
+# ============================================================
+
+fig, ax = plt.subplots(
+    figsize=(7.2, 6.2)
+)
+
+for model_id in MODEL_IDS:
+
+    curve = select_results(
+
+        pr_df,
+
+        '2021-2023',
+
+        model_id,
+
+        PRIMARY_SCENARIO,
+
+        PLOT_EVALUATION
+    )
+
+    row = get_result(
+
+        '2021-2023',
+
+        model_id,
+
+        PRIMARY_SCENARIO,
+
+        PLOT_EVALUATION
+    )
+
+    ax.step(
+
+        curve['Recall'],
+
+        curve['Precision'],
+
+        where='post',
+
+        color=MODEL_COLORS[model_id],
+
+        linewidth=2,
+
+        label=(
+
+            f'{model_id}: '
+
+            f'{MODEL_LABELS[model_id]} '
+
+            f'(AP={row["AUPRC"]:.3f})'
+        )
+    )
+
+baseline = float(
+
+    primary_common_df.iloc[0][
+        'Observed_Prevalence'
+    ]
+)
+
+ax.axhline(
+
+    baseline,
+
+    linestyle='--',
+
+    color='black',
+
+    linewidth=1,
+
+    label=f'Prevalence = {baseline:.3f}'
+)
+
+ax.set(
+
+    xlabel='Recall',
+
+    ylabel='Precision',
+
+    xlim=(0, 1),
+
+    ylim=(0, 1.02),
+
+    title='Temporal Precision-Recall Curves'
+)
+
+ax.legend(
+    loc='best',
+    frameon=False
+)
+
+ax.grid(alpha=0.15)
+
+save_figure(
+
+    fig,
+
+    'Figure_27C_02_Temporal_PR'
+)
+
+# ============================================================
+# 27. FIGURES 3-4 — CALIBRATION DRIFT
+# ============================================================
+
+for model_id in PRIMARY_MODELS:
+
+    fig, ax = plt.subplots(
+        figsize=(7.0, 6.2)
+    )
+
+    ax.plot(
+
+        [0, 1],
+
+        [0, 1],
+
+        color='black',
+
+        linestyle='--',
+
+        linewidth=1,
+
+        label='Perfect calibration'
+    )
+
+    for cycle, marker, linestyle in [
+
+        ('2017-2020', 'o', '--'),
+
+        ('2021-2023', 's', '-')
+    ]:
+
+        bins = select_results(
+
+            reliability_df,
+
+            cycle,
+
+            model_id,
+
+            PRIMARY_SCENARIO,
+
+            PLOT_EVALUATION
+        )
+
+        bins = bins.loc[
+
+            bins['N'].gt(0)
+
+        ].sort_values('Bin')
+
+        row = get_result(
+
+            cycle,
+
+            model_id,
+
+            PRIMARY_SCENARIO,
+
+            PLOT_EVALUATION
+        )
+
+        ax.plot(
+
+            bins['Mean_Predicted'],
+
+            bins['Observed_Frequency'],
+
+            marker=marker,
+
+            linestyle=linestyle,
+
+            linewidth=1.6,
+
+            markersize=5,
+
+            label=(
+
+                f'{cycle} '
+
+                f'(ECE={row["ECE"]:.3f})'
+            )
+        )
+
+        sparse = bins.loc[
+            bins['Sparse_Bin']
+        ]
+
+        ax.scatter(
+
+            sparse['Mean_Predicted'],
+
+            sparse['Observed_Frequency'],
+
+            s=100,
+
+            facecolors='none',
+
+            edgecolors='black',
+
+            linewidths=1
+        )
+
+    ax.set(
+
+        xlabel='Mean Predicted Probability',
+
+        ylabel='Observed Event Frequency',
+
+        xlim=(0, 1),
+
+        ylim=(0, 1.02),
+
+        title=f'{model_id}: Calibration Across Cycles'
+    )
+
+    ax.legend(
+        loc='upper left',
+        frameon=False
+    )
+
+    ax.grid(alpha=0.15)
+
+    fig.text(
+
+        0.5,
+
+        -0.02,
+
+        'Open circles identify sparse bins.',
+
+        ha='center',
+
+        fontsize=9
+    )
+
+    save_figure(
+
+        fig,
+
+        f'Figure_27C_Calibration_Drift_{model_id}'
+    )
+
+# ============================================================
+# 28. FIGURES 5-6 — CALIBRATION STRATEGIES
+# ============================================================
+
+scenario_styles = {
+
+    'Original':
+        ('o', '--'),
+
+    'Unweighted_Calibration':
+        ('s', '-'),
+
+    'Weighted_Calibration':
+        ('^', '-.')
+}
+
+for model_id in PRIMARY_MODELS:
+
+    fig, ax = plt.subplots(
+        figsize=(7.0, 6.2)
+    )
+
+    ax.plot(
+
+        [0, 1],
+
+        [0, 1],
+
+        color='black',
+
+        linestyle='--',
+
+        linewidth=1,
+
+        label='Perfect calibration'
+    )
+
+    for scenario in SCENARIOS:
+
+        marker, linestyle = (
+            scenario_styles[scenario]
+        )
+
+        bins = select_results(
+
+            reliability_df,
+
+            '2021-2023',
+
+            model_id,
+
+            scenario,
+
+            PLOT_EVALUATION
+        )
+
+        bins = bins.loc[
+
+            bins['N'].gt(0)
+
+        ].sort_values('Bin')
+
+        ax.plot(
+
+            bins['Mean_Predicted'],
+
+            bins['Observed_Frequency'],
+
+            marker=marker,
+
+            linestyle=linestyle,
+
+            linewidth=1.6,
+
+            markersize=5,
+
+            label=scenario.replace('_', ' ')
+        )
+
+    ax.set(
+
+        xlabel='Mean Predicted Probability',
+
+        ylabel='Observed Event Frequency',
+
+        xlim=(0, 1),
+
+        ylim=(0, 1.02),
+
+        title=f'{model_id}: Temporal Calibration'
+    )
+
+    ax.legend(
+        loc='upper left',
+        frameon=False
+    )
+
+    ax.grid(alpha=0.15)
+
+    save_figure(
+
+        fig,
+
+        f'Figure_27C_Calibration_Strategy_{model_id}'
+    )
+
+# ============================================================
+# 29. FIGURES 7-10 — PERFORMANCE ACROSS CYCLES
+# ============================================================
+
+for metric, label in [
+
+    ('AUROC', 'AUROC'),
+
+    ('AUPRC', 'Average Precision'),
+
+    ('Brier_Score', 'Brier Score'),
+
+    ('ECE', 'Expected Calibration Error')
+]:
+
+    fig, ax = plt.subplots(
+        figsize=(8.2, 5.2)
+    )
+
+    x = np.arange(
+        len(MODEL_IDS)
+    )
+
+    width = 0.36
+
+    for cycle, offset, color in [
+
+        (
+            '2017-2020',
+            -width / 2,
+            '#8DA0CB'
+        ),
+
+        (
+            '2021-2023',
+            width / 2,
+            '#66C2A5'
+        )
+    ]:
+
+        subset = select_results(
+
+            performance_df,
+
+            cycle=cycle,
+
+            scenario=PRIMARY_SCENARIO,
+
+            evaluation=PLOT_EVALUATION
+
+        ).set_index('Model_ID')
+
+        values = subset.loc[
+
+            MODEL_IDS,
+
+            metric
+
+        ].to_numpy(dtype=float)
+
+        bars = ax.bar(
+
+            x + offset,
+
+            values,
+
+            width,
+
+            label=cycle,
+
+            color=color,
+
+            edgecolor='black',
+
+            linewidth=0.4
+        )
+
+        ax.bar_label(
+
+            bars,
+
+            fmt='%.3f',
+
+            fontsize=8,
+
+            padding=3
+        )
+
+    ax.set_xticks(
+        x,
+        MODEL_IDS
+    )
+
+    ax.set_ylabel(label)
+
+    ax.set_xlabel('Frozen Model')
+
+    ax.set_title(
+
+        f'Temporal Generalizability: {label}'
+    )
+
+    ax.set_ylim(bottom=0)
+
+    ax.margins(y=0.15)
+
+    ax.legend(frameon=False)
+
+    ax.grid(
+        axis='y',
+        alpha=0.15
+    )
+
+    save_figure(
+
+        fig,
+
+        f'Figure_27C_Drift_{metric}'
+    )
+
+# ============================================================
+# 30. FIGURE 11 — CALIBRATION DRIFT MAP
+# ============================================================
+
+fig, ax = plt.subplots(
+    figsize=(7.5, 6.0)
+)
+
+for model_id in MODEL_IDS:
+
+    old = get_result(
+
+        '2017-2020',
+
+        model_id,
+
+        PRIMARY_SCENARIO,
+
+        PLOT_EVALUATION
+    )
+
+    new = get_result(
+
+        '2021-2023',
+
+        model_id,
+
+        PRIMARY_SCENARIO,
+
+        PLOT_EVALUATION
+    )
+
+    old_x = float(
+        old['Calibration_Intercept']
+    )
+
+    old_y = float(
+        old['Calibration_Slope']
+    )
+
+    new_x = float(
+        new['Calibration_Intercept']
+    )
+
+    new_y = float(
+        new['Calibration_Slope']
+    )
+
+    if not np.isfinite(
+
+        [old_x, old_y, new_x, new_y]
+
+    ).all():
+
+        continue
+
+    color = MODEL_COLORS[model_id]
+
+    ax.scatter(
+
+        old_x,
+
+        old_y,
+
+        marker='o',
+
+        facecolors='none',
+
+        edgecolors=color,
+
+        s=65
+    )
+
+    ax.scatter(
+
+        new_x,
+
+        new_y,
+
+        marker='s',
+
+        color=color,
+
+        s=65,
+
+        label=model_id
+    )
+
+    ax.annotate(
+
+        '',
+
+        xy=(new_x, new_y),
+
+        xytext=(old_x, old_y),
+
+        arrowprops={
+
+            'arrowstyle': '->',
+
+            'color': color,
+
+            'lw': 1.4
+        }
+    )
+
+ax.axvline(
+
+    0,
+
+    color='black',
+
+    linestyle='--',
+
+    linewidth=1
+)
+
+ax.axhline(
+
+    1,
+
+    color='black',
+
+    linestyle='--',
+
+    linewidth=1
+)
+
+ax.scatter(
+
+    0,
+
+    1,
+
+    marker='*',
+
+    color='black',
+
+    s=120,
+
+    label='Ideal calibration'
+)
+
+ax.set(
+
+    xlabel='Calibration Intercept',
+
+    ylabel='Calibration Slope',
+
+    title='Temporal Calibration Drift'
+)
+
+ax.legend(frameon=False)
+
+ax.grid(alpha=0.15)
+
+fig.text(
+
+    0.5,
+
+    -0.02,
+
+    'Open circles: 2017-2020; '
+
+    'filled squares: 2021-2023.',
+
+    ha='center',
+
+    fontsize=9
+)
+
+save_figure(
+
+    fig,
+
+    'Figure_27C_Calibration_Drift_Map'
+)
+
+# ============================================================
+# 31. FIGURE 12 — OBSERVED VS PREDICTED RISK
+# ============================================================
+
+fig, ax = plt.subplots(
+    figsize=(8.2, 5.2)
+)
+
+subset = select_results(
+
+    performance_df,
+
+    cycle='2021-2023',
+
+    scenario=PRIMARY_SCENARIO,
+
+    evaluation=PLOT_EVALUATION
+
+).set_index('Model_ID')
+
+x = np.arange(len(MODEL_IDS))
+
+predicted = subset.loc[
+
+    MODEL_IDS,
+
+    'Mean_Predicted_Probability'
+
+].to_numpy(dtype=float)
+
+observed = subset.loc[
+
+    MODEL_IDS,
+
+    'Observed_Prevalence'
+
+].to_numpy(dtype=float)
+
+assert np.allclose(
+    observed,
+    observed[0]
+)
+
+bars = ax.bar(
+
+    x,
+
+    predicted * 100,
+
+    color=[
+
+        MODEL_COLORS[m]
+
+        for m in MODEL_IDS
+    ],
+
+    width=0.55
+)
+
+ax.bar_label(
+
+    bars,
+
+    fmt='%.2f%%',
+
+    padding=3,
+
+    fontsize=9
+)
+
+ax.axhline(
+
+    observed[0] * 100,
+
+    linestyle='--',
+
+    color='black',
+
+    linewidth=1.5,
+
+    label=(
+
+        f'Observed prevalence: '
+
+        f'{observed[0] * 100:.2f}%'
+    )
+)
+
+ax.set_xticks(
+    x,
+    MODEL_IDS
+)
+
+ax.set(
+
+    xlabel='Frozen Model',
+
+    ylabel='Mean Probability (%)',
+
+    title='Observed vs Predicted Temporal Risk'
+)
+
+ax.legend(frameon=False)
+
+ax.margins(y=0.15)
+
+ax.grid(
+    axis='y',
+    alpha=0.15
+)
+
+save_figure(
+
+    fig,
+
+    'Figure_27C_Observed_Predicted_Risk'
+)
+
+figure_df = pd.DataFrame(
+    figure_records
+)
+
+assert len(figure_df) == 12
+
+# ============================================================
+# 32. SAVE PARTICIPANT-LEVEL AND CURVE ARTIFACTS
+# ============================================================
+
+evaluation_data_path = (
+
+    ARTIFACT_DIR
+
+    / 'Cell27C_Temporal_Evaluation_Data.parquet'
+)
+
+roc_path = (
+
+    ARTIFACT_DIR
+
+    / 'Cell27C_ROC_Curves.parquet'
+)
+
+pr_path = (
+
+    ARTIFACT_DIR
+
+    / 'Cell27C_PR_Curves.parquet'
+)
+
+reliability_path = (
+
+    ARTIFACT_DIR
+
+    / 'Cell27C_Reliability_Bins.parquet'
+)
+
+performance_path = (
+
+    ARTIFACT_DIR
+
+    / 'Cell27C_All_Performance.parquet'
+)
+
+save_parquet(
+    temporal,
+    evaluation_data_path
+)
+
+save_parquet(
+    roc_df,
+    roc_path
+)
+
+save_parquet(
+    pr_df,
+    pr_path
+)
+
+save_parquet(
+    reliability_df,
+    reliability_path
+)
+
+save_parquet(
+    performance_df,
+    performance_path
+)
+
+pd.testing.assert_frame_equal(
+
+    temporal,
+
+    pd.read_parquet(
+        evaluation_data_path
+    ),
+
+    check_exact=True
+)
+
+print('[OK] Performance artifacts saved.')
+
+# ============================================================
+# 33. AUTOMATED PERFORMANCE VALIDATION
+# ============================================================
+
+unweighted_temporal = select_results(
+
+    temporal_results,
+
+    evaluation='Unweighted'
+)
+
+common_temporal = select_results(
+
+    temporal_results,
+
+    evaluation='Common_Domain_Weighted'
+)
+
+model_specific_temporal = select_results(
+
+    temporal_results,
+
+    evaluation='Model_Specific_Weighted'
+)
+
+common_domain_audit = domain_df.loc[
+
+    domain_df['Evaluation'].eq(
+        'Common_Domain_Weighted'
+    )
+]
+
+common_domain_integrity = (
+
+    common_domain_audit.groupby(
+
+        [
+            'Cycle',
+            'Probability_Scenario'
+        ]
+
+    )['Participant_ID_SHA256']
+
+    .nunique()
+
+    .eq(1)
+
+    .all()
+)
+
+checks = {
+
+    'Frozen_Protocol_Verified':
+        True,
+
+    'Frozen_Artifacts_Verified':
+
+        integrity_df['Passed'].all(),
+
+    'Temporal_Predictions_Integrity':
+
+        file_hash(predictions_path)
+
+        == checkpoint27b[
+            'Predictions_SHA256'
+        ],
+
+    'All_90_Configurations_Completed':
+
+        len(performance_df) == 90,
+
+    'Temporal_Configurations_Completed':
+
+        len(temporal_results) == 45,
+
+    'Historical_Configurations_Completed':
+
+        len(historical_results) == 45,
+
+    'No_Participant_Overlap':
+
+        set(
+            temporal['Participant_ID']
+        ).isdisjoint(
+            set(historical['Participant_ID'])
+        ),
+
+    'Temporal_Outcome_Verified':
+
+        np.array_equal(
+
+            temporal[
+                'Albuminuria'
+            ].to_numpy(),
+
+            temporal[
+                'UACR'
+            ].ge(30).astype(int).to_numpy()
+        ),
+
+    'Unweighted_Temporal_N_Correct':
+
+        unweighted_temporal[
+            'N'
+        ].eq(EXPECTED_TEMPORAL_N).all(),
+
+    'Common_Weighted_N_Correct':
+
+        common_temporal[
+            'N'
+        ].eq(EXPECTED_COMMON_N).all(),
+
+    'M1_Weighted_N_Correct':
+
+        model_specific_temporal.loc[
+
+            model_specific_temporal[
+                'Model_ID'
+            ].eq('M1'),
+
+            'N'
+
+        ].eq(EXPECTED_TEMPORAL_N).all(),
+
+    'Laboratory_Weighted_N_Correct':
+
+        model_specific_temporal.loc[
+
+            ~model_specific_temporal[
+                'Model_ID'
+            ].eq('M1'),
+
+            'N'
+
+        ].eq(EXPECTED_COMMON_N).all(),
+
+    'Historical_N_Correct':
+
+        historical_results[
+            'N'
+        ].eq(EXPECTED_HISTORICAL_N).all(),
+
+    'AUROC_Valid':
+
+        performance_df[
+            'AUROC'
+        ].between(0, 1).all(),
+
+    'AUPRC_Valid':
+
+        performance_df[
+            'AUPRC'
+        ].between(0, 1).all(),
+
+    'Brier_Score_Valid':
+
+        performance_df[
+            'Brier_Score'
+        ].between(0, 1).all(),
+
+    'Log_Loss_Valid':
+
+        performance_df[
+            'Log_Loss'
+        ].ge(0).all(),
+
+    'ECE_Valid':
+
+        performance_df[
+            'ECE'
+        ].between(0, 1).all(),
+
+    'MCE_Valid':
+
+        performance_df[
+            'MCE'
+        ].between(0, 1).all(),
+
+    'All_Weights_Positive_In_Domains':
+
+        domain_df[
+            'All_Weights_Positive'
+        ].all(),
+
+    'Common_Domain_Identical_Participants':
+
+        common_domain_integrity,
+
+    'Primary_Comparisons_Paired':
+
+        comparison_df[
+            'Identical_Participants'
+        ].all()
+
+        and comparison_df[
+            'Identical_Weights'
+        ].all(),
+
+    'Historical_Metrics_Reproduced':
+
+        reproduction_df[
+            'Passed'
+        ].all(),
+
+    'No_M5_Evaluation':
+
+        not performance_df[
+            'Model_ID'
+        ].eq('M5').any(),
+
+    'All_Figures_Generated':
+
+        len(figure_df) == 12,
+
+    'Calibration_Registry_Hash_Verified':
+
+        file_hash(
+            CALIBRATION_REGISTRY_PATH
+        ) == expected_registry_hash,
+
+    'Reference_Data_Hash_Verified':
+
+        file_hash(
+            REFERENCE_DATA_PATH
+        ) == REFERENCE_DATA_SHA256
+}
+
+validation_df = pd.DataFrame([
+
+    {
+
+        'Check': name,
+
+        'Passed': bool(value)
+    }
+
+    for name, value in checks.items()
+])
+
+all_checks_passed = bool(
+
+    validation_df['Passed'].all()
+)
+
+validation_df.to_csv(
+
+    REPORT_DIR
+    / 'Cell27C_Automated_Validation.csv',
+
+    index=False
+)
+
+assert all_checks_passed, (
+
+    validation_df.loc[
+
+        ~validation_df['Passed']
+
+    ].to_string(index=False)
+)
+
+print(
+
+    '[OK] Automated checks:',
+
+    f'{validation_df.Passed.sum()}/'
+
+    f'{len(validation_df)}'
+)
+
+# ============================================================
+# 34. CALIBRATION ESTIMATION STATUS
+# ============================================================
+
+calibration_status_df = performance_df[[
+
+    'Cycle',
+
+    'Model_ID',
+
+    'Probability_Scenario',
+
+    'Evaluation',
+
+    'Calibration_Intercept',
+
+    'Calibration_Slope',
+
+    'Intercept_Status',
+
+    'Slope_Status',
+
+    'Probability_Clipping_N',
+
+    'Nonempty_Bins',
+
+    'Sparse_Bins'
+
+]].copy()
+
+calibration_status_df[
+    'Review_Required'
+] = (
+
+    ~calibration_status_df[
+        'Intercept_Status'
+    ].eq('Estimated')
+
+    | ~calibration_status_df[
+        'Slope_Status'
+    ].eq('Estimated')
+
+    | ~np.isfinite(
+
+        calibration_status_df[
+            'Calibration_Intercept'
+        ]
+    )
+
+    | ~np.isfinite(
+
+        calibration_status_df[
+            'Calibration_Slope'
+        ]
+    )
+)
+
+calibration_review_required = bool(
+
+    calibration_status_df[
+        'Review_Required'
+    ].any()
+)
+
+# ============================================================
+# 35. FINAL FROZEN ARTIFACT VERIFICATION
+# ============================================================
+
+for record in manifest['Artifacts']:
+
+    assert_hash(
+
+        resolve_path(record['Path']),
+
+        record['SHA256']
+    )
+
+assert_hash(
+
+    protocol_path,
+
+    checkpoint26['Protocol_SHA256']
+)
+
+assert_hash(
+
+    manifest_path,
+
+    checkpoint26['Manifest_SHA256']
+)
+
+for path, expected_hash in source_artifacts:
+
+    assert_hash(
+        path,
+        expected_hash
+    )
+
+# Corrected final verification:
+# use the verified registry hash rather than
+# the missing checkpoint18 calibration data key.
+
+assert_hash(
+
+    CALIBRATION_REGISTRY_PATH,
+
+    expected_registry_hash
+)
+
+assert_hash(
+
+    REFERENCE_DATA_PATH,
+
+    REFERENCE_DATA_SHA256
+)
+
+print('[OK] Frozen artifacts remain unchanged.')
+
+CELL27D_AUTHORIZED = bool(
+
+    all_checks_passed
+
+    and not calibration_review_required
+)
+
+# ============================================================
+# 36. SUMMARY
+# ============================================================
+
+summary_df = pd.DataFrame([
+
+    ('Version', VERSION),
+
+    ('Historical_Cycle', '2017-2020'),
+
+    ('Temporal_Cycle', '2021-2023'),
+
+    ('Historical_Assessment_N',
+
+     len(historical)),
+
+    ('Temporal_Unweighted_N',
+
+     len(temporal)),
+
+    ('Temporal_Positive_N',
+
+     int(temporal['Albuminuria'].sum())),
+
+    ('Temporal_Negative_N',
+
+     int(temporal['Albuminuria'].eq(0).sum())),
+
+    ('Temporal_Unweighted_Prevalence',
+
+     float(temporal['Albuminuria'].mean())),
+
+    ('Temporal_Common_Weighted_N',
+
+     EXPECTED_COMMON_N),
+
+    ('Models_Evaluated',
+
+     len(MODEL_IDS)),
+
+    ('Probability_Scenarios',
+
+     len(SCENARIOS)),
+
+    ('Evaluation_Strategies',
+
+     len(EVALUATIONS)),
+
+    ('Performance_Configurations',
+
+     len(performance_df)),
+
+    ('Temporal_Configurations',
+
+     len(temporal_results)),
+
+    ('Historical_Configurations',
+
+     len(historical_results)),
+
+    ('Historical_Reproduction_Checks',
+
+     len(reproduction_df)),
+
+    ('Historical_Reproduction_Passed',
+
+     int(reproduction_df['Passed'].sum())),
+
+    ('Maximum_Historical_Metric_Error',
+
+     float(reproduction_df['Absolute_Error'].max())),
+
+    ('Frozen_Artifacts_Verified',
+
+     len(integrity_df)),
+
+    ('Publication_Figures',
+
+     len(figure_df)),
+
+    ('Automated_Checks_Passed',
+
+     int(validation_df['Passed'].sum())),
+
+    ('Automated_Checks_Total',
+
+     len(validation_df)),
+
+    ('Calibration_Registry_Verified', True),
+
+    ('Calibration_Reference_Data_Verified', True),
+
+    ('Calibration_Estimation_Review_Required',
+
+     calibration_review_required),
+
+    ('Temporal_Outcomes_Loaded', True),
+
+    ('Predictive_Performance_Evaluated', True),
+
+    ('Independent_Temporal_Performance_Evaluated',
+
+     True),
+
+    ('Base_Models_Retrained', False),
+
+    ('Calibrators_Refitted', False),
+
+    ('Conformal_Thresholds_Refitted', False),
+
+    ('Feature_Selection_Changed', False),
+
+    ('Threshold_Optimization_Performed', False),
+
+    ('Formal_Statistical_Inference_Performed',
+
+     False),
+
+    ('Cell27D_Authorized',
+
+     CELL27D_AUTHORIZED)
+
+], columns=['Item', 'Result'])
+
+# ============================================================
+# 37. METHODOLOGICAL NOTES
+# ============================================================
+
+notes_df = pd.DataFrame([
+
+    (
+        'Independent temporal evaluation',
+
+        'Frozen predictions are evaluated on '
+        'NHANES 2021-2023 without model updating.'
+    ),
+
+    (
+        'Historical comparator',
+
+        'The 2017-2020 conformal-calibration '
+        'partition provides a historical reference '
+        'and is not a fully untouched external '
+        'test cohort.'
+    ),
+
+    (
+        'Outcome definition',
+
+        'Albuminuria is defined as UACR >= 30 mg/g. '
+        'A single measurement does not establish '
+        'persistent chronic kidney disease.'
+    ),
+
+    (
+        'Primary probability scenario',
+
+        'Historically selected unweighted '
+        'calibration remains the primary scenario.'
+    ),
+
+    (
+        'Survey-weighted calibration',
+
+        'Previously fitted weighted calibrators '
+        'are evaluated as sensitivity analyses.'
+    ),
+
+    (
+        'Average precision',
+
+        'AUPRC is operationalized as average '
+        'precision rather than trapezoidal '
+        'integration of the PR curve.'
+    ),
+
+    (
+        'Prevalence dependence',
+
+        'Average precision and Brier score can '
+        'change with prevalence and case mix.'
+    ),
+
+    (
+        'Brier skill score',
+
+        'The primary reference prediction is '
+        'fixed using historical calibration '
+        'prevalence.'
+    ),
+
+    (
+        'Climatology sensitivity',
+
+        'A secondary Brier skill score uses '
+        'observed prevalence as a descriptive '
+        'reference within each evaluation domain.'
+    ),
+
+    (
+        'Calibration intercept',
+
+        'Calibration-in-the-large is estimated '
+        'with the logit prediction coefficient '
+        'fixed at one.'
+    ),
+
+    (
+        'Calibration slope',
+
+        'An unpenalized logistic assessment '
+        'estimates calibration slope. Frozen '
+        'probabilities are not updated.'
+    ),
+
+    (
+        'Probability clipping',
+
+        'Probabilities are clipped to [1e-6, '
+        '1-1e-6] for log loss and logit-based '
+        'calibration statistics only.'
+    ),
+
+    (
+        'Expected calibration error',
+
+        'Primary ECE uses ten equal-width bins '
+        'with weighted bin contributions.'
+    ),
+
+    (
+        'Maximum calibration error',
+
+        'MCE is the maximum absolute calibration '
+        'gap among nonempty reliability bins.'
+    ),
+
+    (
+        'Sparse calibration bins',
+
+        'Bins with fewer than 30 observations '
+        'or Kish ESS below 30 are flagged. '
+        'This criterion is descriptive.'
+    ),
+
+    (
+        'Calibration sensitivity',
+
+        'ECE is additionally evaluated using '
+        '5, 10, 15 and 20 equal-width bins.'
+    ),
+
+    (
+        'Model-specific weighting',
+
+        'M1 uses MEC weights and laboratory '
+        'models use positive phlebotomy weights '
+        'during temporal weighted evaluation.'
+    ),
+
+    (
+        'Common-domain comparison',
+
+        'All models use identical participants '
+        'and phlebotomy weights in the temporal '
+        'common domain.'
+    ),
+
+    (
+        'Cross-cycle weight differences',
+
+        'Historical weighted evaluation uses '
+        'partition-adjusted MEC weights. '
+        'Temporal common-domain evaluation '
+        'uses phlebotomy weights. Differences '
+        'may reflect eligibility, sampling, '
+        'prevalence and case mix as well as '
+        'model transportability.'
+    ),
+
+    (
+        'Historical partition adjustment',
+
+        'Outcome-stratified partition weights '
+        'account for known sampling fractions '
+        'within the historical analytical cohort.'
+    ),
+
+    (
+        'Missing blood predictors',
+
+        'Unweighted evaluation retains eligible '
+        'participants regardless of missing blood '
+        'predictors. Frozen imputation is used.'
+    ),
+
+    (
+        'Temporal drift',
+
+        'Performance changes are descriptive '
+        'and do not establish statistical '
+        'significance or causal explanations.'
+    ),
+
+    (
+        'Shift-reduced comparison',
+
+        'M3 and M4 differ in both algorithm '
+        'and predictor configuration. Their '
+        'comparison cannot isolate the effect '
+        'of removing laboratory predictors.'
+    ),
+
+    (
+        'Primary endpoints',
+
+        'The primary paired comparison concerns '
+        'AUROC and calibrated Brier score '
+        'for M4 versus M2.'
+    ),
+
+    (
+        'Survey-adjusted inference',
+
+        'Confidence intervals, paired tests and '
+        'multiplicity adjustment are deferred '
+        'to Cell 27H.'
+    ),
+
+    (
+        'Outcome nonresponse',
+
+        'Survey weighting alone does not resolve '
+        'potential selection bias caused by '
+        'missing UACR outcomes.'
+    ),
+
+    (
+        'No test-set optimization',
+
+        'No model, feature, calibrator, decision '
+        'threshold or conformal threshold is '
+        'selected or updated using these results.'
+    ),
+
+    (
+        'Calibration registry correction',
+
+        'The historical calibration data SHA256 '
+        'is retrieved from the independently '
+        'hash-verified Calibration Registry.'
+    )
+
+], columns=[
+
+    'Topic',
+
+    'Methodological_Note'
+])
+
+# ============================================================
+# 38. SAVE EXCEL AND CSV REPORTS
+# ============================================================
+
+reports = {
+
+    'Summary':
+        summary_df,
+
+    'All_Performance':
+        performance_df,
+
+    'Temporal_Performance':
+        temporal_results,
+
+    'Historical_Performance':
+        historical_results,
+
+    'Primary_Results':
+        primary_df,
+
+    'Primary_Temporal_Results':
+        primary_temporal_df,
+
+    'Primary_Common_Weighted':
+        primary_common_df,
+
+    'Temporal_Drift':
+        drift_df,
+
+    'Primary_Temporal_Drift':
+        primary_drift_df,
+
+    'Calibration_Comparison':
+        calibration_comparison_df,
+
+    'Primary_Model_Comparison':
+        primary_comparison_df,
+
+    'All_Paired_Comparisons':
+        comparison_df,
+
+    'Full_vs_Shift_Reduced':
+        shift_comparison_df,
+
+    'Prevalence_and_Bias':
+        prevalence_df,
+
+    'Cohort_Outcome_Summary':
+        cohort_df,
+
+    'Reliability_Bins':
+        reliability_df,
+
+    'ECE_Bin_Sensitivity':
+        bin_sensitivity_df,
+
+    'Reference_Prevalence':
+        reference_df,
+
+    'Calibration_Status':
+        calibration_status_df,
+
+    'Evaluation_Domains':
+        domain_df,
+
+    'Historical_Reproduction':
+        reproduction_df,
+
+    'Frozen_Artifact_Audit':
+        integrity_df,
+
+    'Automated_Validation':
+        validation_df,
+
+    'Figure_Registry':
+        figure_df,
+
+    'Methodological_Notes':
+        notes_df
+}
+
+report_path = (
+
+    REPORT_DIR
+
+    / '27C_Temporal_Performance_and_Calibration.xlsx'
+)
+
+temporary_report = (
+
+    REPORT_DIR
+
+    / '27C_Temporal_Performance_and_Calibration.tmp.xlsx'
+)
+
+with pd.ExcelWriter(
+
+    temporary_report,
+
+    engine='openpyxl'
+
+) as writer:
+
+    for sheet_name, frame in reports.items():
+
+        frame.to_excel(
+
+            writer,
+
+            sheet_name=sheet_name,
+
+            index=False
+        )
+
+        worksheet = writer.sheets[
+            sheet_name
+        ]
+
+        worksheet.freeze_panes = 'A2'
+
+        worksheet.auto_filter.ref = (
+
+            worksheet.dimensions
+        )
+
+        frame.to_csv(
+
+            REPORT_DIR
+
+            / f'Cell27C_{sheet_name}.csv',
+
+            index=False
+        )
+
+        print(
+
+            f'[SAVED] {sheet_name}: '
+
+            f'{len(frame):,} records'
+        )
+
+os.replace(
+
+    temporary_report,
+
+    report_path
+)
+
+assert len(reports) == 25
+
+# ============================================================
+# 39. SAVE PERFORMANCE REGISTRY
+# ============================================================
+
+performance_registry = {
+
+    'Version':
+        VERSION,
+
+    'Historical_Cycle':
+        '2017-2020',
+
+    'Temporal_Cycle':
+        '2021-2023',
+
+    'Models':
+        MODEL_IDS,
+
+    'Primary_Models':
+        PRIMARY_MODELS,
+
+    'Probability_Scenarios':
+        SCENARIOS,
+
+    'Primary_Probability_Scenario':
+        PRIMARY_SCENARIO,
+
+    'Evaluation_Strategies':
+        EVALUATIONS,
+
+    'Primary_Comparison_Evaluation':
+
+        'Common_Domain_Weighted',
+
+    'Primary_Comparison_Endpoints': [
+
+        'AUROC',
+
+        'Brier_Score'
+    ],
+
+    'Reference_Prevalence':
+        REFERENCE_PREVALENCE,
+
+    'Primary_ECE_Bins':
+        PRIMARY_BINS,
+
+    'Sensitivity_ECE_Bins':
+        SENSITIVITY_BINS,
+
+    'Logit_Epsilon':
+        EPSILON,
+
+    'Performance_Configurations':
+
+        len(performance_df),
+
+    'Temporal_Outcome_Loaded':
+        True,
+
+    'Performance_Evaluated':
+        True,
+
+    'Models_Retrained':
+        False,
+
+    'Calibrators_Refitted':
+        False,
+
+    'Conformal_Thresholds_Refitted':
+        False,
+
+    'Threshold_Optimization_Performed':
+        False,
+
+    'Formal_Inference_Performed':
+        False,
+
+    'Temporal_Evaluation_Data_Path':
+
+        relative_path(evaluation_data_path),
+
+    'Temporal_Evaluation_Data_SHA256':
+
+        file_hash(evaluation_data_path),
+
+    'Performance_Path':
+
+        relative_path(performance_path),
+
+    'Performance_SHA256':
+
+        file_hash(performance_path),
+
+    'ROC_Curves_SHA256':
+
+        file_hash(roc_path),
+
+    'PR_Curves_SHA256':
+
+        file_hash(pr_path),
+
+    'Reliability_Bins_SHA256':
+
+        file_hash(reliability_path),
+
+    'Source_Predictions_SHA256':
+
+        file_hash(predictions_path),
+
+    'Final_Protocol_SHA256':
+
+        file_hash(protocol_path),
+
+    'Calibration_Registry_Path':
+
+        relative_path(CALIBRATION_REGISTRY_PATH),
+
+    'Calibration_Registry_SHA256':
+
+        expected_registry_hash,
+
+    'Calibration_Data_SHA256':
+
+        REFERENCE_DATA_SHA256
+}
+
+performance_registry_path = (
+
+    REPORT_DIR
+
+    / 'Temporal_Performance_Registry.json'
+)
+
+save_json(
+
+    performance_registry,
+
+    performance_registry_path
+)
+
+# ============================================================
+# 40. SAVE CHECKPOINT
+# ============================================================
+
+checkpoint = {
+
+    'Stage':
+
+        'Cell_27C_Temporal_Performance_and_Calibration',
+
+    'Version':
+        VERSION,
+
+    'Execution_Date_UTC':
+        utc_now(),
+
+    'Status':
+
+        'Completed'
+
+        if CELL27D_AUTHORIZED
+
+        else 'Completed_Pending_Review',
+
+    'All_Integrity_Checks_Passed':
+        True,
+
+    'All_Unit_Tests_Passed':
+        True,
+
+    'All_Automated_Validation_Checks_Passed':
+
+        all_checks_passed,
+
+    'All_Historical_Metric_Reproduction_Checks_Passed':
+
+        bool(
+            reproduction_df['Passed'].all()
+        ),
+
+    'Calibration_Estimation_Review_Required':
+
+        calibration_review_required,
+
+    'Temporal_Test_Loaded':
+        True,
+
+    'Temporal_Outcomes_Loaded':
+        True,
+
+    'Temporal_Cohort_N':
+        EXPECTED_TEMPORAL_N,
+
+    'Common_Weighted_Comparison_N':
+        EXPECTED_COMMON_N,
+
+    'Models_Evaluated':
+        MODEL_IDS,
+
+    'Primary_Models':
+        PRIMARY_MODELS,
+
+    'Performance_Configurations':
+
+        len(performance_df),
+
+    'Model_Predictions_Generated':
+        True,
+
+    'Predictive_Performance_Evaluated':
+        True,
+
+    'Independent_Performance_Evaluated':
+        True,
+
+    'Base_Models_Retrained':
+        False,
+
+    'Preprocessing_Refitted':
+        False,
+
+    'Calibrators_Refitted':
+        False,
+
+    'Conformal_Thresholds_Refitted':
+        False,
+
+    'Model_Selection_Changed':
+        False,
+
+    'Calibration_Selection_Changed':
+        False,
+
+    'Feature_Selection_Changed':
+        False,
+
+    'Threshold_Optimization_Performed':
+        False,
+
+    'Formal_Statistical_Inference_Performed':
+        False,
+
+    'Final_Protocol_Locked':
+        True,
+
+    'Frozen_Protocol_Modified':
+        False,
+
+    'Original_Data_Modified':
+        False,
+
+    'Cell27D_Authorized':
+
+        CELL27D_AUTHORIZED,
+
+    'Predictions_Path':
+
+        relative_path(predictions_path),
+
+    'Predictions_SHA256':
+
+        file_hash(predictions_path),
+
+    'Temporal_Evaluation_Data_Path':
+
+        relative_path(evaluation_data_path),
+
+    'Temporal_Evaluation_Data_SHA256':
+
+        file_hash(evaluation_data_path),
+
+    'Performance_Path':
+
+        relative_path(performance_path),
+
+    'Performance_SHA256':
+
+        file_hash(performance_path),
+
+    'Performance_Registry_Path':
+
+        relative_path(performance_registry_path),
+
+    'Performance_Registry_SHA256':
+
+        file_hash(performance_registry_path),
+
+    'Reliability_Bins_SHA256':
+
+        file_hash(reliability_path),
+
+    'ROC_Curves_SHA256':
+
+        file_hash(roc_path),
+
+    'PR_Curves_SHA256':
+
+        file_hash(pr_path),
+
+    'Corrected_Cohort_SHA256':
+
+        file_hash(temporal_path),
+
+    'Final_Protocol_SHA256':
+
+        file_hash(protocol_path),
+
+    'Manifest_SHA256':
+
+        file_hash(manifest_path),
+
+    'Cell27B_Checkpoint_SHA256':
+
+        file_hash(checkpoint27b_path),
+
+    'Calibration_Registry_SHA256':
+
+        expected_registry_hash,
+
+    'Calibration_Data_SHA256':
+
+        REFERENCE_DATA_SHA256,
+
+    'Report_Path':
+
+        relative_path(report_path),
+
+    'Report_SHA256':
+
+        file_hash(report_path),
+
+    'Excel_Worksheets':
+
+        len(reports),
+
+    'Publication_Figures':
+
+        len(figure_df),
+
+    'Execution_Minutes':
+
+        float(
+            (time.time() - START_TIME) / 60
+        )
+}
+
+checkpoint_path = (
+
+    CHECKPOINT_DIR
+
+    / 'Cell_27C_Checkpoint.json'
+)
+
+# Verify output artifacts before writing the
+# final successful checkpoint.
+
+output_artifacts = [
+
+    (
+        evaluation_data_path,
+
+        checkpoint[
+            'Temporal_Evaluation_Data_SHA256'
+        ]
+    ),
+
+    (
+        performance_path,
+
+        checkpoint[
+            'Performance_SHA256'
+        ]
+    ),
+
+    (
+        performance_registry_path,
+
+        checkpoint[
+            'Performance_Registry_SHA256'
+        ]
+    ),
+
+    (
+        report_path,
+
+        checkpoint[
+            'Report_SHA256'
+        ]
+    ),
+
+    (
+        roc_path,
+
+        checkpoint[
+            'ROC_Curves_SHA256'
+        ]
+    ),
+
+    (
+        pr_path,
+
+        checkpoint[
+            'PR_Curves_SHA256'
+        ]
+    ),
+
+    (
+        reliability_path,
+
+        checkpoint[
+            'Reliability_Bins_SHA256'
+        ]
+    )
+]
+
+for path, expected_hash in output_artifacts:
+
+    assert_hash(
+        path,
+        expected_hash
+    )
+
+for record in figure_records:
+
+    assert_hash(
+
+        resolve_path(
+            record['PNG_Path']
+        ),
+
+        record['PNG_SHA256']
+    )
+
+    assert_hash(
+
+        resolve_path(
+            record['PDF_Path']
+        ),
+
+        record['PDF_SHA256']
+    )
+
+save_json(
+
+    checkpoint,
+
+    checkpoint_path
+)
+
+saved_checkpoint = load_json(
+    checkpoint_path
+)
+
+assert saved_checkpoint == checkpoint
+
+print('[OK] Saved outputs verified.')
+
+# ============================================================
+# 41. FINAL RESULTS DISPLAY
+# ============================================================
+
+print('\n' + '=' * 75)
+
+print('CELL 27C — COMPLETED')
+
+print('VERSION:', VERSION)
+
+print('=' * 75)
+
+display(summary_df)
+
+print('\nTEMPORAL OUTCOME DISTRIBUTION')
+
+display(
+
+    cohort_df.loc[
+
+        cohort_df['Cycle'].eq('2021-2023')
+
+        & cohort_df['Model_ID'].eq('M2')
+
+    ].round(6)
+)
+
+print('\nALL MODELS — PRIMARY TEMPORAL SCENARIO')
+
+display(
+
+    temporal_results.loc[
+
+        temporal_results[
+            'Probability_Scenario'
+        ].eq(PRIMARY_SCENARIO)
+
+        & temporal_results[
+            'Evaluation'
+        ].eq('Common_Domain_Weighted'),
+
+        DISPLAY_METRICS
+
+    ].round(6)
+)
+
+print('\nPRIMARY MODELS — TEMPORAL DRIFT')
+
+display(
+
+    primary_drift_df.loc[
+
+        primary_drift_df[
+            'Evaluation'
+        ].eq('Common_Domain_Weighted')
+
+        & primary_drift_df[
+            'Metric'
+        ].isin([
+
+            'AUROC',
+
+            'AUPRC',
+
+            'Brier_Score',
+
+            'Log_Loss',
+
+            'ECE',
+
+            'Calibration_Intercept',
+
+            'Calibration_Slope'
+        ])
+
+    ].round(6)
+)
+
+print('\nPRIMARY MODEL COMPARISON: M4 VS M2')
+
+display(
+
+    primary_comparison_df.round(6)
+)
+
+print('\nHISTORICAL METRIC REPRODUCTION')
+
+display(
+
+    reproduction_df.groupby(
+
+        'Metric'
+
+    ).agg(
+
+        Checks=('Passed', 'size'),
+
+        Passed=('Passed', 'sum'),
+
+        Maximum_Error=(
+
+            'Absolute_Error',
+
+            'max'
+        )
+    )
+)
+
+print('\nCALIBRATION ESTIMATION REVIEW')
+
+display(
+
+    calibration_status_df.loc[
+
+        calibration_status_df[
+            'Review_Required'
+        ]
+    ]
+)
+
+print('\nAUTOMATED VALIDATION')
+
+display(validation_df)
+
+print('\nEXCEL REPORT')
+
+print(report_path)
+
+print('\nFIGURE DIRECTORY')
+
+print(FIGURE_DIR)
+
+print('\nCHECKPOINT')
+
+print(checkpoint_path)
+
+print('\n' + '=' * 75)
+
+print('INDEPENDENT TEMPORAL PERFORMANCE EVALUATED')
+
+print('5 FROZEN MODELS')
+
+print('90 PERFORMANCE CONFIGURATIONS')
+
+print('120 HISTORICAL REPRODUCTION CHECKS')
+
+print('12 PUBLICATION FIGURES')
+
+print('25 EXCEL WORKSHEETS')
+
+print('NO MODEL RETRAINING')
+
+print('NO CALIBRATION REFITTING')
+
+print('NO CONFORMAL THRESHOLD REFITTING')
+
+print('NO TEST-SET THRESHOLD OPTIMIZATION')
+
+print('FORMAL STATISTICAL INFERENCE DEFERRED')
+
+if CELL27D_AUTHORIZED:
+
+    print('CELL 27D AUTHORIZED')
+
+else:
+
+    print('CELL 27D PENDING REVIEW')
+
+print('=' * 75)
+
+print(
+
+    'Execution time (minutes):',
+
+    round(
+
+        (time.time() - START_TIME) / 60,
+
+        3
+    )
+)

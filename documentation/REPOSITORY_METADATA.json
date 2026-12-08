@@ -1,0 +1,22 @@
+{
+  "Repository_Name": "NHANES-Albuminuria-Uncertainty",
+  "Repository_Version": "1.0.0",
+  "Packaging_Cell_Version": "32B.2.0",
+  "Manuscript_Title": "Coverage targets implicitly set clinical referral thresholds in uncertainty-aware albuminuria screening",
+  "Prepared_UTC": "2026-12-08T19:53:49.538524+00:00",
+  "Dataset_DOI": "10.5281/zenodo.24984551",
+  "Dataset_DOI_Publication_Verified": false,
+  "Dataset_Archive_SHA256": "583b977d8bbc67b9c83f4f74dda84a05f8bcadefdfbe9c9a35643d73ac6b1d42",
+  "Initial_Notebook_Container_SHA256": "31fc8f5563016f7b073fd1754854f98d2be1a59f57d6bc79416cc6672c30554b",
+  "Verified_Notebook_Container_SHA256": "31fc8f5563016f7b073fd1754854f98d2be1a59f57d6bc79416cc6672c30554b",
+  "Notebook_Container_Changed_During_Packaging": false,
+  "Research_Source_Fingerprint_SHA256": "24902ebf443b51ab20ff03e2f5f7724bcc231e11e845cacb06ab008950d630b8",
+  "Clean_Notebook_SHA256": "c1a5108dff648eb99e4ede5bde4c583d34b26f830f368f570b5c329a3484ac88",
+  "Research_Code_Cells": 56,
+  "Original_Source_Preserved": true,
+  "Historical_Environment_Records": 6,
+  "Full_Original_Environment_Verified": false,
+  "Full_End_To_End_Reproduction_Performed": false,
+  "Public_Release_Approved": false,
+  "Software_License_Finalized": false
+}

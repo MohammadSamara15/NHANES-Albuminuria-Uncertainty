@@ -1,0 +1,308 @@
+
+# ============================================================
+# Cell 23.4 — Complete Revision and Execution
+# Native Numerical Precision
+# ============================================================
+
+import re
+import ast
+import hashlib
+from pathlib import Path
+from IPython import get_ipython
+
+BASE_DIR = Path(
+    '/content/drive/MyDrive/NHANES_Research'
+)
+
+assert BASE_DIR.exists(), 'Mount Google Drive first.'
+
+CODE_DIR = BASE_DIR / '09_Checkpoints' / 'Source_Code'
+CODE_DIR.mkdir(parents=True, exist_ok=True)
+
+# ============================================================
+# 1. RECOVER COMPLETE CELL 23 SOURCE
+# ============================================================
+
+ip = get_ipython()
+
+assert ip is not None, 'Run this code in Google Colab.'
+
+history = ip.history_manager.input_hist_raw
+
+candidates = [
+    source
+    for source in history
+    if "VERSION = '23.3'" in source
+    and 'def prepare_matrix(' in source
+    and 'def explain_partition(' in source
+    and 'def create_explainer(' in source
+    and 'SAVE FINAL CHECKPOINT' in source
+    and 'DISPLAY FINAL RESULTS' in source
+    and len(source) > 20000
+]
+
+assert candidates, (
+    'Original Cell 23 V23.3 not found in runtime history. '
+    'The original source must be available.'
+)
+
+source = candidates[-1]
+
+original_path = CODE_DIR / 'Cell_23_V23_3_Original.py'
+
+original_path.write_text(
+    source,
+    encoding='utf-8'
+)
+
+print('[OK] Complete original Cell 23 recovered.')
+print('[OK] Original source backed up.')
+print('Original lines:', len(source.splitlines()))
+
+# ============================================================
+# 2. REPLACE PREPARE_MATRIX FUNCTION
+# ============================================================
+
+new_function = '''
+def prepare_matrix(x, algorithm):
+
+    # Preserve the original numerical precision produced
+    # by the frozen preprocessing pipeline.
+
+    if hasattr(x, 'toarray'):
+        x = x.toarray()
+
+    x = np.asarray(x)
+
+    assert np.issubdtype(x.dtype, np.number), (
+        f'Non-numerical matrix: {x.dtype}'
+    )
+
+    assert np.isfinite(x).all(), (
+        'Non-finite transformed feature values.'
+    )
+
+    return np.ascontiguousarray(x)
+
+'''
+
+tree = ast.parse(source)
+
+functions = [
+    node
+    for node in tree.body
+    if isinstance(node, ast.FunctionDef)
+    and node.name == 'prepare_matrix'
+]
+
+assert len(functions) == 1
+
+function_node = functions[0]
+
+lines = source.splitlines(keepends=True)
+
+source = (
+    ''.join(lines[:function_node.lineno - 1])
+    + new_function
+    + '\n'
+    + ''.join(lines[function_node.end_lineno:])
+)
+
+print('[OK] Native precision function installed.')
+
+# ============================================================
+# 3. UPDATE VERSION AND EXPLANATION SIGNATURE
+# ============================================================
+
+source = source.replace(
+    "VERSION = '23.3'",
+    "VERSION = '23.4'"
+)
+
+source = source.replace(
+    'Version 23.3',
+    'Version 23.4'
+)
+
+source = source.replace(
+    'V23.3',
+    'V23.4'
+)
+
+source = source.replace(
+    "'Tree_Input_Dtype': 'float32'",
+    "'Tree_Input_Dtype': 'Native_Preprocessor_Dtype'"
+)
+
+source = source.replace(
+    "'Linear_Input_Dtype': 'float64'",
+    "'Linear_Input_Dtype': 'Native_Preprocessor_Dtype'"
+)
+
+source = re.sub(
+    r"('Tree_Input_Dtype'\s*:\s*)'float32'",
+    r"\1'Native_Preprocessor_Dtype'",
+    source
+)
+
+source = re.sub(
+    r"('Linear_Input_Dtype'\s*:\s*)'float64'",
+    r"\1'Native_Preprocessor_Dtype'",
+    source
+)
+
+source = source.replace(
+    'Tree_Path_Dependent_Raw_or_Linear_v3',
+    'Tree_Path_Dependent_Raw_or_Linear_v4_Native'
+)
+
+print('[OK] Version and signature updated.')
+
+# ============================================================
+# 4. UPDATE METHODOLOGICAL NOTES
+# ============================================================
+
+old_note_pattern = (
+    r"\(\s*'Input precision'\s*,"
+    r"\s*'Tree inputs float32 and linear inputs float64, '"
+    r"\s*'with frozen prediction equivalence verified\.'"
+    r"\s*\)"
+)
+
+new_note = """(
+        'Input precision',
+        'Native preprocessing precision preserved. '
+        'No forced numerical precision conversion. '
+        'Frozen prediction equivalence verified.'
+    )"""
+
+source, replacements = re.subn(
+    old_note_pattern,
+    new_note,
+    source
+)
+
+assert replacements == 1, (
+    'Original input precision note not found.'
+)
+
+# Additional diagnostic documentation.
+
+diagnostic_note = """    (
+        'Numerical precision diagnostic',
+        'Cell 23B evaluated 2496 assessment participants '
+        'for each of six model scenarios. Native float64 '
+        'reproduced all 14976 original probabilities exactly. '
+        'Forced float32 conversion caused 23 mismatched '
+        'predictions in M4 LightGBM, with maximum absolute '
+        'difference approximately 0.006805905. '
+        'Native preprocessing precision was therefore retained.'
+    ),
+
+"""
+
+notes_anchor = "notes = ["
+
+assert source.count(notes_anchor) == 1
+
+source = source.replace(
+    notes_anchor,
+    notes_anchor + '\n\n' + diagnostic_note,
+    1
+)
+
+print('[OK] Methodological documentation updated.')
+
+# ============================================================
+# 5. VERIFY THAT STRICT TOLERANCES REMAIN UNCHANGED
+# ============================================================
+
+assert 'PROBABILITY_TOLERANCE = 1e-4' in source
+assert 'LOG_ODDS_TOLERANCE = 1e-3' in source
+
+assert "feature_perturbation='tree_path_dependent'" in source
+
+assert "model_output='raw'" in source
+
+assert 'RUN_PERMUTATION_SENSITIVITY = True' in source
+
+assert 'RESUME = True' in source
+
+assert 'No invalid results accepted.' in source
+
+assert "'Temporal_Test_Access_Allowed'" in source
+
+# Verify the revised function does not force precision.
+
+revised_tree = ast.parse(source)
+
+revised_function = [
+    node
+    for node in revised_tree.body
+    if isinstance(node, ast.FunctionDef)
+    and node.name == 'prepare_matrix'
+][0]
+
+function_source = ast.get_source_segment(
+    source,
+    revised_function
+)
+
+assert 'np.float32' not in function_source
+assert 'np.float64' not in function_source
+assert 'astype(' not in function_source
+
+print('[OK] Original strict additivity tolerances preserved.')
+print('[OK] Tree Path Dependent SHAP preserved.')
+print('[OK] Permutation sensitivity preserved.')
+print('[OK] Resume functionality preserved.')
+
+# ============================================================
+# 6. VALIDATE COMPLETE REVISED SOURCE
+# ============================================================
+
+compiled_source = compile(
+    source,
+    'Cell_23_V23_4_Native_Precision.py',
+    'exec'
+)
+
+revised_path = (
+    CODE_DIR / 'Cell_23_V23_4_Native_Precision.py'
+)
+
+revised_path.write_text(
+    source,
+    encoding='utf-8'
+)
+
+saved_source = revised_path.read_text(
+    encoding='utf-8'
+)
+
+assert saved_source == source
+
+source_hash = hashlib.sha256(
+    revised_path.read_bytes()
+).hexdigest()
+
+print('\n' + '=' * 70)
+print('CELL 23 V23.4 — COMPLETE SOURCE READY')
+print('=' * 70)
+
+print('Source lines:', len(source.splitlines()))
+print('Source SHA256:', source_hash)
+print('Saved file:', revised_path)
+
+print('\nRevised prepare_matrix function:\n')
+print(function_source)
+
+# ============================================================
+# 7. EXECUTE COMPLETE CELL 23 V23.4
+# ============================================================
+
+print('\n[START] Executing complete revised Cell 23.')
+print('[START] No previous models will be retrained.')
+print('[START] Temporal test remains reserved.\n')
+
+exec(compiled_source, globals())

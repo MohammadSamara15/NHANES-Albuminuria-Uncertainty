@@ -1,0 +1,658 @@
+# ============================================================
+# Cell 6: Detailed Variable Audit Before Final Harmonization
+# ============================================================
+
+import pandas as pd
+import numpy as np
+import json
+
+from pathlib import Path
+from datetime import datetime
+
+# ------------------------------------------------------------
+# 1. Define project directories
+# ------------------------------------------------------------
+
+BASE_DIR = Path('/content/drive/MyDrive/NHANES_Research')
+
+MERGED_DIR = BASE_DIR / '02_Processed_Data' / 'Merged_Cycles'
+
+HARMONIZATION_DIR = (
+    BASE_DIR / '07_Results' / 'Data_Harmonization'
+)
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+HARMONIZATION_DIR.mkdir(parents=True, exist_ok=True)
+CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+
+CYCLES = ['2015-2016', '2017-2020', '2021-2023']
+
+# ------------------------------------------------------------
+# 2. Load merged datasets
+# ------------------------------------------------------------
+
+adult_datasets = {}
+
+for cycle in CYCLES:
+
+    path = (
+        MERGED_DIR /
+        f"NHANES_{cycle.replace('-', '_')}_Merged.parquet"
+    )
+
+    df = pd.read_parquet(path)
+
+    adult_datasets[cycle] = df.loc[
+        df['RIDAGEYR'] >= 20
+    ].copy()
+
+    print(
+        f"[OK] {cycle}: "
+        f"{len(adult_datasets[cycle]):,} adults"
+    )
+
+# ------------------------------------------------------------
+# 3. Load candidate variable list from Cell 5
+# ------------------------------------------------------------
+
+candidate_df = pd.read_csv(
+    HARMONIZATION_DIR / 'Candidate_Variables.csv'
+)
+
+# ------------------------------------------------------------
+# 4. Search for alternative variable names
+# ------------------------------------------------------------
+
+alternative_variables = {
+
+    'Sodium': [
+        'LBXSNA', 'LBXSNASI'
+    ],
+
+    'Potassium': [
+        'LBXSK', 'LBXSKSI'
+    ],
+
+    'Chloride': [
+        'LBXSCL', 'LBXSCLSI'
+    ],
+
+    'Triglycerides': [
+        'LBXTR', 'LBXSTR', 'LBXTRSI',
+        'LBDTRSI', 'LBXSTRSI'
+    ],
+
+    'Blood_Pressure_Medication': [
+        'BPQ040A', 'BPQ050A',
+        'BPQ040', 'BPQ050',
+        'BPQ150', 'BPQ100D'
+    ],
+
+    'Physical_Activity': [
+        'PAQ605', 'PAQ620',
+        'PAQ650', 'PAQ665',
+        'PAD680'
+    ],
+
+    'Pulse_Rate': [
+        'BPXPLS',
+        'BPXOPLS1',
+        'BPXOPLS2',
+        'BPXOPLS3'
+    ]
+}
+
+alternative_records = []
+
+for category, variables in alternative_variables.items():
+
+    for variable in variables:
+
+        record = {
+            'Category': category,
+            'Variable': variable
+        }
+
+        for cycle, df in adult_datasets.items():
+
+            available = variable in df.columns
+
+            record[f'Available_{cycle}'] = available
+
+            record[f'Missing_Pct_{cycle}'] = (
+                df[variable].isna().mean() * 100
+                if available else np.nan
+            )
+
+        alternative_records.append(record)
+
+alternative_df = pd.DataFrame(alternative_records)
+
+print("\n" + "=" * 70)
+print("ALTERNATIVE VARIABLE AVAILABILITY")
+print("=" * 70)
+
+display(alternative_df.round(2))
+
+# ------------------------------------------------------------
+# 5. List all variables related to selected questionnaires
+# ------------------------------------------------------------
+
+questionnaire_records = []
+
+prefixes = (
+    'BPQ', 'BPD',
+    'PAQ', 'PAD',
+    'SMQ', 'SMD',
+    'DIQ', 'DID',
+    'HIQ', 'HUQ'
+)
+
+for cycle, df in adult_datasets.items():
+
+    for col in sorted(df.columns):
+
+        if col.startswith(prefixes):
+
+            questionnaire_records.append({
+
+                'Cycle': cycle,
+                'Variable': col,
+                'Valid_Records': int(df[col].notna().sum()),
+                'Missing_Pct': df[col].isna().mean() * 100,
+                'Unique_Values': df[col].nunique()
+
+            })
+
+questionnaire_df = pd.DataFrame(questionnaire_records)
+
+print("\nQUESTIONNAIRE VARIABLE COUNTS")
+
+display(
+    questionnaire_df.groupby('Cycle')
+    .size()
+    .reset_index(name='Variables')
+)
+
+# ------------------------------------------------------------
+# 6. Detailed categorical variable audit
+# ------------------------------------------------------------
+
+categorical_variables = [
+
+    'RIAGENDR',
+    'RIDRETH3',
+    'DMDEDUC2',
+
+    'DIQ010',
+    'BPQ020',
+    'BPQ040A',
+    'BPQ050A',
+    'BPQ150',
+
+    'MCQ160B',
+    'MCQ160C',
+    'MCQ160D',
+    'MCQ160E',
+    'MCQ160F',
+
+    'SMQ020',
+    'SMQ040',
+
+    'PAQ605',
+    'PAQ620',
+    'PAQ650',
+    'PAQ665',
+
+    'HIQ011',
+    'HUQ030',
+
+    'RIDEXPRG'
+]
+
+category_records = []
+
+for cycle, df in adult_datasets.items():
+
+    for variable in categorical_variables:
+
+        if variable not in df.columns:
+            continue
+
+        counts = df[variable].value_counts(
+            dropna=False
+        )
+
+        for value, count in counts.items():
+
+            category_records.append({
+
+                'Cycle': cycle,
+                'Variable': variable,
+                'Value': (
+                    'Missing' if pd.isna(value)
+                    else str(value)
+                ),
+                'Count': int(count),
+                'Percentage': 100 * count / len(df)
+
+            })
+
+categorical_audit_df = pd.DataFrame(category_records)
+
+print("\nCATEGORICAL VARIABLE AUDIT")
+
+display(categorical_audit_df.head(30).round(3))
+
+# ------------------------------------------------------------
+# 7. Numerical variable distribution audit
+# ------------------------------------------------------------
+
+numerical_categories = [
+
+    'Anthropometric',
+    'Hematology',
+    'Biochemistry',
+    'Metabolic',
+    'Inflammation',
+    'Optional_Fasting',
+    'Outcome_Components'
+
+]
+
+numerical_variables = candidate_df.loc[
+    candidate_df['Category'].isin(numerical_categories),
+    'Variable'
+].tolist()
+
+numerical_variables += [
+
+    'RIDAGEYR',
+    'INDFMPIR',
+    'PAD680',
+    'LBXSNASI',
+    'LBXSKSI',
+    'LBXSCLSI',
+    'LBXSTR'
+
+]
+
+numerical_variables = sorted(set(numerical_variables))
+
+numeric_records = []
+
+for cycle, df in adult_datasets.items():
+
+    for variable in numerical_variables:
+
+        if variable not in df.columns:
+            continue
+
+        series = pd.to_numeric(
+            df[variable],
+            errors='coerce'
+        )
+
+        series = series.replace(
+            [np.inf, -np.inf], np.nan
+        )
+
+        valid = series.dropna()
+
+        numeric_records.append({
+
+            'Cycle': cycle,
+            'Variable': variable,
+            'Valid_N': len(valid),
+            'Missing_N': int(series.isna().sum()),
+            'Missing_Pct': series.isna().mean() * 100,
+            'Minimum': valid.min(),
+            'P01': valid.quantile(0.01),
+            'P25': valid.quantile(0.25),
+            'Median': valid.median(),
+            'Mean': valid.mean(),
+            'P75': valid.quantile(0.75),
+            'P99': valid.quantile(0.99),
+            'Maximum': valid.max(),
+            'SD': valid.std(),
+            'Zero_Count': int((valid == 0).sum()),
+            'Negative_Count': int((valid < 0).sum())
+
+        })
+
+numeric_audit_df = pd.DataFrame(numeric_records)
+
+print("\nNUMERICAL VARIABLE AUDIT")
+
+display(numeric_audit_df.head(20).round(3))
+
+# ------------------------------------------------------------
+# 8. Blood pressure measurement audit
+# ------------------------------------------------------------
+
+bp_records = []
+
+for cycle, df in adult_datasets.items():
+
+    if cycle == '2015-2016':
+
+        sbp_cols = [
+            'BPXSY1', 'BPXSY2', 'BPXSY3'
+        ]
+
+        dbp_cols = [
+            'BPXDI1', 'BPXDI2', 'BPXDI3'
+        ]
+
+    else:
+
+        sbp_cols = [
+            'BPXOSY1', 'BPXOSY2', 'BPXOSY3'
+        ]
+
+        dbp_cols = [
+            'BPXODI1', 'BPXODI2', 'BPXODI3'
+        ]
+
+    sbp = df[sbp_cols].apply(
+        pd.to_numeric, errors='coerce'
+    )
+
+    dbp = df[dbp_cols].apply(
+        pd.to_numeric, errors='coerce'
+    )
+
+    # Preliminary audit only.
+    # Final averaging rules will be defined after
+    # reviewing the official NHANES measurement protocols.
+
+    valid_pairs = (
+        sbp.notna().to_numpy()
+        & dbp.notna().to_numpy()
+    )
+
+    pair_count = valid_pairs.sum(axis=1)
+
+    bp_records.append({
+
+        'Cycle': cycle,
+        'Adults': len(df),
+
+        'No_Paired_Measurements':
+            int((pair_count == 0).sum()),
+
+        'One_Paired_Measurement':
+            int((pair_count == 1).sum()),
+
+        'Two_Paired_Measurements':
+            int((pair_count == 2).sum()),
+
+        'Three_Paired_Measurements':
+            int((pair_count == 3).sum()),
+
+        'SBP_Zero_Count':
+            int((sbp == 0).sum().sum()),
+
+        'DBP_Zero_Count':
+            int((dbp == 0).sum().sum()),
+
+        'SBP_Negative_Count':
+            int((sbp < 0).sum().sum()),
+
+        'DBP_Negative_Count':
+            int((dbp < 0).sum().sum())
+
+    })
+
+bp_audit_df = pd.DataFrame(bp_records)
+
+print("\nBLOOD PRESSURE MEASUREMENT AUDIT")
+
+display(bp_audit_df)
+
+# ------------------------------------------------------------
+# 9. Survey weight audit
+# ------------------------------------------------------------
+
+weight_records = []
+
+for cycle, df in adult_datasets.items():
+
+    uacr = pd.to_numeric(
+        df['URDACT'], errors='coerce'
+    )
+
+    valid_outcome = (
+        uacr.notna()
+        & np.isfinite(uacr)
+        & (uacr >= 0)
+    )
+
+    weight_columns = [
+        col for col in df.columns
+        if col.startswith('WT')
+    ]
+
+    for variable in weight_columns:
+
+        weights = pd.to_numeric(
+            df.loc[valid_outcome, variable],
+            errors='coerce'
+        )
+
+        positive_weights = (
+            weights.notna()
+            & np.isfinite(weights)
+            & (weights > 0)
+        )
+
+        weight_records.append({
+
+            'Cycle': cycle,
+            'Weight_Variable': variable,
+            'Valid_Outcome_N': int(valid_outcome.sum()),
+            'Positive_Weight_N': int(positive_weights.sum()),
+            'Missing_Weight_N': int(weights.isna().sum()),
+            'Zero_Weight_N': int((weights == 0).sum()),
+            'Negative_Weight_N': int((weights < 0).sum()),
+            'Weight_Sum': weights[positive_weights].sum()
+
+        })
+
+weight_audit_df = pd.DataFrame(weight_records)
+
+print("\nSURVEY WEIGHT AUDIT")
+
+display(weight_audit_df.round(2))
+
+# ------------------------------------------------------------
+# 10. Outcome missingness by age and sex
+# ------------------------------------------------------------
+
+outcome_missing_records = []
+
+for cycle, df in adult_datasets.items():
+
+    temp = df[
+        ['RIDAGEYR', 'RIAGENDR', 'URDACT']
+    ].copy()
+
+    temp['Age_Group'] = pd.cut(
+        temp['RIDAGEYR'],
+        bins=[20, 40, 60, np.inf],
+        labels=['20-39', '40-59', '60+'],
+        right=False
+    )
+
+    uacr = pd.to_numeric(
+        temp['URDACT'],
+        errors='coerce'
+    )
+
+    temp['Valid_Outcome'] = (
+        uacr.notna()
+        & np.isfinite(uacr)
+        & (uacr >= 0)
+    )
+
+    summary = (
+        temp.groupby(
+            ['Age_Group', 'RIAGENDR'],
+            observed=True
+        )
+        .agg(
+            Total_N=('Valid_Outcome', 'size'),
+            Valid_Outcome_N=('Valid_Outcome', 'sum')
+        )
+        .reset_index()
+    )
+
+    summary['Missing_Outcome_N'] = (
+        summary['Total_N']
+        - summary['Valid_Outcome_N']
+    )
+
+    summary['Missing_Outcome_Pct'] = (
+        100 * summary['Missing_Outcome_N']
+        / summary['Total_N']
+    )
+
+    summary.insert(0, 'Cycle', cycle)
+
+    outcome_missing_records.append(summary)
+
+outcome_missing_df = pd.concat(
+    outcome_missing_records,
+    ignore_index=True
+)
+
+print("\nOUTCOME MISSINGNESS BY AGE AND SEX")
+
+display(outcome_missing_df.round(2))
+
+# ------------------------------------------------------------
+# 11. Check participant overlap across cycles
+# ------------------------------------------------------------
+
+from itertools import combinations
+
+overlap_records = []
+
+for cycle_a, cycle_b in combinations(CYCLES, 2):
+
+    ids_a = set(adult_datasets[cycle_a]['SEQN'])
+    ids_b = set(adult_datasets[cycle_b]['SEQN'])
+
+    overlap_records.append({
+
+        'Cycle_A': cycle_a,
+        'Cycle_B': cycle_b,
+        'Overlapping_SEQN': len(ids_a & ids_b)
+
+    })
+
+id_overlap_df = pd.DataFrame(overlap_records)
+
+print("\nCROSS-CYCLE PARTICIPANT ID OVERLAP")
+
+display(id_overlap_df)
+
+# ------------------------------------------------------------
+# 12. Save all audit reports to Google Drive
+# ------------------------------------------------------------
+
+reports = {
+
+    'Alternative_Variables': alternative_df,
+    'Questionnaire_Variables': questionnaire_df,
+    'Categorical_Audit': categorical_audit_df,
+    'Numerical_Audit': numeric_audit_df,
+    'Blood_Pressure_Audit': bp_audit_df,
+    'Survey_Weight_Audit': weight_audit_df,
+    'Outcome_Missingness': outcome_missing_df,
+    'Participant_ID_Overlap': id_overlap_df
+
+}
+
+report_path = (
+    HARMONIZATION_DIR /
+    '05_Detailed_Variable_Audit.xlsx'
+)
+
+with pd.ExcelWriter(
+    report_path,
+    engine='openpyxl'
+) as writer:
+
+    for sheet_name, report in reports.items():
+
+        report.to_excel(
+            writer,
+            sheet_name=sheet_name,
+            index=False
+        )
+
+        report.to_csv(
+            HARMONIZATION_DIR / f'{sheet_name}.csv',
+            index=False
+        )
+
+# ------------------------------------------------------------
+# 13. Save checkpoint
+# ------------------------------------------------------------
+
+checkpoint = {
+
+    'Stage': 'Cell_6_Detailed_Variable_Audit',
+
+    'Status': (
+        'Requires_ID_Review'
+        if id_overlap_df['Overlapping_SEQN'].sum() > 0
+        else 'Audit_Completed'
+    ),
+
+    'Execution_Date': datetime.now().isoformat(),
+
+    'Cycles': len(CYCLES),
+
+    'Alternative_Variable_Entries':
+        len(alternative_df),
+
+    'Questionnaire_Variable_Entries':
+        len(questionnaire_df),
+
+    'Categorical_Audit_Entries':
+        len(categorical_audit_df),
+
+    'Numerical_Audit_Entries':
+        len(numeric_audit_df),
+
+    'Cross_Cycle_Overlapping_IDs':
+        int(id_overlap_df['Overlapping_SEQN'].sum()),
+
+    'Codebook_Review_Completed': False,
+
+    'Final_Feature_Set_Approved': False
+
+}
+
+checkpoint_path = (
+    CHECKPOINT_DIR / 'Cell_6_Checkpoint.json'
+)
+
+with open(checkpoint_path, 'w') as f:
+    json.dump(checkpoint, f, indent=4)
+
+print("\n" + "=" * 70)
+print("FINAL VARIABLE AUDIT SUMMARY")
+print("=" * 70)
+
+for key, value in checkpoint.items():
+    print(f"{key}: {value}")
+
+print(f"\n[OK] Report saved to:\n{report_path}")
+
+print(f"\n[OK] Checkpoint saved to:\n{checkpoint_path}")
+
+print("\nCell 6 audit completed.")

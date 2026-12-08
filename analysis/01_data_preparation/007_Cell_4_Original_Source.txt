@@ -1,0 +1,573 @@
+# ============================================================
+# Cell 4: Data Integration Within Each NHANES Cycle
+# ============================================================
+
+import pandas as pd
+import numpy as np
+import json
+import time
+
+from pathlib import Path
+from datetime import datetime
+
+start_time = time.time()
+
+# ------------------------------------------------------------
+# 1. Define project directories
+# ------------------------------------------------------------
+
+BASE_DIR = Path(
+    '/content/drive/MyDrive/NHANES_Research'
+)
+
+PARQUET_DIR = (
+    BASE_DIR / '02_Processed_Data' / 'Individual_Datasets'
+)
+
+MERGED_DIR = (
+    BASE_DIR / '02_Processed_Data' / 'Merged_Cycles'
+)
+
+REPORT_DIR = (
+    BASE_DIR / '07_Results' / 'Data_Integration'
+)
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+for folder in [MERGED_DIR, REPORT_DIR, CHECKPOINT_DIR]:
+    folder.mkdir(parents=True, exist_ok=True)
+
+# ------------------------------------------------------------
+# 2. Define NHANES cycles
+# ------------------------------------------------------------
+
+CYCLES = {
+    '2015-2016': 'DEMO_I',
+    '2017-2020': 'P_DEMO',
+    '2021-2023': 'DEMO_L'
+}
+
+EXPECTED_ROWS = {
+    '2015-2016': 9971,
+    '2017-2020': 15560,
+    '2021-2023': 11933
+}
+
+EXPECTED_FILES = {
+    '2015-2016': 21,
+    '2017-2020': 20,
+    '2021-2023': 21
+}
+
+# ------------------------------------------------------------
+# 3. Initialize containers
+# ------------------------------------------------------------
+
+merged_datasets = {}
+
+merge_log = []
+collision_log = []
+integration_summary = []
+variable_sources = []
+
+# ------------------------------------------------------------
+# 4. Validate participant IDs
+# ------------------------------------------------------------
+
+def validate_seqn(df, dataset_name):
+
+    if 'SEQN' not in df.columns:
+        raise ValueError(
+            f'{dataset_name}: SEQN not found'
+        )
+
+    if df['SEQN'].isna().any():
+        raise ValueError(
+            f'{dataset_name}: Missing SEQN'
+        )
+
+    if df['SEQN'].duplicated().any():
+        raise ValueError(
+            f'{dataset_name}: Duplicate SEQN'
+        )
+
+    if not np.isfinite(df['SEQN']).all():
+        raise ValueError(
+            f'{dataset_name}: Non-finite SEQN'
+        )
+
+    if not (df['SEQN'] % 1 == 0).all():
+        raise ValueError(
+            f'{dataset_name}: Non-integer SEQN'
+        )
+
+    df['SEQN'] = df['SEQN'].astype('int64')
+
+    return df
+
+# ------------------------------------------------------------
+# 5. Merge datasets within each cycle
+# ------------------------------------------------------------
+
+for cycle, demo_name in CYCLES.items():
+
+    print("\n" + "=" * 80)
+    print(f"Integrating NHANES Cycle: {cycle}")
+    print("=" * 80)
+
+    cycle_dir = PARQUET_DIR / cycle
+
+    parquet_files = sorted(
+        cycle_dir.glob('*.parquet')
+    )
+
+    if len(parquet_files) != EXPECTED_FILES[cycle]:
+        raise ValueError(
+            f"{cycle}: Unexpected number of files. "
+            f"Found {len(parquet_files)}, "
+            f"expected {EXPECTED_FILES[cycle]}"
+        )
+
+    # Load demographics as the base dataset
+
+    demo_path = cycle_dir / f'{demo_name}.parquet'
+
+    master = pd.read_parquet(demo_path)
+
+    master = validate_seqn(master, demo_name)
+
+    original_rows = len(master)
+
+    assert original_rows == EXPECTED_ROWS[cycle], (
+        f"{cycle}: Unexpected demographics sample size"
+    )
+
+    base_ids = set(master['SEQN'])
+
+    for col in master.columns:
+
+        variable_sources.append({
+            'Cycle': cycle,
+            'Original_Variable': col,
+            'Merged_Variable': col,
+            'Source_Dataset': demo_name
+        })
+
+    print(
+        f"Base dataset: {demo_name} | "
+        f"Rows: {master.shape[0]:,} | "
+        f"Columns: {master.shape[1]}"
+    )
+
+    # --------------------------------------------------------
+    # Merge all remaining datasets
+    # --------------------------------------------------------
+
+    for file_path in parquet_files:
+
+        dataset_name = file_path.stem
+
+        if dataset_name == demo_name:
+            continue
+
+        df = pd.read_parquet(file_path)
+
+        df = validate_seqn(df, dataset_name)
+
+        source_ids = set(df['SEQN'])
+
+        matched_ids = len(
+            base_ids.intersection(source_ids)
+        )
+
+        unmatched_ids = len(
+            source_ids.difference(base_ids)
+        )
+
+        # Detect overlapping variable names
+
+        overlapping_columns = (
+            set(master.columns)
+            .intersection(df.columns)
+            .difference({'SEQN'})
+        )
+
+        rename_map = {}
+
+        for col in sorted(overlapping_columns):
+
+            new_name = f'{col}__{dataset_name}'
+
+            if new_name in master.columns:
+                raise ValueError(
+                    f"Unresolved collision: {new_name}"
+                )
+
+            rename_map[col] = new_name
+
+            collision_log.append({
+                'Cycle': cycle,
+                'Dataset': dataset_name,
+                'Original_Variable': col,
+                'Renamed_Variable': new_name
+            })
+
+        # Record original variable sources
+
+        for col in df.columns:
+
+            if col == 'SEQN':
+                continue
+
+            variable_sources.append({
+                'Cycle': cycle,
+                'Original_Variable': col,
+                'Merged_Variable': rename_map.get(col, col),
+                'Source_Dataset': dataset_name
+            })
+
+        df = df.rename(columns=rename_map)
+
+        rows_before = len(master)
+        columns_before = master.shape[1]
+
+        # One-to-one merge
+
+        master = master.merge(
+            df,
+            on='SEQN',
+            how='left',
+            validate='one_to_one',
+            sort=False
+        )
+
+        rows_after = len(master)
+        columns_after = master.shape[1]
+
+        assert rows_before == rows_after, (
+            f"Row count changed after merging {dataset_name}"
+        )
+
+        merge_log.append({
+            'Cycle': cycle,
+            'Dataset': dataset_name,
+            'Source_Rows': len(df),
+            'Matched_Participants': matched_ids,
+            'Unmatched_Source_IDs': unmatched_ids,
+            'Base_IDs_Without_Source_Record':
+                original_rows - matched_ids,
+            'Coverage_Percentage':
+                100 * matched_ids / original_rows,
+            'Rows_Before': rows_before,
+            'Rows_After': rows_after,
+            'Columns_Added':
+                columns_after - columns_before,
+            'Column_Name_Collisions':
+                len(overlapping_columns)
+        })
+
+        print(
+            f"[OK] {dataset_name:<15} | "
+            f"Matched: {matched_ids:>6,} | "
+            f"Unmatched: {unmatched_ids:>4} | "
+            f"Added columns: "
+            f"{columns_after - columns_before:>3} | "
+            f"Coverage: "
+            f"{100 * matched_ids / original_rows:>6.2f}%"
+        )
+
+    # --------------------------------------------------------
+    # 6. Add cycle identifier
+    # --------------------------------------------------------
+
+    master.insert(0, 'NHANES_CYCLE', cycle)
+
+    variable_sources.append({
+        'Cycle': cycle,
+        'Original_Variable': 'NHANES_CYCLE',
+        'Merged_Variable': 'NHANES_CYCLE',
+        'Source_Dataset': 'Derived'
+    })
+
+    # Final integrity checks
+
+    assert len(master) == original_rows
+    assert master['SEQN'].is_unique
+    assert master['SEQN'].notna().all()
+    assert master.columns.is_unique
+
+    assert set(master['SEQN']) == base_ids
+
+    # --------------------------------------------------------
+    # 7. Save merged datasets to Google Drive
+    # --------------------------------------------------------
+
+    cycle_label = cycle.replace('-', '_')
+
+    parquet_path = (
+        MERGED_DIR / f'NHANES_{cycle_label}_Merged.parquet'
+    )
+
+    csv_path = (
+        MERGED_DIR / f'NHANES_{cycle_label}_Merged.csv'
+    )
+
+    master.to_parquet(
+        parquet_path,
+        index=False,
+        compression='snappy'
+    )
+
+    master.to_csv(
+        csv_path,
+        index=False
+    )
+
+    merged_datasets[cycle] = master
+
+    # --------------------------------------------------------
+    # 8. Generate cycle summary
+    # --------------------------------------------------------
+
+    missing_cells = int(
+        master.isna().sum().sum()
+    )
+
+    total_cells = master.shape[0] * master.shape[1]
+
+    integration_summary.append({
+        'Cycle': cycle,
+        'Datasets_Merged': len(parquet_files),
+        'Total_Participants': len(master),
+        'Adults_20_Plus': int(
+            (master['RIDAGEYR'] >= 20).sum()
+        ),
+        'Total_Columns': master.shape[1],
+        'Duplicate_SEQN': int(
+            master['SEQN'].duplicated().sum()
+        ),
+        'Missing_SEQN': int(
+            master['SEQN'].isna().sum()
+        ),
+        'Missing_Cells': missing_cells,
+        'Missing_Percentage':
+            100 * missing_cells / total_cells,
+        'Memory_MB':
+            master.memory_usage(deep=True).sum() / 1024**2
+    })
+
+    print("\nFinal merged dataset:")
+
+    print(f"Rows: {master.shape[0]:,}")
+    print(f"Columns: {master.shape[1]}")
+    print(f"Duplicate IDs: {master['SEQN'].duplicated().sum()}")
+
+    print(f"[SAVED] {parquet_path.name}")
+    print(f"[SAVED] {csv_path.name}")
+
+# ------------------------------------------------------------
+# 9. Create integration reports
+# ------------------------------------------------------------
+
+integration_summary_df = pd.DataFrame(
+    integration_summary
+)
+
+merge_log_df = pd.DataFrame(
+    merge_log
+)
+
+collision_log_df = pd.DataFrame(
+    collision_log,
+    columns=[
+        'Cycle',
+        'Dataset',
+        'Original_Variable',
+        'Renamed_Variable'
+    ]
+)
+
+variable_sources_df = pd.DataFrame(
+    variable_sources
+)
+
+# Identify unmatched source participants
+
+unmatched_df = merge_log_df[
+    merge_log_df['Unmatched_Source_IDs'] > 0
+].copy()
+
+# ------------------------------------------------------------
+# 10. Post-merge missing data assessment
+# ------------------------------------------------------------
+
+missing_reports = []
+
+for cycle, df in merged_datasets.items():
+
+    report = pd.DataFrame({
+        'Cycle': cycle,
+        'Variable': df.columns,
+        'Total_Records': len(df),
+        'Missing_Records': df.isna().sum().values,
+        'Valid_Records': df.notna().sum().values,
+        'Missing_Percentage':
+            df.isna().mean().values * 100
+    })
+
+    missing_reports.append(report)
+
+post_merge_missing_df = pd.concat(
+    missing_reports,
+    ignore_index=True
+)
+
+# ------------------------------------------------------------
+# 11. Save integration report
+# ------------------------------------------------------------
+
+report_path = (
+    REPORT_DIR / '03_Data_Integration_Report.xlsx'
+)
+
+with pd.ExcelWriter(
+    report_path,
+    engine='openpyxl'
+) as writer:
+
+    integration_summary_df.to_excel(
+        writer,
+        sheet_name='Integration_Summary',
+        index=False
+    )
+
+    merge_log_df.to_excel(
+        writer,
+        sheet_name='Merge_Log',
+        index=False
+    )
+
+    collision_log_df.to_excel(
+        writer,
+        sheet_name='Column_Collisions',
+        index=False
+    )
+
+    unmatched_df.to_excel(
+        writer,
+        sheet_name='Unmatched_IDs',
+        index=False
+    )
+
+    variable_sources_df.to_excel(
+        writer,
+        sheet_name='Variable_Sources',
+        index=False
+    )
+
+    post_merge_missing_df.to_excel(
+        writer,
+        sheet_name='Post_Merge_Missingness',
+        index=False
+    )
+
+# Save machine-readable reports
+
+variable_sources_df.to_csv(
+    REPORT_DIR / 'Variable_Sources.csv',
+    index=False
+)
+
+merge_log_df.to_csv(
+    REPORT_DIR / 'Merge_Log.csv',
+    index=False
+)
+
+post_merge_missing_df.to_csv(
+    REPORT_DIR / 'Post_Merge_Missingness.csv',
+    index=False
+)
+
+# ------------------------------------------------------------
+# 12. Final summary
+# ------------------------------------------------------------
+
+print("\n" + "=" * 80)
+print("FINAL DATA INTEGRATION SUMMARY")
+print("=" * 80)
+
+display(
+    integration_summary_df.round(3)
+)
+
+total_participants = int(
+    integration_summary_df['Total_Participants'].sum()
+)
+
+total_adults = int(
+    integration_summary_df['Adults_20_Plus'].sum()
+)
+
+print(f"Total participants: {total_participants:,}")
+print(f"Total adults (20+): {total_adults:,}")
+print(f"Completed merges: {len(merge_log_df)}")
+print(f"Column name collisions: {len(collision_log_df)}")
+print(f"Datasets with unmatched IDs: {len(unmatched_df)}")
+
+print("\nCOLUMN NAME COLLISIONS")
+
+if collision_log_df.empty:
+    print("No column name collisions detected.")
+else:
+    display(collision_log_df)
+
+print("\nUNMATCHED PARTICIPANT IDs")
+
+if unmatched_df.empty:
+    print("No unmatched source IDs detected.")
+else:
+    display(unmatched_df)
+
+# ------------------------------------------------------------
+# 13. Save checkpoint
+# ------------------------------------------------------------
+
+elapsed_time = time.time() - start_time
+
+requires_review = not unmatched_df.empty
+
+checkpoint = {
+    'Stage': 'Cell_4_Data_Integration',
+    'Status': (
+        'Requires_Review' if requires_review
+        else 'Completed'
+    ),
+    'Execution_Date': datetime.now().isoformat(),
+    'Cycles_Integrated': len(merged_datasets),
+    'Total_Participants': total_participants,
+    'Total_Adults_20_Plus': total_adults,
+    'Completed_Merges': len(merge_log_df),
+    'Column_Collisions': len(collision_log_df),
+    'Datasets_With_Unmatched_IDs': len(unmatched_df),
+    'Execution_Time_Seconds': elapsed_time
+}
+
+checkpoint_path = (
+    CHECKPOINT_DIR / 'Cell_4_Checkpoint.json'
+)
+
+with open(checkpoint_path, 'w') as f:
+    json.dump(checkpoint, f, indent=4)
+
+print(f"\n[OK] Integration report saved to:\n{report_path}")
+
+print(f"\n[OK] Merged datasets saved to:\n{MERGED_DIR}")
+
+print(f"\n[OK] Checkpoint saved to:\n{checkpoint_path}")
+
+print(f"\nExecution time: {elapsed_time:.2f} seconds")
+
+if requires_review:
+    print("\nCell 4 requires review of unmatched IDs.")
+else:
+    print("\nCell 4 completed successfully.")

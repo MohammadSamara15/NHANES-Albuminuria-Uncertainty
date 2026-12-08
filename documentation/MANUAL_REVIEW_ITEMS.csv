@@ -1,0 +1,10 @@
+Item,Details
+Notebook container changed since Cell 32A,"Whole-file changes may reflect autosave, execution outputs, metadata, or appended cells. Scientific source integrity is checked separately."
+Cell 29A and Cell 30,Not identified in the original research notebook. Confirm that manuscript results do not depend on unarchived versions of these proposed stages.
+Stage mapping,Review the source mapping report. Original source text and order are preserved regardless of detected stage labels.
+Original software environment,"Historical versions have been preserved, but the complete original training environment and dependency compatibility have not been independently verified."
+Cell 32A source hash mismatch,Administrative source excluded from the repository because its current source differs from the saved audit inventory. Expected SHA256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855; Observed SHA256: 56ef055d460158377340441dfe07d0779874827e4c60fc72dd54f0155e9ceda2. Scientific source verification remains mandatory.
+Citation metadata,Confirm software authors and author order before creating the final CITATION.cff file.
+Software licensing,Confirm MIT or another suitable software license with the relevant authors and rights holders.
+Absolute project paths,Retained deliberately for source integrity. The execution environment and directory structure are documented in README.md.
+Manual privacy review,Pattern screening cannot guarantee that all sensitive information has been detected.

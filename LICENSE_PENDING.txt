@@ -1,0 +1,17 @@
+SOFTWARE LICENSE PENDING
+
+The software license for this repository has not yet
+been finalized.
+
+Public release requires confirmation of the rights
+and permissions applicable to the source code.
+
+The authors should confirm the appropriate software
+license and any institutional requirements before
+public distribution.
+
+The original NHANES data are distributed separately
+and remain subject to applicable NCHS data-use terms.
+
+No open-source software license is granted by this
+pending-license notice.

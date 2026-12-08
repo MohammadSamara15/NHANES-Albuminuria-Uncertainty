@@ -1,0 +1,13 @@
+# PROVISIONAL CITATION METADATA
+# Confirm author names, author order, ORCID identifiers,
+# and software licensing before finalizing CITATION.cff.
+
+cff-version: 1.2.0
+message: "Please cite the associated manuscript and dataset."
+title: "NHANES Albuminuria Uncertainty"
+version: "1.0.0"
+type: software
+references:
+  - type: data
+    title: "Harmonized NHANES Analytical Datasets for Uncertainty-Aware Albuminuria Screening"
+    doi: "10.5281/zenodo.24984551"

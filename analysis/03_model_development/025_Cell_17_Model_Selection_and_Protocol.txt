@@ -1,0 +1,2247 @@
+
+# ============================================================
+# Cell 17: Model Selection and Protocol Specification
+# ============================================================
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import joblib
+import json
+import hashlib
+import sklearn
+import xgboost
+import lightgbm
+
+from pathlib import Path
+from datetime import datetime
+from IPython.display import display
+
+from sklearn.metrics import (
+    roc_auc_score,
+    average_precision_score,
+    brier_score_loss,
+    log_loss
+)
+
+# ------------------------------------------------------------
+# 1. Project directories
+# ------------------------------------------------------------
+
+BASE_DIR = Path('/content/drive/MyDrive/NHANES_Research')
+
+PARTITION_DIR = (
+    BASE_DIR / '02_Processed_Data' / 'Modeling_Partitions'
+)
+
+ADJUSTED_DIR = (
+    BASE_DIR / '02_Processed_Data' / 'Laboratory_Adjusted'
+)
+
+PROTOCOL_DIR = (
+    BASE_DIR / '07_Results' / 'Modeling_Protocol'
+)
+
+MODEL_RESULTS_DIR = (
+    BASE_DIR / '07_Results' / 'Model_Development'
+)
+
+WEIGHT_RESULTS_DIR = (
+    BASE_DIR / '07_Results' / 'Survey_Weighting'
+)
+
+LAB_RESULTS_DIR = (
+    BASE_DIR / '07_Results' / 'Laboratory_Corrections'
+)
+
+ORIGINAL_MODEL_DIR = (
+    BASE_DIR / '04_Models' / 'Optimized_Models'
+)
+
+WEIGHTED_MODEL_DIR = (
+    BASE_DIR / '04_Models' / 'Survey_Weighted_Models'
+)
+
+REPORT_DIR = (
+    BASE_DIR / '07_Results' / 'Model_Selection'
+)
+
+FIGURE_DIR = (
+    BASE_DIR / '08_Figures' / 'Model_Selection'
+)
+
+PREDICTION_DIR = (
+    REPORT_DIR / 'Selected_Model_Predictions'
+)
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+for directory in [
+    REPORT_DIR,
+    FIGURE_DIR,
+    PREDICTION_DIR,
+    CHECKPOINT_DIR
+]:
+    directory.mkdir(parents=True, exist_ok=True)
+
+RANDOM_SEED = 42
+TARGET = 'Albuminuria'
+
+# ------------------------------------------------------------
+# 2. Verify previous checkpoints
+# ------------------------------------------------------------
+
+required_checkpoints = [
+
+    'Cell_14_Checkpoint.json',
+    'Cell_15A_Checkpoint.json',
+    'Cell_15B_Checkpoint.json',
+    'Cell_16A_Checkpoint.json',
+    'Cell_16B_Checkpoint.json'
+
+]
+
+checkpoint_records = []
+
+for filename in required_checkpoints:
+
+    path = CHECKPOINT_DIR / filename
+
+    assert path.exists(), (
+        f"Missing checkpoint: {filename}"
+    )
+
+    with open(path) as f:
+        information = json.load(f)
+
+    checkpoint_records.append({
+
+        'Checkpoint': filename,
+
+        'Exists': True,
+
+        'Status': information.get(
+            'Status', 'Not specified'
+        )
+
+    })
+
+checkpoint_audit_df = pd.DataFrame(
+    checkpoint_records
+)
+
+# ------------------------------------------------------------
+# 3. Load previous model results
+# ------------------------------------------------------------
+
+original_results = pd.read_csv(
+    MODEL_RESULTS_DIR / 'All_Model_Results.csv'
+)
+
+weighted_results = pd.read_excel(
+
+    WEIGHT_RESULTS_DIR
+    / '15B_Weighted_Model_Training.xlsx',
+
+    sheet_name='All_Scenarios'
+
+)
+
+adjusted_results = pd.read_excel(
+
+    LAB_RESULTS_DIR
+    / '16B_Adjusted_Model_Evaluation.xlsx',
+
+    sheet_name='All_Model_Results'
+
+)
+
+assert len(original_results) == 20
+assert len(weighted_results) == 80
+assert len(adjusted_results) == 60
+
+assert original_results['Run_ID'].is_unique
+
+with open(
+
+    PROTOCOL_DIR
+    / 'Candidate_Modeling_Feature_Sets.json'
+
+) as f:
+
+    feature_sets = json.load(f)
+
+with open(
+
+    LAB_RESULTS_DIR
+    / 'CDC_Correction_Specification.json'
+
+) as f:
+
+    correction_spec = json.load(f)
+
+# ------------------------------------------------------------
+# 4. Load model validation data only
+# ------------------------------------------------------------
+
+validation = pd.read_parquet(
+    PARTITION_DIR / 'Model_Validation.parquet'
+)
+
+adjusted_validation = pd.read_parquet(
+
+    ADJUSTED_DIR
+    / 'Model_Validation_Adjusted.parquet'
+
+)
+
+assert len(validation) == 3327
+assert len(adjusted_validation) == 3327
+
+assert validation['Participant_ID'].is_unique
+assert adjusted_validation['Participant_ID'].is_unique
+
+assert validation['NHANES_Cycle'].eq(
+    '2017-2020'
+).all()
+
+assert adjusted_validation['NHANES_Cycle'].eq(
+    '2017-2020'
+).all()
+
+assert set(validation['Participant_ID']) == set(
+    adjusted_validation['Participant_ID']
+)
+
+validation = validation.reset_index(drop=True)
+
+adjusted_validation = (
+
+    adjusted_validation
+    .set_index('Participant_ID')
+    .loc[validation['Participant_ID']]
+    .reset_index()
+
+)
+
+for column in [
+
+    'Participant_ID',
+    'Albuminuria',
+    'UACR',
+    'MEC_Weight',
+    'Survey_Stratum',
+    'Survey_PSU'
+
+]:
+
+    pd.testing.assert_series_equal(
+
+        validation[column],
+
+        adjusted_validation[column]
+
+    )
+
+y = validation[TARGET].astype(int).to_numpy()
+
+assert set(np.unique(y)) == {0, 1}
+
+# ------------------------------------------------------------
+# 5. Prepare validation survey weights
+# ------------------------------------------------------------
+
+w_raw = validation['MEC_Weight'].to_numpy(
+    dtype=float
+)
+
+assert np.isfinite(w_raw).all()
+assert (w_raw > 0).all()
+
+full_cycle_counts = {
+
+    0: 7151,
+    1: 1168
+
+}
+
+partition_factors = {
+
+    outcome:
+
+        full_cycle_counts[outcome]
+        / int((y == outcome).sum())
+
+    for outcome in [0, 1]
+
+}
+
+w_adjusted = w_raw * np.array([
+
+    partition_factors[int(outcome)]
+
+    for outcome in y
+
+])
+
+assert np.isfinite(w_adjusted).all()
+assert (w_adjusted > 0).all()
+
+# ------------------------------------------------------------
+# 6. Define candidate models
+# ------------------------------------------------------------
+
+candidates = [
+
+    {
+        'Model_ID': 'M1',
+        'Feature_Set': 'Set_A',
+        'Algorithm': 'Random_Forest',
+        'Measurement_Scenario': 'Original',
+        'Role': 'Non_Laboratory_Screening',
+        'Priority': 'Secondary'
+    },
+
+    {
+        'Model_ID': 'M2',
+        'Feature_Set': 'Set_B',
+        'Algorithm': 'Random_Forest',
+        'Measurement_Scenario': 'Original',
+        'Role': 'Limited_Laboratory_Screening',
+        'Priority': 'Primary'
+    },
+
+    {
+        'Model_ID': 'M3',
+        'Feature_Set': 'Set_C',
+        'Algorithm': 'XGBoost',
+        'Measurement_Scenario': 'Original',
+        'Role': 'Comprehensive_Screening',
+        'Priority': 'Secondary'
+    },
+
+    {
+        'Model_ID': 'M4',
+        'Feature_Set': 'Set_C_Shift_Reduced',
+        'Algorithm': 'LightGBM',
+        'Measurement_Scenario': 'Original',
+        'Role': 'Shift_Aware_Screening',
+        'Priority': 'Primary'
+    },
+
+    {
+        'Model_ID': 'M5',
+        'Feature_Set': 'Set_C',
+        'Algorithm': 'XGBoost',
+        'Measurement_Scenario': 'CDC_Adjusted',
+        'Role': 'Measurement_Harmonization',
+        'Priority': 'Sensitivity'
+    },
+
+    {
+        'Model_ID': 'M6',
+        'Feature_Set': 'Set_B',
+        'Algorithm': 'Logistic_L2',
+        'Measurement_Scenario': 'Original',
+        'Role': 'Statistical_Benchmark',
+        'Priority': 'Benchmark'
+    }
+
+]
+
+# ------------------------------------------------------------
+# 7. Data leakage protection
+# ------------------------------------------------------------
+
+forbidden = {
+
+    'Albuminuria',
+    'Albuminuria_Category',
+    'UACR',
+    'UACR_Recalculated',
+    'UACR_Absolute_Difference',
+    'Urinary_Albumin',
+    'Urinary_Creatinine',
+    'Valid_UACR',
+    'Participant_ID',
+    'NHANES_Cycle',
+    'MEC_Weight',
+    'Phlebotomy_Weight',
+    'Survey_Stratum',
+    'Survey_PSU',
+    'Interview_Exam_Status',
+    'Study_Partition',
+    'Modeling_Partition'
+
+}
+
+for candidate in candidates:
+
+    features = feature_sets[
+        candidate['Feature_Set']
+    ]
+
+    assert len(features) == len(set(features))
+
+    assert not (
+        set(features) & forbidden
+    )
+
+    assert set(features).issubset(
+        validation.columns
+    )
+
+    assert set(features).issubset(
+        adjusted_validation.columns
+    )
+
+# ------------------------------------------------------------
+# 8. File integrity functions
+# ------------------------------------------------------------
+
+def file_hash(path):
+
+    digest = hashlib.sha256()
+
+    with open(path, 'rb') as f:
+
+        for block in iter(
+            lambda: f.read(1024 * 1024),
+            b''
+        ):
+
+            digest.update(block)
+
+    return digest.hexdigest()
+
+
+def save_json(data, path):
+
+    temp_path = path.with_suffix('.tmp')
+
+    with open(temp_path, 'w') as f:
+
+        json.dump(
+            data,
+            f,
+            indent=4,
+            default=str
+        )
+
+    temp_path.replace(path)
+
+# ------------------------------------------------------------
+# 9. Evaluation function
+# ------------------------------------------------------------
+
+def evaluate(y, probabilities, weights=None):
+
+    p = np.asarray(
+        probabilities,
+        dtype=float
+    )
+
+    assert len(y) == len(p)
+
+    assert np.isfinite(p).all()
+
+    assert (
+        (p >= 0) & (p <= 1)
+    ).all()
+
+    return {
+
+        'AUROC': float(
+            roc_auc_score(
+                y, p,
+                sample_weight=weights
+            )
+        ),
+
+        'AUPRC': float(
+            average_precision_score(
+                y, p,
+                sample_weight=weights
+            )
+        ),
+
+        'Brier_Score': float(
+            brier_score_loss(
+                y, p,
+                sample_weight=weights
+            )
+        ),
+
+        'Log_Loss': float(
+            log_loss(
+                y, p,
+                labels=[0, 1],
+                sample_weight=weights
+            )
+        )
+
+    }
+
+# ------------------------------------------------------------
+# 10. Verify models and reproduce validation results
+# ------------------------------------------------------------
+
+registry_records = []
+performance_records = []
+integrity_records = []
+
+predictions = validation[[
+
+    'Participant_ID',
+    'Albuminuria',
+    'MEC_Weight',
+    'Survey_Stratum',
+    'Survey_PSU'
+
+]].copy()
+
+predictions['Partition_Adjusted_Weight'] = (
+    w_adjusted
+)
+
+for candidate in candidates:
+
+    model_id = candidate['Model_ID']
+
+    feature_set = candidate['Feature_Set']
+
+    algorithm = candidate['Algorithm']
+
+    measurement = candidate[
+        'Measurement_Scenario'
+    ]
+
+    features = feature_sets[feature_set]
+
+    match = original_results.loc[
+
+        original_results['Feature_Set'].eq(
+            feature_set
+        )
+
+        & original_results['Model'].eq(
+            algorithm
+        )
+
+    ]
+
+    assert len(match) == 1, (
+        f"Model registry mismatch: {model_id}"
+    )
+
+    source_row = match.iloc[0]
+
+    run_id = source_row['Run_ID']
+
+    model_path = (
+
+        ORIGINAL_MODEL_DIR
+        / f'{run_id}.joblib'
+
+    )
+
+    assert model_path.exists()
+
+    print(
+        f"\nVerifying {model_id}: "
+        f"{algorithm} | {feature_set}"
+    )
+
+    model = joblib.load(model_path)
+
+    if hasattr(model, 'feature_names_in_'):
+
+        assert list(
+            model.feature_names_in_
+        ) == features
+
+    assert list(model.classes_) == [0, 1]
+
+    # Verify original model predictions.
+
+    p_original = model.predict_proba(
+
+        validation[features]
+
+    )[:, 1]
+
+    original_metrics = evaluate(
+        y, p_original
+    )
+
+    assert np.isclose(
+
+        original_metrics['AUROC'],
+
+        source_row['Validation_AUROC'],
+
+        atol=1e-8,
+
+        rtol=0
+
+    ), f"Original AUROC mismatch: {model_id}"
+
+    # Select the measurement scenario.
+
+    if measurement == 'CDC_Adjusted':
+
+        p = model.predict_proba(
+
+            adjusted_validation[features]
+
+        )[:, 1]
+
+        previous = adjusted_results.loc[
+
+            adjusted_results['Run_ID'].eq(
+                run_id
+            )
+
+            & adjusted_results['Training'].eq(
+                'Unweighted_Training'
+            )
+
+            & adjusted_results['Evaluation'].eq(
+                'Unweighted_Evaluation'
+            )
+
+            & adjusted_results['Scenario'].eq(
+                'Full_Measurement_Adjusted'
+            )
+
+        ]
+
+        assert len(previous) == 1
+
+        expected_auroc = float(
+            previous.iloc[0]['AUROC']
+        )
+
+    else:
+
+        p = p_original
+
+        expected_auroc = float(
+            source_row['Validation_AUROC']
+        )
+
+    unweighted_metrics = evaluate(
+        y, p
+    )
+
+    weighted_metrics = evaluate(
+        y, p, w_adjusted
+    )
+
+    assert np.isclose(
+
+        unweighted_metrics['AUROC'],
+
+        expected_auroc,
+
+        atol=1e-8,
+
+        rtol=0
+
+    ), f"Scenario AUROC mismatch: {model_id}"
+
+    # Save participant-level predictions.
+
+    predictions[
+        f'{model_id}_Raw_Probability'
+    ] = p
+
+    # Model registry.
+
+    registry_records.append({
+
+        **candidate,
+
+        'Run_ID': run_id,
+
+        'Predictors': len(features),
+
+        'Features': features,
+
+        'Training_Strategy': 'Unweighted',
+
+        'Model_Path': str(
+            model_path.relative_to(BASE_DIR)
+        ),
+
+        'Model_SHA256': file_hash(
+            model_path
+        ),
+
+        'Best_Parameters': str(
+            source_row['Best_Parameters']
+        ),
+
+        'Development_CV_AUROC': float(
+            source_row['CV_AUROC']
+        ),
+
+        'Development_CV_AUROC_SD': float(
+            source_row['CV_AUROC_SD']
+        ),
+
+        'Requires_Laboratory_Adjustment':
+
+            measurement == 'CDC_Adjusted',
+
+        'Temporal_Test_Approval':
+
+            'Pending_Laboratory_Review'
+
+            if measurement == 'CDC_Adjusted'
+
+            else 'Pending_Final_Protocol_Lock'
+
+    })
+
+    # Performance records.
+
+    for evaluation, metrics in [
+
+        ('Unweighted', unweighted_metrics),
+
+        ('Survey_Weighted', weighted_metrics)
+
+    ]:
+
+        performance_records.append({
+
+            'Model_ID': model_id,
+
+            'Algorithm': algorithm,
+
+            'Feature_Set': feature_set,
+
+            'Measurement_Scenario': measurement,
+
+            'Priority': candidate['Priority'],
+
+            'Predictors': len(features),
+
+            'Evaluation': evaluation,
+
+            'Validation_N': len(y),
+
+            **metrics
+
+        })
+
+    integrity_records.append({
+
+        'Model_ID': model_id,
+
+        'Model_File_Exists': True,
+
+        'Original_AUROC_Reproduced': True,
+
+        'Scenario_AUROC_Reproduced': True,
+
+        'Feature_Name_Check': 'Passed',
+
+        'Expected_AUROC': expected_auroc,
+
+        'Reproduced_AUROC':
+            unweighted_metrics['AUROC'],
+
+        'Absolute_Difference': abs(
+
+            expected_auroc
+            - unweighted_metrics['AUROC']
+
+        )
+
+    })
+
+    print(
+        "Unweighted AUROC:",
+        round(unweighted_metrics['AUROC'], 5)
+    )
+
+    print(
+        "Weighted AUROC:",
+        round(weighted_metrics['AUROC'], 5)
+    )
+
+    print("[OK] Model verified.")
+
+registry_df = pd.DataFrame(
+    registry_records
+)
+
+performance_df = pd.DataFrame(
+    performance_records
+)
+
+integrity_df = pd.DataFrame(
+    integrity_records
+)
+
+assert len(registry_df) == 6
+assert len(performance_df) == 12
+
+assert registry_df['Model_ID'].is_unique
+
+predictions.to_parquet(
+
+    PREDICTION_DIR
+    / 'Cell17_Validation_Predictions.parquet',
+
+    index=False
+
+)
+
+# ------------------------------------------------------------
+# 11. Rank selected models by evaluation strategy
+# ------------------------------------------------------------
+
+performance_df['AUROC_Rank'] = (
+
+    performance_df.groupby(
+        'Evaluation'
+    )['AUROC']
+
+    .rank(
+        ascending=False,
+        method='min'
+    )
+
+    .astype(int)
+
+)
+
+performance_df['AUPRC_Rank'] = (
+
+    performance_df.groupby(
+        'Evaluation'
+    )['AUPRC']
+
+    .rank(
+        ascending=False,
+        method='min'
+    )
+
+    .astype(int)
+
+)
+
+performance_df['Brier_Rank'] = (
+
+    performance_df.groupby(
+        'Evaluation'
+    )['Brier_Score']
+
+    .rank(
+        ascending=True,
+        method='min'
+    )
+
+    .astype(int)
+
+)
+
+performance_df['Log_Loss_Rank'] = (
+
+    performance_df.groupby(
+        'Evaluation'
+    )['Log_Loss']
+
+    .rank(
+        ascending=True,
+        method='min'
+    )
+
+    .astype(int)
+
+)
+
+# ------------------------------------------------------------
+# 12. Define primary and secondary comparisons
+# ------------------------------------------------------------
+
+comparison_specs = [
+
+    {
+        'Comparison_ID': 'C1',
+        'Reference_Model': 'M2',
+        'Comparison_Model': 'M4',
+        'Priority': 'Primary',
+        'Question':
+            'Limited laboratory versus shift-aware screening'
+    },
+
+    {
+        'Comparison_ID': 'C2',
+        'Reference_Model': 'M1',
+        'Comparison_Model': 'M2',
+        'Priority': 'Secondary',
+        'Question':
+            'Incremental value of limited laboratory predictors'
+    },
+
+    {
+        'Comparison_ID': 'C3',
+        'Reference_Model': 'M3',
+        'Comparison_Model': 'M4',
+        'Priority': 'Secondary',
+        'Question':
+            'Full versus shift-reduced screening strategies'
+    },
+
+    {
+        'Comparison_ID': 'C4',
+        'Reference_Model': 'M3',
+        'Comparison_Model': 'M5',
+        'Priority': 'Sensitivity',
+        'Question':
+            'Effect of laboratory measurement harmonization'
+    },
+
+    {
+        'Comparison_ID': 'C5',
+        'Reference_Model': 'M6',
+        'Comparison_Model': 'M2',
+        'Priority': 'Secondary',
+        'Question':
+            'Random forest versus logistic regression using Set B'
+    }
+
+]
+
+comparison_records = []
+
+for spec in comparison_specs:
+
+    for evaluation in [
+
+        'Unweighted',
+        'Survey_Weighted'
+
+    ]:
+
+        subset = performance_df.loc[
+
+            performance_df['Evaluation'].eq(
+                evaluation
+            )
+
+        ].set_index('Model_ID')
+
+        reference = subset.loc[
+            spec['Reference_Model']
+        ]
+
+        comparison = subset.loc[
+            spec['Comparison_Model']
+        ]
+
+        record = {
+
+            **spec,
+
+            'Evaluation': evaluation
+
+        }
+
+        for metric in [
+
+            'AUROC',
+            'AUPRC',
+            'Brier_Score',
+            'Log_Loss'
+
+        ]:
+
+            record[f'Reference_{metric}'] = (
+                reference[metric]
+            )
+
+            record[f'Comparison_{metric}'] = (
+                comparison[metric]
+            )
+
+            record[f'Difference_{metric}'] = (
+
+                comparison[metric]
+                - reference[metric]
+
+            )
+
+        comparison_records.append(record)
+
+comparison_df = pd.DataFrame(
+    comparison_records
+)
+
+# ------------------------------------------------------------
+# 13. Retain algorithm-matched sensitivity comparisons
+# ------------------------------------------------------------
+# These comparisons isolate feature-set changes more closely
+# than comparisons between different algorithms.
+#
+# Hyperparameters may still differ between feature sets.
+
+matched_records = []
+
+for keys, group in adjusted_results.groupby([
+
+    'Model',
+    'Training',
+    'Evaluation'
+
+]):
+
+    algorithm, training, evaluation = keys
+
+    indexed = group.set_index('Scenario')
+
+    required = {
+
+        'Full_Original',
+        'Shift_Reduced',
+        'Full_Measurement_Adjusted'
+
+    }
+
+    assert required.issubset(
+        indexed.index
+    )
+
+    matched_records.append({
+
+        'Algorithm': algorithm,
+
+        'Training': training,
+
+        'Evaluation': evaluation,
+
+        'Original_AUROC':
+
+            indexed.loc[
+                'Full_Original', 'AUROC'
+            ],
+
+        'Reduced_AUROC':
+
+            indexed.loc[
+                'Shift_Reduced', 'AUROC'
+            ],
+
+        'Adjusted_AUROC':
+
+            indexed.loc[
+                'Full_Measurement_Adjusted',
+                'AUROC'
+            ],
+
+        'Reduced_Minus_Original':
+
+            indexed.loc[
+                'Shift_Reduced', 'AUROC'
+            ]
+
+            - indexed.loc[
+                'Full_Original', 'AUROC'
+            ],
+
+        'Adjusted_Minus_Original':
+
+            indexed.loc[
+                'Full_Measurement_Adjusted',
+                'AUROC'
+            ]
+
+            - indexed.loc[
+                'Full_Original', 'AUROC'
+            ]
+
+    })
+
+matched_df = pd.DataFrame(
+    matched_records
+)
+
+# ------------------------------------------------------------
+# 14. Specify probability calibration protocol
+# ------------------------------------------------------------
+
+calibration_protocol = {
+
+    'Calibration_Partition':
+        'Probability_Calibration.parquet',
+
+    'Expected_Calibration_N': 2496,
+
+    'Candidate_Methods': [
+
+        'Uncalibrated',
+
+        'Platt_Scaling',
+
+        'Isotonic_Regression'
+
+    ],
+
+    'Method_Selection': {
+
+        'Procedure':
+            'Five-fold stratified cross-validation '
+            'within probability calibration partition',
+
+        'Primary_Metric':
+            'Out-of-fold Brier Score',
+
+        'Secondary_Metric':
+            'Out-of-fold Log Loss',
+
+        'Tie_Breaking':
+            'Prefer simpler calibration method '
+            'when Brier scores differ by less than 0.0001',
+
+        'Refit':
+            'Fit selected calibrator using full '
+            'probability calibration partition'
+
+    },
+
+    'Primary_Calibration_Fitting':
+        'Unweighted',
+
+    'Weighted_Calibration':
+        'Sensitivity analysis',
+
+    'Calibration_Evaluation_Metrics': [
+
+        'Brier_Score',
+
+        'Log_Loss',
+
+        'Calibration_Intercept',
+
+        'Calibration_Slope',
+
+        'Expected_Calibration_Error',
+
+        'Reliability_Diagram'
+
+    ],
+
+    'ECE_Bins': 10,
+
+    'ECE_Binning':
+        'Equal width probability bins',
+
+    'Probability_Clipping_For_Logit': 1e-6,
+
+    'Base_Model_Retraining': False,
+
+    'Temporal_Test_Used_For_Selection': False
+
+}
+
+# ------------------------------------------------------------
+# 15. Specify conformal prediction protocol
+# ------------------------------------------------------------
+
+conformal_protocol = {
+
+    'Calibration_Partition':
+        'Conformal_Calibration.parquet',
+
+    'Expected_Conformal_N': 2496,
+
+    'Method':
+        'Split conformal classification',
+
+    'Nonconformity_Score':
+        '1 - calibrated probability of observed class',
+
+    'Primary_Alpha': 0.10,
+
+    'Sensitivity_Alpha_Values': [
+
+        0.05,
+        0.20
+
+    ],
+
+    'Quantile_Rule':
+        'Finite-sample corrected conformal quantile',
+
+    'Prediction_Set_Labels': [
+
+        0,
+        1
+
+    ],
+
+    'Class_Conditional_Conformal':
+        'Secondary sensitivity analysis',
+
+    'Metrics': [
+
+        'Empirical_Marginal_Coverage',
+
+        'Class_Conditional_Coverage',
+
+        'Average_Prediction_Set_Size',
+
+        'Singleton_Rate',
+
+        'Ambiguous_Set_Rate',
+
+        'Empty_Set_Rate'
+
+    ],
+
+    'Survey_Weighted_Coverage':
+        'Descriptive population-oriented evaluation',
+
+    'Exchangeability_Caveat':
+        'Temporal distribution shift and complex survey '
+        'sampling may invalidate nominal conformal '
+        'coverage guarantees. Coverage must be evaluated '
+        'empirically.',
+
+    'Temporal_Test_Threshold_Tuning': False
+
+}
+
+# ------------------------------------------------------------
+# 16. Specify selective prediction protocol
+# ------------------------------------------------------------
+
+selective_protocol = {
+
+    'Primary_Method':
+        'Conformal singleton acceptance',
+
+    'Accept':
+        'Prediction set contains exactly one class',
+
+    'Abstain':
+        'Prediction set contains zero or two classes',
+
+    'Secondary_Method':
+        'Calibrated maximum class probability',
+
+    'Confidence_Threshold_Grid': [
+
+        0.50,
+        0.55,
+        0.60,
+        0.65,
+        0.70,
+        0.75,
+        0.80,
+        0.85,
+        0.90,
+        0.95
+
+    ],
+
+    'Threshold_Development_Partition':
+        'Conformal_Calibration',
+
+    'Metrics': [
+
+        'Coverage',
+
+        'Selective_Classification_Error',
+
+        'Risk_Coverage_Curve',
+
+        'Area_Under_Risk_Coverage_Curve',
+
+        'Accepted_Case_Sensitivity',
+
+        'Accepted_Case_Specificity',
+
+        'Positive_Case_Abstention_Rate',
+
+        'Negative_Case_Abstention_Rate'
+
+    ],
+
+    'Abstention_Interpretation':
+        'Refer for definitive UACR testing or '
+        'clinical review; not a negative prediction',
+
+    'Temporal_Test_Threshold_Tuning': False
+
+}
+
+# ------------------------------------------------------------
+# 17. Specify clinical decision utility protocol
+# ------------------------------------------------------------
+
+clinical_protocol = {
+
+    'Primary_Clinical_Action':
+        'Recommend confirmatory UACR testing',
+
+    'Outcome':
+        'Albuminuria defined by observed UACR >= 30 mg/g',
+
+    'Primary_DCA_Threshold_Min': 0.05,
+
+    'Primary_DCA_Threshold_Max': 0.30,
+
+    'Threshold_Step': 0.01,
+
+    'Threshold_Range_Status':
+        'Proposed exploratory range; requires clinical '
+        'justification before final protocol lock',
+
+    'Comparator_Strategies': [
+
+        'Test_All',
+
+        'Test_None',
+
+        'Model_Guided_Testing',
+
+        'Model_Guided_Testing_With_Abstention_Referral'
+
+    ],
+
+    'Abstention_Policy':
+        'Refer all abstained cases for UACR testing',
+
+    'DCA_Denominator':
+        'All eligible participants including abstained cases',
+
+    'Economic_Cost_Analysis': False,
+
+    'Clinical_Deployment_Claim': False
+
+}
+
+# ------------------------------------------------------------
+# 18. Specify survey weighting protocol
+# ------------------------------------------------------------
+
+survey_protocol = {
+
+    'Primary_Training':
+        'Unweighted',
+
+    'Primary_Population_Oriented_Evaluation':
+        'Survey weighted',
+
+    'Unweighted_Evaluation':
+        'Reported alongside weighted evaluation',
+
+    'Weighted_Training':
+        'Fixed-hyperparameter sensitivity analysis',
+
+    '2015_2016_Weight':
+        'WTMEC2YR',
+
+    '2017_2020_Weight':
+        'WTMECPRP',
+
+    '2021_2023_Set_A_Weight':
+        'WTMEC2YR',
+
+    '2021_2023_Laboratory_Model_Weight':
+        'WTPH2YR',
+
+    'Common_Population_Comparison':
+        'Use common eligible participants and common '
+        'appropriate phlebotomy weights when comparing '
+        'laboratory and non-laboratory models',
+
+    'Validation_Partition_Adjustment':
+        'Inverse outcome-stratified inclusion probability',
+
+    'Stratum_Variable':
+        'Survey_Stratum',
+
+    'PSU_Variable':
+        'Survey_PSU',
+
+    'Outcome_Nonresponse_Adjustment':
+        'Pending assessment among examined participants',
+
+    'Estimand_Limitation':
+        'Performance conditional on observed UACR; '
+        'population representativeness depends on '
+        'weight eligibility and nonresponse assumptions',
+
+    'Final_Weight_Approval': False
+
+}
+
+# ------------------------------------------------------------
+# 19. Specify laboratory correction protocol
+# ------------------------------------------------------------
+
+laboratory_protocol = {
+
+    'Reference_Cycle':
+        '2015-2016',
+
+    'Primary_Measurement_Strategy':
+        'Original published laboratory measurements',
+
+    'Harmonization_Role':
+        'Sensitivity analysis',
+
+    '2017_2020_Correction_Specification':
+        correction_spec,
+
+    'Correction_Specification_SHA256':
+
+        file_hash(
+
+            LAB_RESULTS_DIR
+            / 'CDC_Correction_Specification.json'
+
+        ),
+
+    '2021_2023_Corrections':
+        'Pending final source and published scale verification',
+
+    'BUN':
+        'Retain original measurements pending unit review',
+
+    'hsCRP':
+        'Retain original measurements pending bridging review',
+
+    'Albumin_Rounding':
+        'Diagnostic only; not used in model predictions',
+
+    'Correction_Uncertainty_Propagation':
+        False,
+
+    'Adjusted_Model_Temporal_Test_Enabled':
+        False,
+
+    'Final_Laboratory_Approval':
+        False
+
+}
+
+# ------------------------------------------------------------
+# 20. Statistical inference and subgroup protocol
+# ------------------------------------------------------------
+
+inference_protocol = {
+
+    'Confidence_Level': 0.95,
+
+    'Primary_Comparisons': [
+
+        'M4 versus M2: AUROC',
+
+        'M4 versus M2: Brier Score after calibration'
+
+    ],
+
+    'Paired_Comparisons': True,
+
+    'Bootstrap_Replicates_Proposed': 2000,
+
+    'Survey_Design_Method':
+        'Stratified PSU-level resampling or appropriate '
+        'survey replicate-weight method; implementation '
+        'must be verified before final protocol lock',
+
+    'Multiplicity_Adjustment':
+        'Holm correction for primary inferential comparisons',
+
+    'Secondary_Comparisons':
+        'Exploratory effect estimates and confidence intervals',
+
+    'Subgroup_Variables': [
+
+        'Age',
+
+        'Sex',
+
+        'Race_Ethnicity'
+
+    ],
+
+    'Age_Groups': [
+
+        '20-39',
+
+        '40-59',
+
+        '60+'
+
+    ],
+
+    'Minimum_Subgroup_N': 100,
+
+    'Minimum_Positive_Cases': 20,
+
+    'Minimum_Negative_Cases': 20,
+
+    'Small_Subgroup_Policy':
+        'Flag unstable estimates; avoid definitive '
+        'comparative conclusions',
+
+    'SHAP_Analysis':
+        'Model-specific explanation with development-derived '
+        'background data and explicit feature aggregation',
+
+    'Causal_Interpretation': False
+
+}
+
+# ------------------------------------------------------------
+# 21. Assemble complete research protocol
+# ------------------------------------------------------------
+
+research_protocol = {
+
+    'Study_Title':
+
+        'Uncertainty-Aware Machine Learning for Renal '
+        'Dysfunction Screening: Temporal Generalizability, '
+        'Probability Calibration, and Clinical Decision Utility',
+
+    'Protocol_Version':
+        '17.0_Draft',
+
+    'Created_At':
+        datetime.now().isoformat(),
+
+    'Random_Seed':
+        RANDOM_SEED,
+
+    'Status':
+        'Candidate_Models_Frozen_Final_Protocol_Pending',
+
+    'Primary_Outcome': {
+
+        'Name': 'Albuminuria',
+
+        'Definition': 'Official UACR >= 30 mg/g',
+
+        'Population': 'Adults aged 20 years or older',
+
+        'Interpretation':
+            'Single-measurement albuminuria screening; '
+            'not confirmed chronic kidney disease'
+
+    },
+
+    'Data_Partitions': {
+
+        'Development': {
+
+            'Cycle': '2015-2016',
+
+            'Expected_N': 5347,
+
+            'Purpose':
+                'Model fitting and hyperparameter optimization'
+
+        },
+
+        'Model_Validation': {
+
+            'Cycle': '2017-2020',
+
+            'Expected_N': 3327,
+
+            'Purpose':
+                'Candidate model and strategy selection'
+
+        },
+
+        'Probability_Calibration': {
+
+            'Cycle': '2017-2020',
+
+            'Expected_N': 2496,
+
+            'Purpose':
+                'Calibration method selection and fitting'
+
+        },
+
+        'Conformal_Calibration': {
+
+            'Cycle': '2017-2020',
+
+            'Expected_N': 2496,
+
+            'Purpose':
+                'Conformal calibration and selective policy analysis'
+
+        },
+
+        'Temporal_Test': {
+
+            'Cycle': '2021-2023',
+
+            'Expected_N': 5910,
+
+            'Purpose':
+                'Final independent temporal evaluation',
+
+            'Access_Allowed': False
+
+        }
+
+    },
+
+    'Candidate_Models':
+        registry_records,
+
+    'Primary_Models': [
+
+        'M2',
+        'M4'
+
+    ],
+
+    'Primary_Comparison':
+        'M4 versus M2',
+
+    'Probability_Calibration':
+        calibration_protocol,
+
+    'Conformal_Prediction':
+        conformal_protocol,
+
+    'Selective_Prediction':
+        selective_protocol,
+
+    'Clinical_Decision_Utility':
+        clinical_protocol,
+
+    'Survey_Weighting':
+        survey_protocol,
+
+    'Laboratory_Harmonization':
+        laboratory_protocol,
+
+    'Statistical_Inference':
+        inference_protocol,
+
+    'Software_Versions': {
+
+        'Scikit_Learn': sklearn.__version__,
+
+        'XGBoost': xgboost.__version__,
+
+        'LightGBM': lightgbm.__version__
+
+    },
+
+    'Final_Protocol_Locked': False,
+
+    'Temporal_Test_Opened': False
+
+}
+
+# ------------------------------------------------------------
+# 22. Save machine-readable model registry
+# ------------------------------------------------------------
+
+registry_path = (
+    REPORT_DIR / 'Selected_Model_Registry.json'
+)
+
+save_json(
+
+    {
+
+        'Registry_Version': '17.0',
+
+        'Primary_Models': ['M2', 'M4'],
+
+        'Models': registry_records,
+
+        'Temporal_Test_Access_Allowed': False
+
+    },
+
+    registry_path
+
+)
+
+protocol_path = (
+    REPORT_DIR / 'Research_Protocol_v17.json'
+)
+
+save_json(
+    research_protocol,
+    protocol_path
+)
+
+# ------------------------------------------------------------
+# 23. Create protocol approval checklist
+# ------------------------------------------------------------
+
+approval_df = pd.DataFrame([
+
+    {
+        'Item': 'Candidate model selection',
+        'Status': 'Completed',
+        'Required_Before_Test': True
+    },
+
+    {
+        'Item': 'Model file integrity verification',
+        'Status': 'Completed',
+        'Required_Before_Test': True
+    },
+
+    {
+        'Item': 'Probability calibration',
+        'Status': 'Pending',
+        'Required_Before_Test': True
+    },
+
+    {
+        'Item': 'Conformal calibration',
+        'Status': 'Pending',
+        'Required_Before_Test': True
+    },
+
+    {
+        'Item': 'Selective prediction policy',
+        'Status': 'Pending',
+        'Required_Before_Test': True
+    },
+
+    {
+        'Item': 'Clinical threshold justification',
+        'Status': 'Pending',
+        'Required_Before_Test': True
+    },
+
+    {
+        'Item': '2021-2023 laboratory correction approval',
+        'Status': 'Pending',
+        'Required_Before_Test': True
+    },
+
+    {
+        'Item': 'Final survey weight eligibility rules',
+        'Status': 'Pending',
+        'Required_Before_Test': True
+    },
+
+    {
+        'Item': 'Outcome nonresponse assessment',
+        'Status': 'Pending',
+        'Required_Before_Test': True
+    },
+
+    {
+        'Item': 'Survey design-aware inference method',
+        'Status': 'Pending',
+        'Required_Before_Test': True
+    },
+
+    {
+        'Item': 'Final protocol lock',
+        'Status': 'Pending',
+        'Required_Before_Test': True
+    }
+
+])
+
+# ------------------------------------------------------------
+# 24. Protocol summary for Excel report
+# ------------------------------------------------------------
+
+protocol_records = []
+
+protocol_sections = {
+
+    'Probability_Calibration':
+        calibration_protocol,
+
+    'Conformal_Prediction':
+        conformal_protocol,
+
+    'Selective_Prediction':
+        selective_protocol,
+
+    'Clinical_Decision_Utility':
+        clinical_protocol,
+
+    'Survey_Weighting':
+        survey_protocol,
+
+    'Laboratory_Harmonization':
+        laboratory_protocol,
+
+    'Statistical_Inference':
+        inference_protocol
+
+}
+
+for section, specification in protocol_sections.items():
+
+    for item, value in specification.items():
+
+        protocol_records.append({
+
+            'Section': section,
+
+            'Item': item,
+
+            'Specification':
+
+                json.dumps(
+                    value,
+                    default=str
+                )
+
+                if isinstance(value, (list, dict))
+
+                else str(value)
+
+        })
+
+protocol_df = pd.DataFrame(
+    protocol_records
+)
+
+# ------------------------------------------------------------
+# 25. Plot selected model discrimination
+# ------------------------------------------------------------
+
+plot_df = performance_df.pivot(
+
+    index='Model_ID',
+
+    columns='Evaluation',
+
+    values='AUROC'
+
+).reindex([
+
+    'M1', 'M2', 'M3',
+    'M4', 'M5', 'M6'
+
+])
+
+fig, ax = plt.subplots(
+    figsize=(10, 6)
+)
+
+plot_df.plot(
+
+    kind='bar',
+
+    ax=ax,
+
+    rot=0,
+
+    color=['#64748b', '#0d9488']
+
+)
+
+ax.set_ylabel('Validation AUROC')
+
+ax.set_xlabel('Selected Model')
+
+ax.set_title(
+    'Discrimination of Selected Candidate Models'
+)
+
+ax.set_ylim(
+    0.65,
+    min(1, plot_df.max().max() + 0.04)
+)
+
+ax.grid(
+    axis='y',
+    alpha=0.2
+)
+
+ax.legend()
+
+plt.tight_layout()
+
+for extension in ['png', 'pdf']:
+
+    fig.savefig(
+
+        FIGURE_DIR
+        / f'17_Selected_Model_AUROC.{extension}',
+
+        dpi=300,
+
+        bbox_inches='tight'
+
+    )
+
+plt.show()
+plt.close(fig)
+
+# ------------------------------------------------------------
+# 26. Plot weighted probability performance
+# ------------------------------------------------------------
+
+weighted_plot = performance_df.loc[
+
+    performance_df['Evaluation'].eq(
+        'Survey_Weighted'
+    )
+
+].sort_values('Model_ID')
+
+fig, ax = plt.subplots(
+    figsize=(10, 6)
+)
+
+ax.bar(
+
+    weighted_plot['Model_ID'],
+
+    weighted_plot['Brier_Score'],
+
+    color='#2563eb'
+
+)
+
+ax.set_ylabel('Survey-Weighted Brier Score')
+
+ax.set_xlabel('Selected Model')
+
+ax.set_title(
+    'Probability Accuracy Before Calibration'
+)
+
+ax.grid(
+    axis='y',
+    alpha=0.2
+)
+
+plt.tight_layout()
+
+for extension in ['png', 'pdf']:
+
+    fig.savefig(
+
+        FIGURE_DIR
+        / f'17_Selected_Model_Brier.{extension}',
+
+        dpi=300,
+
+        bbox_inches='tight'
+
+    )
+
+plt.show()
+plt.close(fig)
+
+# ------------------------------------------------------------
+# 27. Prepare feature-level registry
+# ------------------------------------------------------------
+
+feature_records = []
+
+for record in registry_records:
+
+    for position, feature in enumerate(
+
+        record['Features'],
+
+        start=1
+
+    ):
+
+        feature_records.append({
+
+            'Model_ID':
+                record['Model_ID'],
+
+            'Feature_Set':
+                record['Feature_Set'],
+
+            'Feature_Position':
+                position,
+
+            'Feature':
+                feature
+
+        })
+
+feature_registry_df = pd.DataFrame(
+    feature_records
+)
+
+# ------------------------------------------------------------
+# 28. Save Excel and CSV reports
+# ------------------------------------------------------------
+
+excel_registry_df = registry_df.copy()
+
+excel_registry_df['Features'] = (
+
+    excel_registry_df['Features']
+
+    .apply(
+        lambda x: ', '.join(x)
+    )
+
+)
+
+reports = {
+
+    'Selected_Models':
+        excel_registry_df,
+
+    'Validation_Performance':
+        performance_df,
+
+    'Primary_Comparisons':
+        comparison_df,
+
+    'Matched_Sensitivity':
+        matched_df,
+
+    'Feature_Registry':
+        feature_registry_df,
+
+    'Model_Integrity':
+        integrity_df,
+
+    'Protocol_Specification':
+        protocol_df,
+
+    'Approval_Checklist':
+        approval_df,
+
+    'Checkpoint_Audit':
+        checkpoint_audit_df
+
+}
+
+report_path = (
+
+    REPORT_DIR
+    / '17_Model_Selection_and_Protocol.xlsx'
+
+)
+
+with pd.ExcelWriter(
+
+    report_path,
+
+    engine='openpyxl'
+
+) as writer:
+
+    for name, table in reports.items():
+
+        table.to_excel(
+
+            writer,
+
+            sheet_name=name,
+
+            index=False
+
+        )
+
+        table.to_csv(
+
+            REPORT_DIR
+            / f'Cell17_{name}.csv',
+
+            index=False
+
+        )
+
+# ------------------------------------------------------------
+# 29. Save checkpoint
+# ------------------------------------------------------------
+
+checkpoint = {
+
+    'Stage':
+        'Cell_17_Model_Selection',
+
+    'Status':
+        'Candidate_Models_Frozen',
+
+    'Execution_Date':
+        datetime.now().isoformat(),
+
+    'Candidate_Models':
+        len(registry_df),
+
+    'Unique_Base_Model_Files':
+        registry_df['Model_Path'].nunique(),
+
+    'Primary_Models': [
+        'M2', 'M4'
+    ],
+
+    'Validation_N':
+        len(validation),
+
+    'Evaluation_Records':
+        len(performance_df),
+
+    'All_Model_Integrity_Checks_Passed':
+        True,
+
+    'Model_Registry_SHA256':
+        file_hash(registry_path),
+
+    'Research_Protocol_SHA256':
+        file_hash(protocol_path),
+
+    'Models_Retrained':
+        False,
+
+    'Original_Models_Modified':
+        False,
+
+    'Probability_Calibration_Performed':
+        False,
+
+    'Conformal_Calibration_Performed':
+        False,
+
+    'Probability_Calibration_Data_Loaded':
+        False,
+
+    'Conformal_Calibration_Data_Loaded':
+        False,
+
+    'Temporal_Test_Loaded':
+        False,
+
+    'Temporal_Test_Access_Allowed':
+        False,
+
+    'Final_Laboratory_Approval':
+        False,
+
+    'Final_Survey_Weight_Approval':
+        False,
+
+    'Final_Protocol_Locked':
+        False
+
+}
+
+save_json(
+
+    checkpoint,
+
+    CHECKPOINT_DIR
+    / 'Cell_17_Checkpoint.json'
+
+)
+
+# ------------------------------------------------------------
+# 30. Display final results
+# ------------------------------------------------------------
+
+print("\n" + "=" * 70)
+
+print("MODEL SELECTION AND PROTOCOL SUMMARY")
+
+print("=" * 70)
+
+for key, value in checkpoint.items():
+
+    print(f"{key}: {value}")
+
+print("\nSELECTED MODELS")
+
+display(
+
+    registry_df[[
+
+        'Model_ID',
+
+        'Algorithm',
+
+        'Feature_Set',
+
+        'Predictors',
+
+        'Measurement_Scenario',
+
+        'Priority'
+
+    ]]
+
+)
+
+print("\nVALIDATION PERFORMANCE")
+
+display(
+
+    performance_df[[
+
+        'Model_ID',
+
+        'Evaluation',
+
+        'AUROC',
+
+        'AUPRC',
+
+        'Brier_Score',
+
+        'Log_Loss',
+
+        'AUROC_Rank'
+
+    ]].round(5)
+
+)
+
+print("\nPRIMARY MODEL COMPARISON")
+
+display(
+
+    comparison_df.loc[
+
+        comparison_df['Comparison_ID'].eq('C1')
+
+    ].round(5)
+
+)
+
+print("\nMODEL INTEGRITY AUDIT")
+
+display(
+    integrity_df
+)
+
+print("\nPROTOCOL APPROVAL CHECKLIST")
+
+display(
+    approval_df
+)
+
+print(f"\n[OK] Excel report:\n{report_path}")
+
+print(f"\n[OK] Model registry:\n{registry_path}")
+
+print(f"\n[OK] Research protocol:\n{protocol_path}")
+
+print("\nCell 17 completed successfully.")
+
+print(
+    "\nTemporal test remains reserved."
+)

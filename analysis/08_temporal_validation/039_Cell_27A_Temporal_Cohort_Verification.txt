@@ -1,0 +1,4201 @@
+
+# ============================================================
+# CELL 27A — TEMPORAL COHORT AND SURVEY DESIGN VERIFICATION
+# NHANES 2021–2023
+# Version 27A.1
+#
+# No model prediction
+# No model retraining
+# No probability recalibration
+# No conformal threshold refitting
+# No predictive performance evaluation
+# ============================================================
+
+import json
+import hashlib
+import time
+import re
+import os
+
+import numpy as np
+import pandas as pd
+
+from pathlib import Path
+from datetime import datetime, timezone
+from bs4 import BeautifulSoup
+from IPython.display import display
+
+START_TIME = time.time()
+
+VERSION = '27A.1'
+
+RANDOM_SEED = 42
+
+EXPECTED_TEST_N = 5910
+
+PRIMARY_MODELS = ['M2', 'M4']
+
+EXPECTED_MODELS = ['M1', 'M2', 'M3', 'M4', 'M6']
+
+# Keep False until official documentation has been reviewed.
+# This prevents Cell 27B from starting prematurely.
+
+DOCUMENTATION_APPROVED = False
+
+# ============================================================
+# 1. DIRECTORIES
+# ============================================================
+
+BASE_DIR = Path(
+    '/content/drive/MyDrive/NHANES_Research'
+)
+
+assert BASE_DIR.exists(), (
+    'Google Drive is not mounted.'
+)
+
+CHECKPOINT_DIR = BASE_DIR / '09_Checkpoints'
+
+PROTOCOL_DIR = (
+    BASE_DIR
+    / '06_Uncertainty'
+    / 'Final_Research_Protocol'
+)
+
+REPORT_DIR = (
+    BASE_DIR
+    / '07_Results'
+    / 'Temporal_Validation'
+    / '27A_Cohort_Verification'
+)
+
+DATA_DIR = (
+    BASE_DIR
+    / '02_Processed_Data'
+    / 'Temporal_Validation'
+)
+
+DOCUMENTATION_DIR = (
+    REPORT_DIR
+    / 'Official_Documentation'
+)
+
+CODEBOOK_DIR = (
+    BASE_DIR
+    / '01_Raw_Data'
+    / 'Official_Codebooks'
+    / '2021-2023'
+)
+
+for directory in [
+
+    REPORT_DIR,
+
+    DATA_DIR,
+
+    DOCUMENTATION_DIR
+
+]:
+
+    directory.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+assert CODEBOOK_DIR.exists(), (
+    f'Official codebook directory not found: '
+    f'{CODEBOOK_DIR}'
+)
+
+# ============================================================
+# 2. UTILITY FUNCTIONS
+# ============================================================
+
+def load_json(path):
+
+    with open(
+        path,
+        encoding='utf-8'
+    ) as f:
+
+        return json.load(f)
+
+
+def save_json(data, path):
+
+    path = Path(path)
+
+    temporary = path.with_suffix('.tmp')
+
+    with open(
+        temporary,
+        'w',
+        encoding='utf-8'
+    ) as f:
+
+        json.dump(
+            data,
+            f,
+            indent=4,
+            default=str,
+            allow_nan=False
+        )
+
+    os.replace(
+        temporary,
+        path
+    )
+
+
+def file_hash(path):
+
+    path = Path(path)
+
+    assert path.is_file(), (
+        f'Missing file: {path}'
+    )
+
+    digest = hashlib.sha256()
+
+    with open(path, 'rb') as f:
+
+        for block in iter(
+
+            lambda: f.read(1024 * 1024),
+
+            b''
+
+        ):
+
+            digest.update(block)
+
+    return digest.hexdigest()
+
+
+def object_hash(data):
+
+    encoded = json.dumps(
+
+        data,
+
+        sort_keys=True,
+
+        separators=(',', ':'),
+
+        default=str,
+
+        allow_nan=False
+
+    ).encode('utf-8')
+
+    return hashlib.sha256(
+        encoded
+    ).hexdigest()
+
+
+def resolve_path(path):
+
+    path = Path(path)
+
+    if not path.is_absolute():
+
+        path = BASE_DIR / path
+
+    path = path.resolve()
+
+    assert path.is_relative_to(
+        BASE_DIR.resolve()
+    )
+
+    return path
+
+
+def relative_path(path):
+
+    return str(
+        Path(path).relative_to(BASE_DIR)
+    )
+
+
+def utc_now():
+
+    return datetime.now(
+        timezone.utc
+    ).isoformat()
+
+
+def kish_ess(weights):
+
+    weights = np.asarray(
+        weights,
+        dtype=float
+    )
+
+    weights = weights[
+
+        np.isfinite(weights)
+
+        & (weights > 0)
+    ]
+
+    if len(weights) == 0:
+
+        return np.nan
+
+    return float(
+
+        weights.sum()**2
+
+        / np.sum(weights**2)
+    )
+
+
+def positive_weight_mask(series):
+
+    values = pd.to_numeric(
+        series,
+        errors='coerce'
+    )
+
+    return (
+
+        np.isfinite(values)
+
+        & values.gt(0)
+    )
+
+
+def safe_divide(a, b):
+
+    return a / b if b > 0 else np.nan
+
+
+def save_parquet_atomic(df, path):
+
+    path = Path(path)
+
+    temporary = path.with_name(
+
+        path.stem + '.tmp.parquet'
+    )
+
+    df.to_parquet(
+        temporary,
+        index=False
+    )
+
+    os.replace(
+        temporary,
+        path
+    )
+
+# ============================================================
+# 3. VERIFY FINAL PROTOCOL AND AUTHORIZATION
+# ============================================================
+
+checkpoint26_path = (
+
+    CHECKPOINT_DIR
+
+    / 'Cell_26_Checkpoint.json'
+)
+
+protocol_path = (
+
+    PROTOCOL_DIR
+
+    / 'Final_Research_Protocol.json'
+)
+
+manifest_path = (
+
+    PROTOCOL_DIR
+
+    / 'Frozen_Artifact_Manifest.json'
+)
+
+authorization_path = (
+
+    PROTOCOL_DIR
+
+    / 'Temporal_Test_Authorization.json'
+)
+
+checkpoint27a_path = (
+
+    CHECKPOINT_DIR
+
+    / 'Cell_27A_Checkpoint.json'
+)
+
+checkpoint26 = load_json(
+    checkpoint26_path
+)
+
+protocol = load_json(
+    protocol_path
+)
+
+manifest = load_json(
+    manifest_path
+)
+
+authorization = load_json(
+    authorization_path
+)
+
+assert checkpoint26[
+    'Final_Protocol_Locked'
+] is True
+
+assert checkpoint26[
+    'Temporal_Test_Access_Allowed'
+] is True
+
+assert authorization[
+    'Final_Protocol_Locked'
+] is True
+
+assert authorization[
+    'Temporal_Test_Access_Allowed'
+] is True
+
+assert authorization[
+    'Authorized_Cycle'
+] == '2021-2023'
+
+assert protocol[
+    'Final_Protocol_Locked'
+] is True
+
+assert set(
+    protocol['Approved_Models']
+) == set(EXPECTED_MODELS)
+
+assert set(
+    protocol['Primary_Models']
+) == set(PRIMARY_MODELS)
+
+assert protocol[
+    'Primary_Outcome'
+] == 'Albuminuria'
+
+assert protocol[
+    'Outcome_Threshold_mg_g'
+] == 30
+
+assert file_hash(
+    protocol_path
+) == checkpoint26['Protocol_SHA256']
+
+assert file_hash(
+    manifest_path
+) == checkpoint26['Manifest_SHA256']
+
+assert file_hash(
+    authorization_path
+) == checkpoint26['Authorization_SHA256']
+
+assert file_hash(
+    protocol_path
+) == authorization['Protocol_SHA256']
+
+assert file_hash(
+    manifest_path
+) == authorization['Manifest_SHA256']
+
+assert object_hash(
+    manifest
+) == protocol[
+    'Artifact_Manifest_Content_SHA256'
+]
+
+assert object_hash(
+    protocol
+) == checkpoint26[
+    'Protocol_Content_SHA256'
+]
+
+for flag in [
+
+    'Model_Retraining_Allowed',
+
+    'Probability_Recalibration_Allowed',
+
+    'Conformal_Refitting_Allowed',
+
+    'Threshold_Optimization_Allowed',
+
+    'Feature_Selection_Allowed'
+
+]:
+
+    assert protocol[
+        'Temporal_Cohort'
+    ][flag] is False
+
+print('[OK] Final protocol and authorization verified.')
+
+# ============================================================
+# 4. PROTECT COMPLETED TEMPORAL ANALYSES
+# ============================================================
+
+later_checkpoints = [
+
+    path
+
+    for path in CHECKPOINT_DIR.glob(
+        'Cell_27*_Checkpoint.json'
+    )
+
+    if path.name != 'Cell_27A_Checkpoint.json'
+]
+
+assert not later_checkpoints, (
+
+    'Later temporal evaluation checkpoints exist. '
+    'Do not overwrite the cohort preparation '
+    'after predictive evaluation has started.'
+)
+
+if checkpoint27a_path.exists():
+
+    previous27a = load_json(
+        checkpoint27a_path
+    )
+
+    assert not previous27a.get(
+
+        'Predictive_Performance_Evaluated',
+
+        False
+    )
+
+# ============================================================
+# 5. VERIFY FROZEN ARTIFACTS
+# ============================================================
+
+artifact_records = []
+
+for record in manifest['Artifacts']:
+
+    path = resolve_path(
+        record['Path']
+    )
+
+    actual_hash = file_hash(path)
+
+    passed = (
+
+        actual_hash == record['SHA256']
+
+        and path.stat().st_size
+            == record['Size_Bytes']
+    )
+
+    artifact_records.append({
+
+        'Artifact': record['Path'],
+
+        'Expected_SHA256': record['SHA256'],
+
+        'Actual_SHA256': actual_hash,
+
+        'Passed': passed
+    })
+
+    assert passed, (
+
+        f'Frozen artifact changed: {path}'
+    )
+
+artifact_df = pd.DataFrame(
+    artifact_records
+)
+
+assert artifact_df['Passed'].all()
+
+assert len(artifact_df) == checkpoint26[
+    'Frozen_Artifacts'
+]
+
+print(
+
+    '[OK] Frozen artifacts verified:',
+
+    len(artifact_df)
+)
+
+# ============================================================
+# 6. VERIFY OFFICIAL CDC DOCUMENTATION
+# ============================================================
+
+# These codebooks were downloaded in Cell 7A.
+# Extract complete relevant passages rather than
+# relying on variable names alone.
+
+COMPONENTS = {
+
+    'DEMO_L': {
+
+        'Purpose':
+            'MEC weights and survey design',
+
+        'Variables': [
+
+            'WTMEC2YR',
+
+            'SDMVSTRA',
+
+            'SDMVPSU',
+
+            'RIDSTATR'
+        ]
+    },
+
+    'ALB_CR_L': {
+
+        'Purpose':
+            'Urinary albumin and creatinine outcome',
+
+        'Variables': [
+
+            'URDACT',
+
+            'URXUMA',
+
+            'URXUCR'
+        ]
+    },
+
+    'BIOPRO_L': {
+
+        'Purpose':
+            'Biochemistry and phlebotomy weights',
+
+        'Variables': [
+
+            'WTPH2YR',
+
+            'LBXSCR',
+
+            'LBXSBU',
+
+            'LBXSAL',
+
+            'LBXSUA',
+
+            'LBXSNASI',
+
+            'LBXSKSI',
+
+            'LBXSCLSI',
+
+            'LBXSCA',
+
+            'LBXSPH',
+
+            'LBXSTP',
+
+            'LBXSATSI',
+
+            'LBXSASSI',
+
+            'LBXSAPSI'
+        ]
+    },
+
+    'CBC_L': {
+
+        'Purpose':
+            'Complete blood count',
+
+        'Variables': [
+
+            'WTPH2YR',
+
+            'LBXWBCSI',
+
+            'LBXRBCSI',
+
+            'LBXHGB',
+
+            'LBXHCT',
+
+            'LBXMCVSI',
+
+            'LBXPLTSI',
+
+            'LBXRDW'
+        ]
+    },
+
+    'GHB_L': {
+
+        'Purpose':
+            'Glycohemoglobin',
+
+        'Variables': [
+
+            'WTPH2YR',
+
+            'LBXGH'
+        ]
+    },
+
+    'HDL_L': {
+
+        'Purpose':
+            'HDL cholesterol',
+
+        'Variables': [
+
+            'WTPH2YR',
+
+            'LBDHDD'
+        ]
+    },
+
+    'TCHOL_L': {
+
+        'Purpose':
+            'Total cholesterol',
+
+        'Variables': [
+
+            'WTPH2YR',
+
+            'LBXTC'
+        ]
+    },
+
+    'HSCRP_L': {
+
+        'Purpose':
+            'High-sensitivity C-reactive protein',
+
+        'Variables': [
+
+            'WTPH2YR',
+
+            'LBXHSCRP'
+        ]
+    }
+}
+
+documentation_records = []
+
+documentation_passages = []
+
+variable_records = []
+
+laboratory_records = []
+
+component_texts = {}
+
+weight_pattern = re.compile(
+
+    r'weight|phlebotom|venipuncture|'
+
+    r'nonresponse|non.response|subsample|'
+
+    r'survey design|sampling unit|strat',
+
+    flags=re.I
+)
+
+laboratory_pattern = re.compile(
+
+    r'instrument|method change|regression|'
+
+    r'correction|adjustment|comparability|'
+
+    r'cobas|beckman|detection limit|'
+
+    r'calibration|laboratory method',
+
+    flags=re.I
+)
+
+
+def extract_analytic_sections(soup):
+
+    sections = []
+
+    for heading in soup.find_all(
+        ['h1', 'h2', 'h3', 'h4']
+    ):
+
+        heading_text = heading.get_text(
+            ' ',
+            strip=True
+        )
+
+        if re.search(
+
+            r'analytic notes|laboratory methodology|'
+
+            r'description of laboratory methodology|'
+
+            r'data processing|quality assurance|'
+
+            r'quality control|eligible sample',
+
+            heading_text,
+
+            re.I
+        ):
+
+            level = int(
+                heading.name[1]
+            )
+
+            blocks = []
+
+            for sibling in heading.next_siblings:
+
+                name = getattr(
+                    sibling,
+                    'name',
+                    None
+                )
+
+                if name in [
+
+                    'h1', 'h2', 'h3', 'h4'
+                ]:
+
+                    if int(name[1]) <= level:
+
+                        break
+
+                if hasattr(
+                    sibling,
+                    'get_text'
+                ):
+
+                    text = sibling.get_text(
+                        ' ',
+                        strip=True
+                    )
+
+                    if text:
+
+                        blocks.append(text)
+
+            section_text = '\n'.join(
+                blocks
+            )
+
+            if section_text:
+
+                sections.append({
+
+                    'Section': heading_text,
+
+                    'Text': section_text
+                })
+
+    return sections
+
+
+for component, spec in COMPONENTS.items():
+
+    html_path = (
+
+        CODEBOOK_DIR
+
+        / f'{component}.html'
+    )
+
+    assert html_path.is_file(), (
+
+        f'Missing official codebook: {component}'
+    )
+
+    html = html_path.read_text(
+
+        encoding='utf-8',
+
+        errors='replace'
+    )
+
+    soup = BeautifulSoup(
+        html,
+        'html.parser'
+    )
+
+    full_text = soup.get_text(
+        '\n',
+        strip=True
+    )
+
+    assert len(full_text) > 500
+
+    component_texts[
+        component
+    ] = full_text
+
+    source_url = (
+
+        'https://wwwn.cdc.gov/Nchs/Data/'
+
+        'Nhanes/Public/2021/DataFiles/'
+
+        f'{component}.htm'
+    )
+
+    sections = extract_analytic_sections(
+        soup
+    )
+
+    complete_notes = []
+
+    for section in sections:
+
+        complete_notes.append(
+
+            section['Section']
+
+            + '\n'
+
+            + section['Text']
+        )
+
+    notes_path = (
+
+        DOCUMENTATION_DIR
+
+        / f'{component}_Complete_Notes.txt'
+    )
+
+    notes_path.write_text(
+
+        '\n\n'.join(complete_notes)
+
+        if complete_notes
+
+        else full_text,
+
+        encoding='utf-8'
+    )
+
+    full_text_path = (
+
+        DOCUMENTATION_DIR
+
+        / f'{component}_Full_Codebook.txt'
+    )
+
+    full_text_path.write_text(
+
+        full_text,
+
+        encoding='utf-8'
+    )
+
+    documentation_records.append({
+
+        'Component': component,
+
+        'Purpose': spec['Purpose'],
+
+        'Official_URL': source_url,
+
+        'Source_Path':
+            relative_path(html_path),
+
+        'Source_SHA256':
+            file_hash(html_path),
+
+        'Text_Characters':
+            len(full_text),
+
+        'Analytic_Sections':
+            len(sections),
+
+        'Contains_MEC_Weight':
+            'WTMEC2YR' in full_text,
+
+        'Contains_Phlebotomy_Weight':
+            'WTPH2YR' in full_text,
+
+        'Complete_Notes_Path':
+            relative_path(notes_path),
+
+        'Complete_Notes_SHA256':
+            file_hash(notes_path)
+    })
+
+    for variable in spec['Variables']:
+
+        present = bool(
+
+            re.search(
+
+                rf'\b{re.escape(variable)}\b',
+
+                full_text
+            )
+        )
+
+        variable_records.append({
+
+            'Component': component,
+
+            'Variable': variable,
+
+            'Present_In_Codebook': present,
+
+            'Official_URL': source_url
+        })
+
+    # Preserve complete paragraphs containing
+    # weighting and laboratory information.
+
+    for paragraph in soup.find_all(
+
+        ['p', 'li', 'tr']
+
+    ):
+
+        text = paragraph.get_text(
+
+            ' ',
+
+            strip=True
+        )
+
+        if len(text) < 25:
+
+            continue
+
+        if weight_pattern.search(text):
+
+            documentation_passages.append({
+
+                'Component': component,
+
+                'Category': 'Survey_Weighting',
+
+                'Official_URL': source_url,
+
+                'Passage': text
+            })
+
+        if laboratory_pattern.search(text):
+
+            laboratory_records.append({
+
+                'Component': component,
+
+                'Category':
+                    'Laboratory_Comparability',
+
+                'Official_URL': source_url,
+
+                'Passage': text
+            })
+
+    print(
+
+        f'[OK] {component}: '
+
+        f'{len(full_text):,} characters, '
+
+        f'{len(sections)} relevant sections'
+    )
+
+documentation_df = pd.DataFrame(
+    documentation_records
+)
+
+documentation_passages_df = (
+
+    pd.DataFrame(documentation_passages)
+
+    .drop_duplicates()
+
+    .reset_index(drop=True)
+)
+
+laboratory_notes_df = (
+
+    pd.DataFrame(laboratory_records)
+
+    .drop_duplicates()
+
+    .reset_index(drop=True)
+)
+
+variable_documentation_df = pd.DataFrame(
+    variable_records
+)
+
+assert len(documentation_df) == 8
+
+assert not documentation_passages_df.empty
+
+assert not laboratory_notes_df.empty
+
+missing_documentation_variables = (
+
+    variable_documentation_df.loc[
+
+        ~variable_documentation_df[
+            'Present_In_Codebook'
+        ]
+    ].copy()
+)
+
+print('\nDOCUMENTATION COVERAGE')
+
+display(documentation_df)
+
+print('\nVARIABLES REQUIRING DOCUMENTATION REVIEW')
+
+display(missing_documentation_variables)
+
+# ============================================================
+# 7. OFFICIAL SURVEY WEIGHT EVIDENCE
+# ============================================================
+
+weight_evidence_records = []
+
+for component in COMPONENTS:
+
+    component_passages = (
+
+        documentation_passages_df.loc[
+
+            documentation_passages_df[
+                'Component'
+            ].eq(component)
+        ]
+    )
+
+    for weight in [
+
+        'WTMEC2YR',
+
+        'WTPH2YR'
+    ]:
+
+        direct_passages = (
+
+            component_passages.loc[
+
+                component_passages[
+                    'Passage'
+                ].str.contains(
+
+                    weight,
+
+                    case=False,
+
+                    regex=False
+                )
+            ]
+        )
+
+        weight_evidence_records.append({
+
+            'Component': component,
+
+            'Weight_Variable': weight,
+
+            'Variable_Present':
+
+                weight in component_texts[
+                    component
+                ],
+
+            'Direct_Passage_Count':
+                len(direct_passages),
+
+            'Evidence_Found':
+                len(direct_passages) > 0,
+
+            'Applicability_Automatically_Proven':
+                False
+        })
+
+weight_evidence_df = pd.DataFrame(
+    weight_evidence_records
+)
+
+print('\nWEIGHT DOCUMENTATION EVIDENCE')
+
+display(weight_evidence_df)
+
+# ============================================================
+# 8. LOAD RESERVED TEMPORAL TEST COHORT
+# ============================================================
+
+temporal_path = resolve_path(
+
+    protocol['Temporal_Cohort']['Data_Path']
+)
+
+assert temporal_path.is_file()
+
+temporal_source_hash = file_hash(
+    temporal_path
+)
+
+# Record test access immediately so an interrupted
+# execution does not leave the access undocumented.
+
+access_log_path = (
+
+    REPORT_DIR
+
+    / 'Temporal_Test_Access_Log.json'
+)
+
+access_log = (
+
+    load_json(access_log_path)
+
+    if access_log_path.exists()
+
+    else []
+)
+
+access_log.append({
+
+    'Cell': '27A',
+
+    'Access_Time_UTC': utc_now(),
+
+    'Source_Path':
+        relative_path(temporal_path),
+
+    'Source_SHA256':
+        temporal_source_hash,
+
+    'Purpose':
+        'Authorized cohort and survey design audit',
+
+    'Predictive_Performance_Evaluated':
+        False
+})
+
+save_json(
+
+    access_log,
+
+    access_log_path
+)
+
+test = pd.read_parquet(
+    temporal_path
+)
+
+assert len(test) == EXPECTED_TEST_N
+
+required_columns = [
+
+    'Participant_ID',
+
+    'NHANES_Cycle',
+
+    'Age',
+
+    'Albuminuria',
+
+    'UACR',
+
+    'MEC_Weight',
+
+    'Phlebotomy_Weight',
+
+    'Survey_Stratum',
+
+    'Survey_PSU',
+
+    'Interview_Exam_Status'
+]
+
+missing_columns = [
+
+    column
+
+    for column in required_columns
+
+    if column not in test.columns
+]
+
+assert not missing_columns, (
+
+    f'Missing required columns: {missing_columns}'
+)
+
+assert test[
+    'Participant_ID'
+].notna().all()
+
+assert not test[
+    'Participant_ID'
+].duplicated().any()
+
+assert test[
+    'NHANES_Cycle'
+].astype(str).eq(
+    '2021-2023'
+).all()
+
+assert test['Age'].ge(20).all()
+
+assert test[
+    'Albuminuria'
+].isin([0, 1]).all()
+
+assert test[
+    'UACR'
+].notna().all()
+
+assert np.isfinite(
+    test['UACR']
+).all()
+
+assert test[
+    'UACR'
+].ge(0).all()
+
+expected_outcome = (
+
+    test['UACR'].ge(30)
+
+    .astype(int)
+)
+
+assert np.array_equal(
+
+    expected_outcome.to_numpy(),
+
+    test['Albuminuria'].astype(int).to_numpy()
+)
+
+assert test[
+    'Interview_Exam_Status'
+].eq(2).all(), (
+
+    'Unexpected interview-only participants '
+    'in the analytical cohort.'
+)
+
+print(
+
+    '[OK] Reserved temporal cohort loaded:',
+
+    len(test)
+)
+
+# ============================================================
+# 9. VERIFY PARTICIPANT INDEPENDENCE
+# ============================================================
+
+partition_dir = (
+
+    BASE_DIR
+
+    / '02_Processed_Data'
+
+    / 'Modeling_Partitions'
+)
+
+test_ids = set(
+    test['Participant_ID']
+)
+
+overlap_records = []
+
+for partition in [
+
+    'Development',
+
+    'Model_Validation',
+
+    'Probability_Calibration',
+
+    'Conformal_Calibration'
+
+]:
+
+    path = (
+
+        partition_dir
+
+        / f'{partition}.parquet'
+    )
+
+    ids = pd.read_parquet(
+
+        path,
+
+        columns=['Participant_ID']
+    )
+
+    assert ids[
+        'Participant_ID'
+    ].notna().all()
+
+    assert not ids[
+        'Participant_ID'
+    ].duplicated().any()
+
+    overlap = test_ids.intersection(
+
+        set(ids['Participant_ID'])
+    )
+
+    overlap_records.append({
+
+        'Previous_Partition': partition,
+
+        'Previous_N': len(ids),
+
+        'Temporal_Test_N': len(test),
+
+        'Overlapping_Participants':
+            len(overlap),
+
+        'Passed':
+            len(overlap) == 0
+    })
+
+    assert len(overlap) == 0, (
+
+        f'Participant overlap with {partition}'
+    )
+
+overlap_df = pd.DataFrame(
+    overlap_records
+)
+
+print('[OK] No participant overlap.')
+
+display(overlap_df)
+
+# ============================================================
+# 10. LOAD FULL CYCLE SURVEY DESIGN
+# ============================================================
+
+# Use the original DEMO_L dataset, including
+# participants outside the analytical domain.
+#
+# This preserves the full-cycle masked strata
+# and PSU structure for later variance estimation.
+
+demo_path = (
+
+    BASE_DIR
+
+    / '02_Processed_Data'
+
+    / 'Individual_Datasets'
+
+    / '2021-2023'
+
+    / 'DEMO_L.parquet'
+)
+
+assert demo_path.is_file(), (
+
+    f'Original DEMO_L file missing: {demo_path}'
+)
+
+demo_columns = [
+
+    'SEQN',
+
+    'RIDAGEYR',
+
+    'RIDSTATR',
+
+    'WTMEC2YR',
+
+    'SDMVSTRA',
+
+    'SDMVPSU'
+]
+
+demo = pd.read_parquet(
+
+    demo_path,
+
+    columns=demo_columns
+)
+
+demo = demo.rename(columns={
+
+    'SEQN': 'Participant_ID',
+
+    'RIDAGEYR': 'Age',
+
+    'RIDSTATR': 'Interview_Exam_Status',
+
+    'WTMEC2YR': 'MEC_Weight',
+
+    'SDMVSTRA': 'Survey_Stratum',
+
+    'SDMVPSU': 'Survey_PSU'
+})
+
+assert demo[
+    'Participant_ID'
+].notna().all()
+
+assert not demo[
+    'Participant_ID'
+].duplicated().any()
+
+assert test_ids.issubset(
+
+    set(demo['Participant_ID'])
+)
+
+# All participants with valid masked design IDs.
+
+full_design = demo.loc[
+
+    demo['Survey_Stratum'].notna()
+
+    & demo['Survey_PSU'].notna()
+
+].copy()
+
+assert test_ids.issubset(
+
+    set(full_design['Participant_ID'])
+)
+
+full_design['In_Temporal_Cohort'] = (
+
+    full_design['Participant_ID']
+
+    .isin(test_ids)
+)
+
+full_design['Adult_20_Plus'] = (
+
+    full_design['Age'].ge(20)
+)
+
+full_design['MEC_Eligible'] = (
+
+    positive_weight_mask(
+        full_design['MEC_Weight']
+    )
+
+    & full_design[
+        'Interview_Exam_Status'
+    ].eq(2)
+)
+
+print(
+
+    '[OK] Full-cycle demographic records:',
+
+    len(demo)
+)
+
+# ============================================================
+# 11. VERIFY ORIGINAL MEC WEIGHT AND DESIGN MAPPING
+# ============================================================
+
+demo_comparison = test[[
+
+    'Participant_ID',
+
+    'MEC_Weight',
+
+    'Survey_Stratum',
+
+    'Survey_PSU',
+
+    'Interview_Exam_Status',
+
+    'Age'
+
+]].merge(
+
+    demo,
+
+    on='Participant_ID',
+
+    how='left',
+
+    validate='one_to_one',
+
+    suffixes=('_Harmonized', '_Original')
+)
+
+source_mapping_records = []
+
+for column in [
+
+    'MEC_Weight',
+
+    'Survey_Stratum',
+
+    'Survey_PSU',
+
+    'Interview_Exam_Status',
+
+    'Age'
+
+]:
+
+    a = pd.to_numeric(
+
+        demo_comparison[
+            f'{column}_Harmonized'
+        ],
+
+        errors='coerce'
+    ).to_numpy(dtype=float)
+
+    b = pd.to_numeric(
+
+        demo_comparison[
+            f'{column}_Original'
+        ],
+
+        errors='coerce'
+    ).to_numpy(dtype=float)
+
+    equal = np.isclose(
+
+        a,
+
+        b,
+
+        rtol=1e-10,
+
+        atol=1e-10,
+
+        equal_nan=True
+    )
+
+    source_mapping_records.append({
+
+        'Variable': column,
+
+        'Source': 'DEMO_L',
+
+        'Compared_N': len(a),
+
+        'Matched_N': int(equal.sum()),
+
+        'Mismatch_N': int((~equal).sum()),
+
+        'Passed': bool(equal.all())
+    })
+
+    assert equal.all(), (
+
+        f'Original DEMO_L mapping mismatch: {column}'
+    )
+
+print('[OK] MEC weights and survey design reproduced.')
+
+# ============================================================
+# 12. VERIFY ORIGINAL PHLEBOTOMY WEIGHT
+# ============================================================
+
+biopro_path = (
+
+    BASE_DIR
+
+    / '02_Processed_Data'
+
+    / 'Individual_Datasets'
+
+    / '2021-2023'
+
+    / 'BIOPRO_L.parquet'
+)
+
+assert biopro_path.is_file()
+
+biopro_weights = pd.read_parquet(
+
+    biopro_path,
+
+    columns=['SEQN', 'WTPH2YR']
+)
+
+biopro_weights = biopro_weights.rename(
+
+    columns={
+
+        'SEQN': 'Participant_ID',
+
+        'WTPH2YR':
+            'Original_Phlebotomy_Weight'
+    }
+)
+
+assert not biopro_weights[
+    'Participant_ID'
+].duplicated().any()
+
+phlebotomy_comparison = test[[
+
+    'Participant_ID',
+
+    'Phlebotomy_Weight'
+
+]].merge(
+
+    biopro_weights,
+
+    on='Participant_ID',
+
+    how='left',
+
+    validate='one_to_one'
+)
+
+a = pd.to_numeric(
+
+    phlebotomy_comparison[
+        'Phlebotomy_Weight'
+    ],
+
+    errors='coerce'
+).to_numpy(dtype=float)
+
+b = pd.to_numeric(
+
+    phlebotomy_comparison[
+        'Original_Phlebotomy_Weight'
+    ],
+
+    errors='coerce'
+).to_numpy(dtype=float)
+
+equal = np.isclose(
+
+    a,
+
+    b,
+
+    rtol=1e-10,
+
+    atol=1e-10,
+
+    equal_nan=True
+)
+
+source_mapping_records.append({
+
+    'Variable': 'Phlebotomy_Weight',
+
+    'Source': 'BIOPRO_L.WTPH2YR',
+
+    'Compared_N': len(a),
+
+    'Matched_N': int(equal.sum()),
+
+    'Mismatch_N': int((~equal).sum()),
+
+    'Passed': bool(equal.all())
+})
+
+assert equal.all(), (
+
+    'Harmonized phlebotomy weights do not '
+    'match the original BIOPRO_L weights.'
+)
+
+source_mapping_df = pd.DataFrame(
+    source_mapping_records
+)
+
+print('[OK] Original phlebotomy weights reproduced.')
+
+display(source_mapping_df)
+
+# ============================================================
+# 13. COMPARE PHLEBOTOMY WEIGHTS ACROSS COMPONENTS
+# ============================================================
+
+laboratory_components = [
+
+    'BIOPRO_L',
+
+    'CBC_L',
+
+    'GHB_L',
+
+    'HDL_L',
+
+    'TCHOL_L',
+
+    'HSCRP_L'
+]
+
+cross_component_records = []
+
+cross_component_weights = test[[
+
+    'Participant_ID',
+
+    'Phlebotomy_Weight'
+
+]].copy()
+
+for component in laboratory_components:
+
+    path = (
+
+        BASE_DIR
+
+        / '02_Processed_Data'
+
+        / 'Individual_Datasets'
+
+        / '2021-2023'
+
+        / f'{component}.parquet'
+    )
+
+    assert path.is_file()
+
+    component_data = pd.read_parquet(path)
+
+    if 'WTPH2YR' not in component_data.columns:
+
+        cross_component_records.append({
+
+            'Component': component,
+
+            'Weight_Available': False,
+
+            'Participants_Compared': 0,
+
+            'Weight_Mismatches': np.nan,
+
+            'Passed': False
+        })
+
+        continue
+
+    weights = component_data[[
+
+        'SEQN',
+
+        'WTPH2YR'
+
+    ]].rename(columns={
+
+        'SEQN': 'Participant_ID',
+
+        'WTPH2YR': f'Weight_{component}'
+    })
+
+    assert not weights[
+        'Participant_ID'
+    ].duplicated().any()
+
+    cross_component_weights = (
+
+        cross_component_weights.merge(
+
+            weights,
+
+            on='Participant_ID',
+
+            how='left',
+
+            validate='one_to_one'
+        )
+    )
+
+    reference = pd.to_numeric(
+
+        cross_component_weights[
+            'Phlebotomy_Weight'
+        ],
+
+        errors='coerce'
+    )
+
+    candidate = pd.to_numeric(
+
+        cross_component_weights[
+            f'Weight_{component}'
+        ],
+
+        errors='coerce'
+    )
+
+    comparable = (
+
+        reference.notna()
+
+        & candidate.notna()
+    )
+
+    equal = np.isclose(
+
+        reference[comparable],
+
+        candidate[comparable],
+
+        rtol=1e-10,
+
+        atol=1e-10
+    )
+
+    cross_component_records.append({
+
+        'Component': component,
+
+        'Weight_Available': True,
+
+        'Participants_Compared':
+            int(comparable.sum()),
+
+        'Missing_Component_Weight':
+            int(candidate.isna().sum()),
+
+        'Weight_Mismatches':
+            int((~equal).sum()),
+
+        'Passed':
+
+            bool(equal.all())
+
+            and int(comparable.sum()) > 0
+    })
+
+cross_component_df = pd.DataFrame(
+    cross_component_records
+)
+
+all_component_weights_match = bool(
+
+    cross_component_df['Passed'].all()
+)
+
+print('\nCROSS-COMPONENT WEIGHT COMPARISON')
+
+display(cross_component_df)
+
+# ============================================================
+# 14. CONSTRUCT FULL-CYCLE PSU FRAME
+# ============================================================
+
+full_design = full_design.merge(
+
+    biopro_weights,
+
+    on='Participant_ID',
+
+    how='left',
+
+    validate='one_to_one'
+)
+
+full_design['Phlebotomy_Eligible'] = (
+
+    positive_weight_mask(
+
+        full_design[
+            'Original_Phlebotomy_Weight'
+        ]
+    )
+)
+
+psu_frame = (
+
+    full_design.groupby(
+
+        [
+
+            'Survey_Stratum',
+
+            'Survey_PSU'
+        ],
+
+        dropna=False
+    )
+
+    .agg(
+
+        Full_Cycle_N=(
+
+            'Participant_ID',
+
+            'size'
+        ),
+
+        Adult_N=(
+
+            'Adult_20_Plus',
+
+            'sum'
+        ),
+
+        MEC_Eligible_N=(
+
+            'MEC_Eligible',
+
+            'sum'
+        ),
+
+        Phlebotomy_Eligible_N=(
+
+            'Phlebotomy_Eligible',
+
+            'sum'
+        ),
+
+        Temporal_Cohort_N=(
+
+            'In_Temporal_Cohort',
+
+            'sum'
+        )
+    )
+
+    .reset_index()
+)
+
+strata_frame = (
+
+    psu_frame.groupby(
+        'Survey_Stratum'
+    )
+
+    .agg(
+
+        PSU_Count=(
+
+            'Survey_PSU',
+
+            'nunique'
+        ),
+
+        Full_Cycle_N=(
+
+            'Full_Cycle_N',
+
+            'sum'
+        ),
+
+        Temporal_Cohort_N=(
+
+            'Temporal_Cohort_N',
+
+            'sum'
+        )
+    )
+
+    .reset_index()
+)
+
+n_strata = len(strata_frame)
+
+n_psus = len(psu_frame)
+
+design_df = n_psus - n_strata
+
+single_psu_strata = int(
+
+    strata_frame[
+        'PSU_Count'
+    ].lt(2).sum()
+)
+
+assert design_df > 0
+
+assert single_psu_strata == 0, (
+
+    'Single-PSU strata detected in full-cycle '
+    'design. Statistical review required.'
+)
+
+print('\nFULL-CYCLE SURVEY DESIGN')
+
+print('Strata:', n_strata)
+
+print('PSUs:', n_psus)
+
+print('Design degrees of freedom:', design_df)
+
+print('Single-PSU strata:', single_psu_strata)
+
+display(strata_frame)
+
+# ============================================================
+# 15. WEIGHT ELIGIBILITY AND AUDIT
+# ============================================================
+
+test['Eligible_MEC'] = positive_weight_mask(
+
+    test['MEC_Weight']
+)
+
+test['Eligible_Phlebotomy'] = (
+
+    positive_weight_mask(
+
+        test['Phlebotomy_Weight']
+    )
+)
+
+test['Eligible_Common_Weight'] = (
+
+    test['Eligible_MEC']
+
+    & test['Eligible_Phlebotomy']
+)
+
+test['Valid_Survey_Design'] = (
+
+    test['Survey_Stratum'].notna()
+
+    & test['Survey_PSU'].notna()
+)
+
+assert test[
+    'Valid_Survey_Design'
+].all()
+
+assert test[
+    'Eligible_MEC'
+].any()
+
+assert test[
+    'Eligible_Phlebotomy'
+].any()
+
+weight_audit_records = []
+
+for weight in [
+
+    'MEC_Weight',
+
+    'Phlebotomy_Weight'
+]:
+
+    w = pd.to_numeric(
+
+        test[weight],
+
+        errors='coerce'
+    )
+
+    eligible = positive_weight_mask(w)
+
+    valid_weights = w[eligible]
+
+    weight_audit_records.append({
+
+        'Weight': weight,
+
+        'Total_N': len(test),
+
+        'Positive_Weight_N':
+            int(eligible.sum()),
+
+        'Missing_N':
+            int(w.isna().sum()),
+
+        'Zero_N':
+            int(w.eq(0).sum()),
+
+        'Negative_N':
+            int(w.lt(0).sum()),
+
+        'Nonfinite_N':
+            int((~np.isfinite(w)).sum()),
+
+        'Eligibility_Percent':
+            100 * eligible.mean(),
+
+        'Minimum_Positive_Weight':
+            float(valid_weights.min()),
+
+        'Maximum_Weight':
+            float(valid_weights.max()),
+
+        'Mean_Weight':
+            float(valid_weights.mean()),
+
+        'Median_Weight':
+            float(valid_weights.median()),
+
+        'Weight_SD':
+            float(valid_weights.std()),
+
+        'Weight_CV':
+
+            safe_divide(
+
+                valid_weights.std(),
+
+                valid_weights.mean()
+            ),
+
+        'Sum_Weights':
+            float(valid_weights.sum()),
+
+        'Kish_ESS':
+            kish_ess(valid_weights),
+
+        'ESS_Percent':
+
+            100 * kish_ess(valid_weights)
+
+            / len(valid_weights)
+    })
+
+    assert not w.lt(0).any(), (
+
+        f'Negative survey weights: {weight}'
+    )
+
+    assert not np.isinf(w).any()
+
+weight_audit_df = pd.DataFrame(
+    weight_audit_records
+)
+
+print('\nTEMPORAL SURVEY WEIGHT AUDIT')
+
+display(weight_audit_df)
+
+# ============================================================
+# 16. COMPARE MEC AND PHLEBOTOMY WEIGHTS
+# ============================================================
+
+common_mask = test[
+    'Eligible_Common_Weight'
+]
+
+assert common_mask.any()
+
+mec = test.loc[
+
+    common_mask,
+
+    'MEC_Weight'
+].astype(float)
+
+phleb = test.loc[
+
+    common_mask,
+
+    'Phlebotomy_Weight'
+].astype(float)
+
+ratio = phleb / mec
+
+weight_comparison_df = pd.DataFrame([{
+
+    'Common_Eligible_N':
+        int(common_mask.sum()),
+
+    'Pearson_Correlation':
+        mec.corr(phleb),
+
+    'Spearman_Correlation':
+        mec.corr(
+            phleb,
+            method='spearman'
+        ),
+
+    'Identical_Weights_N':
+
+        int(
+
+            np.isclose(
+
+                mec,
+
+                phleb,
+
+                rtol=1e-10,
+
+                atol=1e-10
+
+            ).sum()
+        ),
+
+    'Mean_Phlebotomy_to_MEC_Ratio':
+        float(ratio.mean()),
+
+    'Median_Phlebotomy_to_MEC_Ratio':
+        float(ratio.median()),
+
+    'Minimum_Ratio':
+        float(ratio.min()),
+
+    'Maximum_Ratio':
+        float(ratio.max()),
+
+    'MEC_Kish_ESS':
+        kish_ess(mec),
+
+    'Phlebotomy_Kish_ESS':
+        kish_ess(phleb)
+}])
+
+display(weight_comparison_df)
+
+# ============================================================
+# 17. VERIFY FROZEN MODEL FEATURE AVAILABILITY
+# ============================================================
+
+approved_models = [
+
+    record
+
+    for record in protocol['Frozen_Models']
+
+    if record[
+        'Approved_For_Temporal_Test'
+    ]
+]
+
+assert {
+
+    record['Model_ID']
+
+    for record in approved_models
+
+} == set(EXPECTED_MODELS)
+
+weight_policy = protocol[
+    'Survey_Weighting'
+]
+
+model_weight_mapping = weight_policy[
+    'Temporal_Model_Specific_Weights'
+]
+
+assert model_weight_mapping == {
+
+    'M1': 'MEC_Weight',
+
+    'M2': 'Phlebotomy_Weight',
+
+    'M3': 'Phlebotomy_Weight',
+
+    'M4': 'Phlebotomy_Weight',
+
+    'M6': 'Phlebotomy_Weight'
+}
+
+feature_records = []
+
+model_eligibility_records = []
+
+eligibility_df = test[[
+
+    'Participant_ID',
+
+    'Eligible_MEC',
+
+    'Eligible_Phlebotomy',
+
+    'Eligible_Common_Weight',
+
+    'Valid_Survey_Design'
+
+]].copy()
+
+for model in approved_models:
+
+    model_id = model['Model_ID']
+
+    features = list(
+        model['Features']
+    )
+
+    assert len(features) == len(set(features))
+
+    assert not model.get(
+
+        'Requires_Laboratory_Adjustment',
+
+        False
+    )
+
+    missing_features = [
+
+        feature
+
+        for feature in features
+
+        if feature not in test.columns
+    ]
+
+    assert not missing_features, (
+
+        f'{model_id}: missing features '
+
+        f'{missing_features}'
+    )
+
+    weight = model_weight_mapping[
+        model_id
+    ]
+
+    eligible = (
+
+        positive_weight_mask(test[weight])
+
+        & test['Valid_Survey_Design']
+    )
+
+    eligibility_df[
+        f'Eligible_{model_id}'
+    ] = eligible.to_numpy()
+
+    eligible_test = test.loc[eligible]
+
+    assert len(eligible_test) > 0
+
+    complete_case = (
+
+        eligible_test[features]
+
+        .notna()
+
+        .all(axis=1)
+    )
+
+    model_eligibility_records.append({
+
+        'Model_ID': model_id,
+
+        'Algorithm': model['Algorithm'],
+
+        'Feature_Set': model['Feature_Set'],
+
+        'Predictors': len(features),
+
+        'Applicable_Weight': weight,
+
+        'Total_Temporal_N': len(test),
+
+        'Weighted_Eligible_N':
+            int(eligible.sum()),
+
+        'Weight_Excluded_N':
+            int((~eligible).sum()),
+
+        'Complete_Case_N':
+            int(complete_case.sum()),
+
+        'Incomplete_Predictor_N':
+            int((~complete_case).sum()),
+
+        'Kish_ESS':
+            kish_ess(eligible_test[weight]),
+
+        'Missing_Predictor_Policy':
+
+            'Frozen development-fitted preprocessing'
+    })
+
+    for feature in features:
+
+        series = eligible_test[feature]
+
+        feature_records.append({
+
+            'Model_ID': model_id,
+
+            'Feature': feature,
+
+            'Data_Type': str(series.dtype),
+
+            'Eligible_N': len(series),
+
+            'Observed_N':
+                int(series.notna().sum()),
+
+            'Missing_N':
+                int(series.isna().sum()),
+
+            'Missing_Percent':
+                100 * series.isna().mean(),
+
+            'Unique_Observed_Values':
+                int(series.nunique()),
+
+            'All_Missing':
+                bool(series.isna().all())
+        })
+
+model_eligibility_df = pd.DataFrame(
+    model_eligibility_records
+)
+
+feature_availability_df = pd.DataFrame(
+    feature_records
+)
+
+all_missing_features = (
+
+    feature_availability_df.loc[
+
+        feature_availability_df[
+            'All_Missing'
+        ]
+    ]
+)
+
+assert all_missing_features.empty, (
+
+    'At least one frozen predictor is entirely '
+    'missing in an eligible temporal cohort.'
+)
+
+print('\nMODEL-SPECIFIC TEMPORAL ELIGIBILITY')
+
+display(model_eligibility_df)
+
+# ============================================================
+# 18. DEFINE PRIMARY COMMON COMPARISON COHORT
+# ============================================================
+
+primary_common_mask = (
+
+    eligibility_df['Eligible_M2']
+
+    & eligibility_df['Eligible_M4']
+)
+
+assert primary_common_mask.any()
+
+eligibility_df[
+    'Eligible_Primary_Comparison'
+] = primary_common_mask
+
+eligibility_df[
+    'Eligible_All_Model_Comparison'
+] = (
+
+    eligibility_df[
+
+        [
+
+            f'Eligible_{model_id}'
+
+            for model_id in EXPECTED_MODELS
+        ]
+    ].all(axis=1)
+)
+
+primary_common_test = test.loc[
+    primary_common_mask
+]
+
+assert protocol[
+    'Survey_Weighting'
+][
+    'Temporal_Primary_Comparison_Weight'
+] == 'Phlebotomy_Weight'
+
+assert np.array_equal(
+
+    eligibility_df[
+        'Eligible_M2'
+    ].to_numpy(),
+
+    eligibility_df[
+        'Eligible_M4'
+    ].to_numpy()
+)
+
+comparison_cohort_df = pd.DataFrame([
+
+    {
+
+        'Comparison': 'M2_vs_M4_Primary',
+
+        'Models': 'M2, M4',
+
+        'Weight': 'Phlebotomy_Weight',
+
+        'Eligible_N':
+            int(primary_common_mask.sum()),
+
+        'Kish_ESS':
+
+            kish_ess(
+
+                primary_common_test[
+                    'Phlebotomy_Weight'
+                ]
+            )
+    },
+
+    {
+
+        'Comparison': 'All_Model_Common_Cohort',
+
+        'Models': ', '.join(EXPECTED_MODELS),
+
+        'Weight': 'Phlebotomy_Weight',
+
+        'Eligible_N':
+
+            int(
+
+                eligibility_df[
+                    'Eligible_All_Model_Comparison'
+                ].sum()
+            ),
+
+        'Kish_ESS':
+
+            kish_ess(
+
+                test.loc[
+
+                    eligibility_df[
+                        'Eligible_All_Model_Comparison'
+                    ],
+
+                    'Phlebotomy_Weight'
+                ]
+            )
+    }
+])
+
+display(comparison_cohort_df)
+
+# ============================================================
+# 19. MODEL-SPECIFIC SURVEY DESIGN DOMAINS
+# ============================================================
+
+design_records = []
+
+domain_psu_records = []
+
+domain_masks = {
+
+    'Full_Temporal_Cohort':
+
+        pd.Series(
+            True,
+            index=test.index
+        ),
+
+    'MEC_Domain':
+
+        test['Eligible_MEC'],
+
+    'Phlebotomy_Domain':
+
+        test['Eligible_Phlebotomy'],
+
+    'Primary_Comparison_Domain':
+
+        primary_common_mask,
+
+    'All_Model_Common_Domain':
+
+        eligibility_df[
+            'Eligible_All_Model_Comparison'
+        ]
+}
+
+for domain, mask in domain_masks.items():
+
+    domain_data = test.loc[mask]
+
+    counts = (
+
+        domain_data.groupby(
+
+            [
+
+                'Survey_Stratum',
+
+                'Survey_PSU'
+            ]
+        )
+
+        .size()
+
+        .rename('Domain_N')
+
+        .reset_index()
+    )
+
+    domain_psus = psu_frame[[
+
+        'Survey_Stratum',
+
+        'Survey_PSU',
+
+        'Full_Cycle_N'
+
+    ]].merge(
+
+        counts,
+
+        on=[
+
+            'Survey_Stratum',
+
+            'Survey_PSU'
+        ],
+
+        how='left',
+
+        validate='one_to_one'
+    )
+
+    domain_psus['Domain_N'] = (
+
+        domain_psus['Domain_N']
+
+        .fillna(0)
+
+        .astype(int)
+    )
+
+    domain_psus['Domain'] = domain
+
+    domain_psus['Empty_Domain_PSU'] = (
+
+        domain_psus['Domain_N'].eq(0)
+    )
+
+    assert domain_psus[
+        'Domain_N'
+    ].sum() == len(domain_data)
+
+    assert len(domain_psus) == n_psus
+
+    domain_psu_records.append(
+        domain_psus
+    )
+
+    observed_strata = (
+
+        domain_data.groupby(
+            'Survey_Stratum'
+        )['Survey_PSU']
+
+        .nunique()
+    )
+
+    design_records.append({
+
+        'Domain': domain,
+
+        'Eligible_N': len(domain_data),
+
+        'Full_Design_Strata': n_strata,
+
+        'Full_Design_PSUs': n_psus,
+
+        'Full_Design_DF': design_df,
+
+        'Observed_Domain_Strata':
+
+            domain_data[
+                'Survey_Stratum'
+            ].nunique(),
+
+        'Observed_Domain_PSUs':
+
+            int(
+
+                domain_psus[
+                    'Domain_N'
+                ].gt(0).sum()
+            ),
+
+        'Empty_Domain_PSUs':
+
+            int(
+
+                domain_psus[
+                    'Empty_Domain_PSU'
+                ].sum()
+            ),
+
+        'Domain_Strata_With_One_Observed_PSU':
+
+            int(observed_strata.eq(1).sum()),
+
+        'Retained_Full_Design_Frame':
+            True
+    })
+
+domain_design_df = pd.DataFrame(
+    design_records
+)
+
+domain_psu_df = pd.concat(
+
+    domain_psu_records,
+
+    ignore_index=True
+)
+
+print('\nDOMAIN-SPECIFIC SURVEY DESIGN')
+
+display(domain_design_df)
+
+# ============================================================
+# 20. OUTCOME AVAILABILITY AND COHORT SELECTION
+# ============================================================
+
+# Descriptive selection audit only.
+# Do not calculate predictive performance.
+
+adult_source_path = (
+
+    BASE_DIR
+
+    / '02_Processed_Data'
+
+    / 'Analytical_Cohorts'
+
+    / 'All_Adults_With_Outcome_Status.parquet'
+)
+
+adult_columns = [
+
+    'Participant_ID',
+
+    'NHANES_Cycle',
+
+    'Age',
+
+    'Albuminuria',
+
+    'UACR',
+
+    'Interview_Exam_Status',
+
+    'MEC_Weight',
+
+    'Phlebotomy_Weight'
+]
+
+all_adults = pd.read_parquet(
+
+    adult_source_path,
+
+    columns=adult_columns
+)
+
+temporal_adults = all_adults.loc[
+
+    all_adults[
+        'NHANES_Cycle'
+    ].astype(str).eq('2021-2023')
+
+].copy()
+
+assert not temporal_adults[
+    'Participant_ID'
+].duplicated().any()
+
+assert temporal_adults[
+    'Age'
+].ge(20).all()
+
+valid_outcome_mask = (
+
+    temporal_adults['UACR'].notna()
+
+    & np.isfinite(
+        temporal_adults['UACR']
+    )
+
+    & temporal_adults['UACR'].ge(0)
+
+    & temporal_adults[
+        'Albuminuria'
+    ].isin([0, 1])
+)
+
+valid_outcome_ids = set(
+
+    temporal_adults.loc[
+
+        valid_outcome_mask,
+
+        'Participant_ID'
+    ]
+)
+
+assert valid_outcome_ids == test_ids
+
+cohort_flow_df = pd.DataFrame([
+
+    {
+
+        'Stage': 'Full NHANES cycle',
+
+        'N': len(demo)
+    },
+
+    {
+
+        'Stage': 'Adults aged 20 years or older',
+
+        'N': len(temporal_adults)
+    },
+
+    {
+
+        'Stage': 'Excluded: missing valid UACR',
+
+        'N': int((~valid_outcome_mask).sum())
+    },
+
+    {
+
+        'Stage': 'Valid temporal analytical cohort',
+
+        'N': len(test)
+    },
+
+    {
+
+        'Stage': 'MEC weight eligible',
+
+        'N': int(test['Eligible_MEC'].sum())
+    },
+
+    {
+
+        'Stage': 'Phlebotomy weight eligible',
+
+        'N':
+
+            int(
+
+                test[
+                    'Eligible_Phlebotomy'
+                ].sum()
+            )
+    },
+
+    {
+
+        'Stage': 'Primary M2 versus M4 cohort',
+
+        'N': int(primary_common_mask.sum())
+    }
+])
+
+selection_records = []
+
+for status, group in temporal_adults.groupby(
+
+    'Interview_Exam_Status',
+
+    dropna=False
+):
+
+    observed = group[
+        'Participant_ID'
+    ].isin(test_ids)
+
+    selection_records.append({
+
+        'Interview_Exam_Status': status,
+
+        'Total_Adults': len(group),
+
+        'Valid_Outcome_N':
+            int(observed.sum()),
+
+        'Missing_Outcome_N':
+            int((~observed).sum()),
+
+        'Missing_Outcome_Percent':
+            100 * (~observed).mean()
+    })
+
+selection_df = pd.DataFrame(
+    selection_records
+)
+
+print('\nTEMPORAL COHORT FLOW')
+
+display(cohort_flow_df)
+
+print('\nOUTCOME AVAILABILITY BY EXAMINATION STATUS')
+
+display(selection_df)
+
+# ============================================================
+# 21. LABORATORY MEASUREMENT POLICY
+# ============================================================
+
+laboratory_policy = protocol[
+    'Laboratory_Harmonization'
+]
+
+assert laboratory_policy[
+    'Primary_Laboratory_Adjustments'
+] is False
+
+assert laboratory_policy[
+    'M5_Temporal_Test_Approved'
+] is False
+
+assert 'M5' not in EXPECTED_MODELS
+
+laboratory_policy_records = []
+
+for model in approved_models:
+
+    laboratory_policy_records.append({
+
+        'Model_ID': model['Model_ID'],
+
+        'Measurement_Scenario':
+
+            model['Measurement_Scenario'],
+
+        'Published_Measurements_Retained':
+            True,
+
+        'Laboratory_Correction_Applied':
+            False,
+
+        'Temporal_Test_Approved':
+            True
+    })
+
+laboratory_policy_records.append({
+
+    'Model_ID': 'M5',
+
+    'Measurement_Scenario':
+        'CDC_Adjusted',
+
+    'Published_Measurements_Retained':
+        False,
+
+    'Laboratory_Correction_Applied':
+        False,
+
+    'Temporal_Test_Approved':
+        False
+})
+
+laboratory_policy_df = pd.DataFrame(
+    laboratory_policy_records
+)
+
+# ============================================================
+# 22. CREATE DOCUMENTATION REVIEW CHECKLIST
+# ============================================================
+
+# Automated extraction and numerical equality
+# do not prove survey-weight applicability.
+#
+# Investigator review must confirm the official
+# component-specific recommendations.
+
+documentation_review_df = pd.DataFrame([
+
+    {
+
+        'Review_ID': 'D01',
+
+        'Component': 'DEMO_L',
+
+        'Required_Confirmation':
+
+            'WTMEC2YR is the applicable examination '
+            'weight for the non-blood predictor model '
+            'combined with urinary albumin outcome.',
+
+        'Proposed_Decision':
+
+            'Use MEC_Weight for M1',
+
+        'Automatically_Verified':
+            False,
+
+        'Investigator_Approval':
+            DOCUMENTATION_APPROVED,
+
+        'Required_For_Cell27B':
+            True
+    },
+
+    {
+
+        'Review_ID': 'D02',
+
+        'Component': 'ALB_CR_L',
+
+        'Required_Confirmation':
+
+            'Confirm urine collection eligibility, '
+            'weighting instructions and the published '
+            'UACR definition.',
+
+        'Proposed_Decision':
+
+            'Use published URDACT as outcome source',
+
+        'Automatically_Verified':
+            False,
+
+        'Investigator_Approval':
+            DOCUMENTATION_APPROVED,
+
+        'Required_For_Cell27B':
+            True
+    },
+
+    {
+
+        'Review_ID': 'D03',
+
+        'Component': 'BIOPRO_L',
+
+        'Required_Confirmation':
+
+            'Confirm WTPH2YR applicability for '
+            'biochemistry-based analyses and '
+            'phlebotomy nonresponse.',
+
+        'Proposed_Decision':
+
+            'Use Phlebotomy_Weight for M3 and M4',
+
+        'Automatically_Verified':
+            False,
+
+        'Investigator_Approval':
+            DOCUMENTATION_APPROVED,
+
+        'Required_For_Cell27B':
+            True
+    },
+
+    {
+
+        'Review_ID': 'D04',
+
+        'Component': 'CBC_L, GHB_L, HDL_L, TCHOL_L',
+
+        'Required_Confirmation':
+
+            'Confirm applicability of WTPH2YR '
+            'to all blood components used in '
+            'M2 and M6.',
+
+        'Proposed_Decision':
+
+            'Use Phlebotomy_Weight for M2 and M6',
+
+        'Automatically_Verified':
+            False,
+
+        'Investigator_Approval':
+            DOCUMENTATION_APPROVED,
+
+        'Required_For_Cell27B':
+            True
+    },
+
+    {
+
+        'Review_ID': 'D05',
+
+        'Component': 'HSCRP_L',
+
+        'Required_Confirmation':
+
+            'Review phlebotomy weighting and '
+            'instrument-related analytic notes.',
+
+        'Proposed_Decision':
+
+            'Retain published measurements and '
+            'document measurement limitations',
+
+        'Automatically_Verified':
+            False,
+
+        'Investigator_Approval':
+            DOCUMENTATION_APPROVED,
+
+        'Required_For_Cell27B':
+            True
+    },
+
+    {
+
+        'Review_ID': 'D06',
+
+        'Component': 'DEMO_L and survey guidance',
+
+        'Required_Confirmation':
+
+            'Confirm masked variance strata and '
+            'PSU definitions and applicability '
+            'of the planned variance approximation.',
+
+        'Proposed_Decision':
+
+            'Preserve full-cycle PSU frame and '
+            'use domain-specific replicate estimates',
+
+        'Automatically_Verified':
+            False,
+
+        'Investigator_Approval':
+            DOCUMENTATION_APPROVED,
+
+        'Required_For_Cell27B':
+            True
+    },
+
+    {
+
+        'Review_ID': 'D07',
+
+        'Component': 'Laboratory components',
+
+        'Required_Confirmation':
+
+            'Review laboratory changes without '
+            'altering the locked primary analysis.',
+
+        'Proposed_Decision':
+
+            'Original published measurements; '
+            'M5 excluded',
+
+        'Automatically_Verified':
+            False,
+
+        'Investigator_Approval':
+            DOCUMENTATION_APPROVED,
+
+        'Required_For_Cell27B':
+            True
+    }
+])
+
+# ============================================================
+# 23. AUTOMATED VALIDATION CHECKLIST
+# ============================================================
+
+validation_records = [
+
+    ('Final protocol verified', True),
+
+    ('Temporal authorization verified', True),
+
+    ('All frozen artifacts verified',
+     bool(artifact_df['Passed'].all())),
+
+    ('Expected temporal sample size reproduced',
+     len(test) == EXPECTED_TEST_N),
+
+    ('Unique participant identifiers',
+     not test['Participant_ID'].duplicated().any()),
+
+    ('Valid binary outcome',
+     bool(test['Albuminuria'].isin([0, 1]).all())),
+
+    ('Published UACR outcome reproduced',
+     bool(np.array_equal(
+         expected_outcome.to_numpy(),
+         test['Albuminuria'].astype(int).to_numpy()
+     ))),
+
+    ('No participant overlap',
+     bool(overlap_df['Passed'].all())),
+
+    ('Original weight and design mappings reproduced',
+     bool(source_mapping_df['Passed'].all())),
+
+    ('Cross-component weights consistent',
+     all_component_weights_match),
+
+    ('Full-cycle survey design available',
+     len(psu_frame) > 0),
+
+    ('No single-PSU strata in full design',
+     single_psu_strata == 0),
+
+    ('All frozen predictors available',
+     all_missing_features.empty),
+
+    ('Primary common comparison cohort available',
+     bool(primary_common_mask.any())),
+
+    ('Official component codebooks available',
+     len(documentation_df) == 8),
+
+    ('Required codebook variable names present',
+     missing_documentation_variables.empty),
+
+    ('Original laboratory measurements retained',
+     True),
+
+    ('M5 excluded from temporal evaluation',
+     True)
+]
+
+validation_df = pd.DataFrame(
+
+    validation_records,
+
+    columns=[
+
+        'Validation_Check',
+
+        'Passed'
+    ]
+)
+
+all_automated_checks_passed = bool(
+
+    validation_df['Passed'].all()
+)
+
+all_documentation_approved = bool(
+
+    documentation_review_df.loc[
+
+        documentation_review_df[
+            'Required_For_Cell27B'
+        ],
+
+        'Investigator_Approval'
+
+    ].all()
+)
+
+cell27b_authorized = bool(
+
+    all_automated_checks_passed
+
+    and all_documentation_approved
+)
+
+# ============================================================
+# 24. SAVE TEMPORAL COHORT ARTIFACTS
+# ============================================================
+
+prepared_cohort_path = (
+
+    DATA_DIR
+
+    / 'Temporal_Test_Prepared.parquet'
+)
+
+eligibility_path = (
+
+    DATA_DIR
+
+    / 'Temporal_Model_Eligibility.parquet'
+)
+
+full_design_path = (
+
+    DATA_DIR
+
+    / 'Temporal_Full_Survey_Design.parquet'
+)
+
+psu_frame_path = (
+
+    DATA_DIR
+
+    / 'Temporal_PSU_Frame.parquet'
+)
+
+domain_psu_path = (
+
+    DATA_DIR
+
+    / 'Temporal_Domain_PSU_Frame.parquet'
+)
+
+save_parquet_atomic(
+
+    test,
+
+    prepared_cohort_path
+)
+
+save_parquet_atomic(
+
+    eligibility_df,
+
+    eligibility_path
+)
+
+save_parquet_atomic(
+
+    full_design,
+
+    full_design_path
+)
+
+save_parquet_atomic(
+
+    psu_frame,
+
+    psu_frame_path
+)
+
+save_parquet_atomic(
+
+    domain_psu_df,
+
+    domain_psu_path
+)
+
+# Confirm that no original predictors or outcomes
+# were changed during cohort preparation.
+
+original_test = pd.read_parquet(
+    temporal_path
+)
+
+pd.testing.assert_frame_equal(
+
+    test[original_test.columns]
+
+    .reset_index(drop=True),
+
+    original_test.reset_index(drop=True),
+
+    check_dtype=True
+)
+
+assert file_hash(
+    temporal_path
+) == temporal_source_hash
+
+del original_test
+
+print('[OK] Original temporal measurements preserved.')
+
+# ============================================================
+# 25. SAVE METHODOLOGICAL NOTES
+# ============================================================
+
+methodological_notes_df = pd.DataFrame([
+
+    (
+
+        'Temporal independence',
+
+        'The cohort is reserved from model fitting '
+        'and predictive performance evaluation. '
+        'Structural inspection occurred previously.'
+    ),
+
+    (
+
+        'Weight verification',
+
+        'Matching numerical weights across files '
+        'does not establish their methodological '
+        'applicability. Official component notes '
+        'require explicit review.'
+    ),
+
+    (
+
+        'Weight eligibility',
+
+        'Survey-weighted analyses are restricted '
+        'to participants with finite positive '
+        'applicable survey weights.'
+    ),
+
+    (
+
+        'Unweighted evaluation',
+
+        'The full analytical cohort remains '
+        'available for unweighted sensitivity '
+        'evaluation.'
+    ),
+
+    (
+
+        'Common comparison cohort',
+
+        'M2 and M4 will be evaluated on identical '
+        'participants using identical weights.'
+    ),
+
+    (
+
+        'Missing predictors',
+
+        'No complete-case restriction is imposed '
+        'for primary prediction. Frozen '
+        'development-fitted preprocessing will '
+        'handle missing predictors.'
+    ),
+
+    (
+
+        'Kish effective sample size',
+
+        'Kish ESS describes unequal-weight effects '
+        'and does not fully account for clustering '
+        'or stratification.'
+    ),
+
+    (
+
+        'Survey design',
+
+        'Full-cycle masked PSU and stratum '
+        'identifiers are retained, including '
+        'PSUs with no analytical-domain participants.'
+    ),
+
+    (
+
+        'Variance estimation',
+
+        'The later Rao-Wu bootstrap is a '
+        'masked-design approximation conditional '
+        'on frozen models and decision rules.'
+    ),
+
+    (
+
+        'Outcome nonresponse',
+
+        'Missing UACR may introduce selection '
+        'bias not eliminated by survey weighting.'
+    ),
+
+    (
+
+        'Laboratory comparability',
+
+        'Published measurements are retained. '
+        'Measurement changes are documented '
+        'rather than corrected using test results.'
+    ),
+
+    (
+
+        'M5',
+
+        'The laboratory-adjusted sensitivity '
+        'model is excluded from authorized '
+        'temporal evaluation.'
+    ),
+
+    (
+
+        'Clinical interpretation',
+
+        'Single-measurement albuminuria does '
+        'not establish chronic kidney disease.'
+    ),
+
+    (
+
+        'Model performance',
+
+        'No model predictions or performance '
+        'metrics were generated in Cell 27A.'
+    ),
+
+    (
+
+        'Documentation approval',
+
+        'Official documentation review is '
+        'mandatory before Cell 27B.'
+    )
+
+], columns=[
+
+    'Topic',
+
+    'Methodological_Note'
+])
+
+# ============================================================
+# 26. CREATE SUMMARY REPORT
+# ============================================================
+
+summary_df = pd.DataFrame([
+
+    ('Protocol_Locked', True),
+
+    ('Frozen_Artifacts_Verified',
+     len(artifact_df)),
+
+    ('Temporal_Cycle', '2021-2023'),
+
+    ('Full_Cycle_N', len(demo)),
+
+    ('Adult_N', len(temporal_adults)),
+
+    ('Temporal_Analytical_N', len(test)),
+
+    ('Excluded_Missing_Outcome_N',
+     int((~valid_outcome_mask).sum())),
+
+    ('MEC_Eligible_N',
+     int(test['Eligible_MEC'].sum())),
+
+    ('Phlebotomy_Eligible_N',
+     int(test['Eligible_Phlebotomy'].sum())),
+
+    ('Primary_Comparison_N',
+     int(primary_common_mask.sum())),
+
+    ('Full_Design_Strata', n_strata),
+
+    ('Full_Design_PSUs', n_psus),
+
+    ('Design_Degrees_of_Freedom', design_df),
+
+    ('Single_PSU_Strata', single_psu_strata),
+
+    ('Overlapping_Participants',
+     int(overlap_df['Overlapping_Participants'].sum())),
+
+    ('Official_Codebooks_Reviewed',
+     len(documentation_df)),
+
+    ('Approved_Models', len(approved_models)),
+
+    ('Laboratory_Adjustments_Applied', False),
+
+    ('Model_Predictions_Generated', False),
+
+    ('Predictive_Performance_Evaluated', False),
+
+    ('All_Automated_Checks_Passed',
+     all_automated_checks_passed),
+
+    ('Documentation_Approved',
+     all_documentation_approved),
+
+    ('Cell27B_Authorized',
+     cell27b_authorized)
+
+], columns=[
+
+    'Item',
+
+    'Result'
+])
+
+# ============================================================
+# 27. EXPORT EXCEL AND CSV REPORTS
+# ============================================================
+
+reports = {
+
+    'Summary':
+        summary_df,
+
+    'Cohort_Flow':
+        cohort_flow_df,
+
+    'Outcome_Selection':
+        selection_df,
+
+    'Weight_Audit':
+        weight_audit_df,
+
+    'Weight_Comparison':
+        weight_comparison_df,
+
+    'Original_Source_Mapping':
+        source_mapping_df,
+
+    'Cross_Component_Weights':
+        cross_component_df,
+
+    'Model_Eligibility':
+        model_eligibility_df,
+
+    'Common_Comparison_Cohorts':
+        comparison_cohort_df,
+
+    'Feature_Availability':
+        feature_availability_df,
+
+    'Full_Design_Strata':
+        strata_frame,
+
+    'Full_Design_PSUs':
+        psu_frame,
+
+    'Domain_Design':
+        domain_design_df,
+
+    'Domain_PSU_Frame':
+        domain_psu_df,
+
+    'Participant_Overlap':
+        overlap_df,
+
+    'Documentation_Inventory':
+        documentation_df,
+
+    'Documented_Variables':
+        variable_documentation_df,
+
+    'Missing_Documentation':
+        missing_documentation_variables,
+
+    'Weight_Evidence':
+        weight_evidence_df,
+
+    'Official_Weight_Notes':
+        documentation_passages_df,
+
+    'Official_Laboratory_Notes':
+        laboratory_notes_df,
+
+    'Laboratory_Policy':
+        laboratory_policy_df,
+
+    'Documentation_Review':
+        documentation_review_df,
+
+    'Frozen_Artifact_Audit':
+        artifact_df,
+
+    'Validation_Checklist':
+        validation_df,
+
+    'Methodological_Notes':
+        methodological_notes_df
+}
+
+report_path = (
+
+    REPORT_DIR
+
+    / '27A_Temporal_Cohort_and_Survey_Verification.xlsx'
+)
+
+temporary_report = (
+
+    REPORT_DIR
+
+    / '27A_Temporal_Cohort_and_Survey_Verification.tmp.xlsx'
+)
+
+with pd.ExcelWriter(
+
+    temporary_report,
+
+    engine='openpyxl'
+
+) as writer:
+
+    for sheet_name, frame in reports.items():
+
+        frame.to_excel(
+
+            writer,
+
+            sheet_name=sheet_name,
+
+            index=False
+        )
+
+        worksheet = writer.sheets[
+            sheet_name
+        ]
+
+        worksheet.freeze_panes = 'A2'
+
+        worksheet.auto_filter.ref = (
+            worksheet.dimensions
+        )
+
+        frame.to_csv(
+
+            REPORT_DIR
+
+            / f'Cell27A_{sheet_name}.csv',
+
+            index=False
+        )
+
+        print(
+
+            f'[SAVED] {sheet_name}: '
+
+            f'{len(frame):,} records'
+        )
+
+os.replace(
+
+    temporary_report,
+
+    report_path
+)
+
+# ============================================================
+# 28. SAVE TEMPORAL COHORT REGISTRY
+# ============================================================
+
+prepared_artifacts = [
+
+    prepared_cohort_path,
+
+    eligibility_path,
+
+    full_design_path,
+
+    psu_frame_path,
+
+    domain_psu_path
+]
+
+cohort_registry = {
+
+    'Registry_Version': VERSION,
+
+    'Temporal_Cycle': '2021-2023',
+
+    'Temporal_Test_N': len(test),
+
+    'Source_Path':
+        relative_path(temporal_path),
+
+    'Source_SHA256':
+        temporal_source_hash,
+
+    'Full_Design_Source_Path':
+        relative_path(demo_path),
+
+    'Full_Design_Source_SHA256':
+        file_hash(demo_path),
+
+    'Phlebotomy_Source_Path':
+        relative_path(biopro_path),
+
+    'Phlebotomy_Source_SHA256':
+        file_hash(biopro_path),
+
+    'Final_Protocol_SHA256':
+        file_hash(protocol_path),
+
+    'Authorization_SHA256':
+        file_hash(authorization_path),
+
+    'Primary_Models': PRIMARY_MODELS,
+
+    'Approved_Models': EXPECTED_MODELS,
+
+    'Model_Weight_Mapping':
+        model_weight_mapping,
+
+    'Primary_Comparison_Weight':
+        'Phlebotomy_Weight',
+
+    'Primary_Comparison_Eligibility_Column':
+        'Eligible_Primary_Comparison',
+
+    'All_Model_Comparison_Eligibility_Column':
+        'Eligible_All_Model_Comparison',
+
+    'Primary_Comparison_N':
+        int(primary_common_mask.sum()),
+
+    'MEC_Eligible_N':
+        int(test['Eligible_MEC'].sum()),
+
+    'Phlebotomy_Eligible_N':
+        int(test['Eligible_Phlebotomy'].sum()),
+
+    'Survey_Strata': n_strata,
+
+    'Survey_PSUs': n_psus,
+
+    'Survey_Design_DF': design_df,
+
+    'Full_Design_Retained': True,
+
+    'Empty_Domain_PSUs_Retained': True,
+
+    'Temporal_Partition_Adjustment': False,
+
+    'Laboratory_Adjustments_Applied': False,
+
+    'Original_Predictors_Preserved': True,
+
+    'Original_Outcome_Preserved': True,
+
+    'All_Automated_Checks_Passed':
+        all_automated_checks_passed,
+
+    'Documentation_Approved':
+        all_documentation_approved,
+
+    'Cell27B_Authorized':
+        cell27b_authorized,
+
+    'Artifacts': [
+
+        {
+
+            'Path': relative_path(path),
+
+            'SHA256': file_hash(path)
+        }
+
+        for path in prepared_artifacts
+    ],
+
+    'Official_Documentation': [
+
+        {
+
+            'Component': record['Component'],
+
+            'Source_Path': record['Source_Path'],
+
+            'Source_SHA256':
+                record['Source_SHA256'],
+
+            'Official_URL':
+                record['Official_URL']
+        }
+
+        for record in documentation_records
+    ]
+}
+
+registry_path = (
+
+    DATA_DIR
+
+    / 'Temporal_Cohort_Registry.json'
+)
+
+save_json(
+
+    cohort_registry,
+
+    registry_path
+)
+
+# ============================================================
+# 29. SAVE CELL 27A CHECKPOINT
+# ============================================================
+
+checkpoint = {
+
+    'Stage':
+
+        'Cell_27A_Temporal_Cohort_Verification',
+
+    'Version': VERSION,
+
+    'Execution_Date_UTC': utc_now(),
+
+    'Status':
+
+        'Completed_Authorized_For_Cell27B'
+
+        if cell27b_authorized
+
+        else (
+
+            'Completed_Pending_Documentation_Review'
+
+            if all_automated_checks_passed
+
+            else 'Review_Required_Automated_Checks'
+        ),
+
+    'Final_Protocol_Locked': True,
+
+    'Temporal_Test_Access_Allowed': True,
+
+    'Temporal_Test_Loaded': True,
+
+    'Temporal_Test_N': len(test),
+
+    'Frozen_Artifacts_Verified':
+        len(artifact_df),
+
+    'Approved_Models': len(approved_models),
+
+    'Primary_Models': PRIMARY_MODELS,
+
+    'MEC_Eligible_N':
+        int(test['Eligible_MEC'].sum()),
+
+    'Phlebotomy_Eligible_N':
+        int(test['Eligible_Phlebotomy'].sum()),
+
+    'Primary_Comparison_N':
+        int(primary_common_mask.sum()),
+
+    'Survey_Strata': n_strata,
+
+    'Survey_PSUs': n_psus,
+
+    'Survey_Design_DF': design_df,
+
+    'Participant_Overlap_N':
+        int(overlap_df[
+            'Overlapping_Participants'
+        ].sum()),
+
+    'All_Integrity_Checks_Passed': True,
+
+    'All_Automated_Checks_Passed':
+        all_automated_checks_passed,
+
+    'Original_Source_Mappings_Verified':
+
+        bool(source_mapping_df['Passed'].all()),
+
+    'Cross_Component_Weights_Match':
+        all_component_weights_match,
+
+    'Survey_Design_Verified':
+        single_psu_strata == 0,
+
+    'Survey_Weight_Documentation_Verified':
+        all_documentation_approved,
+
+    'Documentation_Review_Required':
+        not all_documentation_approved,
+
+    'Cell27B_Authorized':
+        cell27b_authorized,
+
+    'Model_Predictions_Generated': False,
+
+    'Predictive_Performance_Evaluated': False,
+
+    'Temporal_Test_Performance_Inspected': False,
+
+    'Independent_Performance_Evaluated': False,
+
+    'Base_Models_Retrained': False,
+
+    'Calibrators_Refitted': False,
+
+    'Conformal_Thresholds_Refitted': False,
+
+    'Model_Selection_Changed': False,
+
+    'Laboratory_Adjustments_Applied': False,
+
+    'Original_Predictors_Preserved': True,
+
+    'Original_Outcome_Preserved': True,
+
+    'Excel_Worksheets': len(reports),
+
+    'Final_Protocol_SHA256':
+        file_hash(protocol_path),
+
+    'Temporal_Source_SHA256':
+        temporal_source_hash,
+
+    'Prepared_Cohort_SHA256':
+        file_hash(prepared_cohort_path),
+
+    'Eligibility_SHA256':
+        file_hash(eligibility_path),
+
+    'Full_Survey_Design_SHA256':
+        file_hash(full_design_path),
+
+    'PSU_Frame_SHA256':
+        file_hash(psu_frame_path),
+
+    'Domain_PSU_Frame_SHA256':
+        file_hash(domain_psu_path),
+
+    'Cohort_Registry_Path':
+        relative_path(registry_path),
+
+    'Cohort_Registry_SHA256':
+        file_hash(registry_path),
+
+    'Report_Path':
+        relative_path(report_path),
+
+    'Report_SHA256':
+        file_hash(report_path),
+
+    'Execution_Minutes':
+
+        float(
+
+            (time.time() - START_TIME) / 60
+        )
+}
+
+save_json(
+
+    checkpoint,
+
+    checkpoint27a_path
+)
+
+# ============================================================
+# 30. FINAL VERIFICATION
+# ============================================================
+
+saved_registry = load_json(
+    registry_path
+)
+
+saved_checkpoint = load_json(
+    checkpoint27a_path
+)
+
+assert saved_checkpoint[
+    'Cohort_Registry_SHA256'
+] == file_hash(registry_path)
+
+assert saved_checkpoint[
+    'Report_SHA256'
+] == file_hash(report_path)
+
+assert saved_checkpoint[
+    'Predictive_Performance_Evaluated'
+] is False
+
+assert saved_checkpoint[
+    'Model_Predictions_Generated'
+] is False
+
+for artifact in saved_registry['Artifacts']:
+
+    assert file_hash(
+
+        resolve_path(artifact['Path'])
+
+    ) == artifact['SHA256']
+
+assert file_hash(
+    protocol_path
+) == checkpoint26['Protocol_SHA256']
+
+# ============================================================
+# 31. DISPLAY FINAL RESULTS
+# ============================================================
+
+print('\n' + '=' * 75)
+
+print('CELL 27A — TEMPORAL COHORT VERIFICATION')
+
+print('=' * 75)
+
+display(summary_df)
+
+print('\nCOHORT FLOW')
+
+display(cohort_flow_df)
+
+print('\nWEIGHT AUDIT')
+
+display(weight_audit_df)
+
+print('\nMODEL ELIGIBILITY')
+
+display(model_eligibility_df)
+
+print('\nSURVEY DESIGN')
+
+display(domain_design_df)
+
+print('\nVALIDATION CHECKLIST')
+
+display(validation_df)
+
+print('\nDOCUMENTATION REVIEW CHECKLIST')
+
+display(documentation_review_df)
+
+print('\nSAVED ARTIFACTS')
+
+for path in prepared_artifacts:
+
+    print(f'[SAVED] {path}')
+
+print(f'\nReport:\n{report_path}')
+
+print(f'\nRegistry:\n{registry_path}')
+
+print(f'\nCheckpoint:\n{checkpoint27a_path}')
+
+print('\n' + '=' * 75)
+
+if not all_automated_checks_passed:
+
+    print('AUTOMATED CHECKS REQUIRE REVIEW')
+
+    display(
+
+        validation_df.loc[
+
+            ~validation_df['Passed']
+        ]
+    )
+
+elif not all_documentation_approved:
+
+    print('AUTOMATED VERIFICATION COMPLETED')
+
+    print('OFFICIAL DOCUMENTATION REVIEW PENDING')
+
+    print('CELL 27B NOT YET AUTHORIZED')
+
+else:
+
+    print('CELL 27A COMPLETED SUCCESSFULLY')
+
+    print('CELL 27B AUTHORIZED')
+
+print('NO MODEL PREDICTIONS GENERATED')
+
+print('NO PREDICTIVE PERFORMANCE EVALUATED')
+
+print('=' * 75)
+
+print(
+
+    'Execution time (minutes):',
+
+    round(
+
+        (time.time() - START_TIME) / 60,
+
+        3
+    )
+)
